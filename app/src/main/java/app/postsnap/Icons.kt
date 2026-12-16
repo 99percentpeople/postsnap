@@ -1,0 +1,326 @@
+package app.postsnap
+
+import androidx.compose.foundation.Canvas
+import androidx.compose.foundation.layout.size
+import androidx.compose.material3.LocalContentColor
+import androidx.compose.runtime.Composable
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.geometry.CornerRadius
+import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.geometry.Size
+import androidx.compose.ui.graphics.Path
+import androidx.compose.ui.graphics.StrokeCap
+import androidx.compose.ui.graphics.StrokeJoin
+import androidx.compose.ui.graphics.drawscope.Stroke
+import androidx.compose.ui.graphics.drawscope.scale
+import androidx.compose.ui.unit.dp
+
+@Composable
+fun LayoutIcon(list: Boolean) {
+    val color = LocalContentColor.current
+    Canvas(Modifier.size(22.dp)) {
+        val w = size.width
+        if (list) repeat(3) { i ->
+            val top = w*(.12f + i*.31f)
+            drawRoundRect(color, Offset(w*.06f, top), Size(w*.20f, w*.16f), CornerRadius(2f))
+            drawRoundRect(color, Offset(w*.35f, top), Size(w*.59f, w*.16f), CornerRadius(2f))
+        } else repeat(4) { i ->
+            drawRoundRect(color, Offset(w*(.06f+i%2*.49f), w*(.06f+i/2*.49f)),
+                Size(w*.39f,w*.39f), CornerRadius(w*.06f))
+        }
+    }
+}
+
+@Composable
+fun ScanIcon() {
+    val color = LocalContentColor.current
+    Canvas(Modifier.size(24.dp)) {
+        val w = size.width
+        repeat(4) { i ->
+            scale(if (i%2 == 0) 1f else -1f, if (i/2 == 0) 1f else -1f) {
+                drawPath(Path().apply {
+                    moveTo(w*.12f, w*.32f); lineTo(w*.12f, w*.12f); lineTo(w*.32f,w*.12f)
+                }, color, style = Stroke(w*.09f, cap = StrokeCap.Round, join = StrokeJoin.Round))
+            }
+        }
+        drawLine(color, Offset(w*.1f,w*.5f),Offset(w*.9f,w*.5f),w*.09f,StrokeCap.Round)
+    }
+}
+
+@Composable
+fun FlashIcon(active: Boolean) {
+    val color = LocalContentColor.current
+    Canvas(Modifier.size(24.dp)) {
+        val w = size.width / 24
+        val bolt = Path().apply {
+            moveTo(13*w,2*w); lineTo(5*w,14*w); lineTo(11*w,14*w)
+            lineTo(10*w,22*w); lineTo(19*w,10*w); lineTo(12*w,10*w); close()
+        }
+        if (active) drawPath(bolt,color) else {
+            drawPath(bolt,color,style = Stroke(1.7f*w, join = StrokeJoin.Round))
+            drawLine(color,Offset(3*w,3*w),Offset(21*w,21*w),2*w,StrokeCap.Round)
+        }
+    }
+}
+
+@Composable
+fun CopyIcon(modifier: Modifier = Modifier.size(18.dp)) {
+    val color = LocalContentColor.current
+    Canvas(modifier) {
+        val w = size.width / 24f
+        val stroke = Stroke(1.8f * w, cap = StrokeCap.Round, join = StrokeJoin.Round)
+        drawRoundRect(color, Offset(9f * w, 8f * w), Size(11f * w, 13f * w), CornerRadius(2f * w), style = stroke)
+        drawPath(Path().apply {
+            moveTo(6f * w, 16f * w)
+            lineTo(5f * w, 16f * w)
+            lineTo(5f * w, 4f * w)
+            lineTo(15f * w, 4f * w)
+            lineTo(15f * w, 5.5f * w)
+        }, color, style = stroke)
+    }
+}
+
+@Composable
+fun PickTextIcon(modifier: Modifier = Modifier.size(18.dp)) {
+    val color = LocalContentColor.current
+    Canvas(modifier) {
+        val w = size.width / 24f
+        val stroke = 1.8f * w
+        drawLine(color, Offset(4f * w, 6f * w), Offset(20f * w, 6f * w), stroke, StrokeCap.Round)
+        drawLine(color, Offset(4f * w, 11.5f * w), Offset(15f * w, 11.5f * w), stroke, StrokeCap.Round)
+        drawLine(color, Offset(4f * w, 17f * w), Offset(11f * w, 17f * w), stroke, StrokeCap.Round)
+        drawRoundRect(
+            color.copy(alpha = 0.28f),
+            Offset(13.5f * w, 14f * w),
+            Size(7.5f * w, 6f * w),
+            CornerRadius(1.5f * w)
+        )
+        drawLine(color, Offset(15f * w, 17f * w), Offset(19.5f * w, 17f * w), stroke, StrokeCap.Round)
+        drawLine(color, Offset(17.25f * w, 14.75f * w), Offset(17.25f * w, 19.25f * w), stroke, StrokeCap.Round)
+    }
+}
+
+@Composable
+fun OpenLinkIcon(modifier: Modifier = Modifier.size(18.dp)) {
+    val color = LocalContentColor.current
+    Canvas(modifier) {
+        val w = size.width / 24f
+        val stroke = Stroke(1.8f * w, cap = StrokeCap.Round, join = StrokeJoin.Round)
+        drawPath(Path().apply {
+            moveTo(14f * w, 4f * w); lineTo(20f * w, 4f * w); lineTo(20f * w, 10f * w)
+        }, color, style = stroke)
+        drawLine(color, Offset(10f * w, 14f * w), Offset(20f * w, 4f * w), 1.8f * w, StrokeCap.Round)
+        drawPath(Path().apply {
+            moveTo(18f * w, 13.5f * w); lineTo(18f * w, 19f * w); lineTo(5f * w, 19f * w)
+            lineTo(5f * w, 6f * w); lineTo(10.5f * w, 6f * w)
+        }, color, style = stroke)
+    }
+}
+
+@Composable
+fun FlipCardIcon(modifier: Modifier = Modifier.size(20.dp)) {
+    val color = LocalContentColor.current
+    Canvas(modifier) {
+        val w = size.width / 24f
+        val stroke = Stroke(1.8f * w, cap = StrokeCap.Round, join = StrokeJoin.Round)
+        drawRoundRect(color, Offset(3.5f * w, 5.5f * w), Size(13f * w, 10f * w), CornerRadius(2f * w), style = stroke)
+        drawPath(Path().apply {
+            moveTo(7.5f * w, 18.5f * w)
+            lineTo(18.5f * w, 18.5f * w)
+            lineTo(20.5f * w, 16.5f * w)
+            lineTo(20.5f * w, 9.5f * w)
+        }, color, style = stroke)
+    }
+}
+
+@Composable
+fun RetakeCameraIcon(modifier: Modifier = Modifier.size(20.dp)) {
+    val color = LocalContentColor.current
+    Canvas(modifier) {
+        val w = size.width / 24f
+        val stroke = Stroke(1.8f * w, cap = StrokeCap.Round, join = StrokeJoin.Round)
+        drawPath(Path().apply {
+            moveTo(4f * w, 8.5f * w)
+            lineTo(7.5f * w, 8.5f * w)
+            lineTo(9.2f * w, 6f * w)
+            lineTo(14.8f * w, 6f * w)
+            lineTo(16.5f * w, 8.5f * w)
+            lineTo(20f * w, 8.5f * w)
+            lineTo(20f * w, 18.5f * w)
+            lineTo(4f * w, 18.5f * w)
+            close()
+        }, color, style = stroke)
+        drawCircle(color, 3f * w, Offset(12f * w, 13.5f * w), style = stroke)
+    }
+}
+
+@Composable
+fun SwapIcon(modifier: Modifier = Modifier.size(20.dp)) {
+    val color = LocalContentColor.current
+    Canvas(modifier) {
+        val w = size.width / 24f
+        val stroke = Stroke(1.8f * w, cap = StrokeCap.Round, join = StrokeJoin.Round)
+        drawLine(color, Offset(4.5f * w, 8.5f * w), Offset(19.5f * w, 8.5f * w), 1.8f * w, StrokeCap.Round)
+        drawPath(Path().apply {
+            moveTo(15.5f * w, 5f * w); lineTo(19.5f * w, 8.5f * w); lineTo(15.5f * w, 12f * w)
+        }, color, style = stroke)
+        drawLine(color, Offset(19.5f * w, 15.5f * w), Offset(4.5f * w, 15.5f * w), 1.8f * w, StrokeCap.Round)
+        drawPath(Path().apply {
+            moveTo(8.5f * w, 12f * w); lineTo(4.5f * w, 15.5f * w); lineTo(8.5f * w, 19f * w)
+        }, color, style = stroke)
+    }
+}
+
+@Composable
+fun UndoIcon(modifier: Modifier = Modifier.size(18.dp)) {
+    val color = LocalContentColor.current
+    Canvas(modifier) {
+        val w = size.width / 24f
+        val stroke = Stroke(2f * w, cap = StrokeCap.Round, join = StrokeJoin.Round)
+        drawPath(Path().apply {
+            moveTo(9f * w, 5.5f * w)
+            lineTo(4.5f * w, 10f * w)
+            lineTo(9f * w, 14.5f * w)
+        }, color, style = stroke)
+        drawPath(Path().apply {
+            moveTo(5.5f * w, 10f * w)
+            lineTo(14.5f * w, 10f * w)
+            cubicTo(18f * w, 10f * w, 19.5f * w, 12.2f * w, 19.5f * w, 14.8f * w)
+            cubicTo(19.5f * w, 17.4f * w, 17.8f * w, 19f * w, 14.5f * w, 19f * w)
+            lineTo(11f * w, 19f * w)
+        }, color, style = stroke)
+    }
+}
+
+@Composable
+fun ImportPhotoIcon(modifier: Modifier = Modifier.size(21.dp)) {
+    val color = LocalContentColor.current
+    Canvas(modifier) {
+        val w = size.width / 24f
+        val stroke = Stroke(1.85f * w, cap = StrokeCap.Round, join = StrokeJoin.Round)
+        drawRoundRect(
+            color = color,
+            topLeft = Offset(3.5f * w, 4.5f * w),
+            size = Size(17f * w, 15f * w),
+            cornerRadius = CornerRadius(3f * w),
+            style = stroke
+        )
+        drawCircle(color, 1.6f * w, Offset(8.6f * w, 9.2f * w))
+        drawPath(Path().apply {
+            moveTo(4.6f * w, 17.4f * w)
+            lineTo(9.4f * w, 12.6f * w)
+            lineTo(13f * w, 16f * w)
+            lineTo(16f * w, 13.2f * w)
+            lineTo(19.6f * w, 17.4f * w)
+        }, color, style = stroke)
+    }
+}
+
+@Composable
+fun ExportIcon(modifier: Modifier = Modifier.size(20.dp)) {
+    val color = LocalContentColor.current
+    Canvas(modifier) {
+        val w = size.width / 24f
+        val stroke = Stroke(1.85f * w, cap = StrokeCap.Round, join = StrokeJoin.Round)
+        drawLine(color, Offset(12f * w, 15f * w), Offset(12f * w, 4.5f * w), 1.85f * w, StrokeCap.Round)
+        drawPath(Path().apply {
+            moveTo(7.5f * w, 8.8f * w)
+            lineTo(12f * w, 4.3f * w)
+            lineTo(16.5f * w, 8.8f * w)
+        }, color, style = stroke)
+        drawPath(Path().apply {
+            moveTo(5f * w, 13.5f * w)
+            lineTo(5f * w, 18.5f * w)
+            lineTo(19f * w, 18.5f * w)
+            lineTo(19f * w, 13.5f * w)
+        }, color, style = stroke)
+    }
+}
+
+@Composable
+fun GallerySaveIcon(modifier: Modifier = Modifier.size(20.dp)) {
+    val color = LocalContentColor.current
+    Canvas(modifier) {
+        val w = size.width / 24f
+        val stroke = Stroke(1.8f * w, cap = StrokeCap.Round, join = StrokeJoin.Round)
+        drawRoundRect(
+            color = color,
+            topLeft = Offset(3.5f * w, 4.5f * w),
+            size = Size(17f * w, 15f * w),
+            cornerRadius = CornerRadius(2.8f * w),
+            style = stroke
+        )
+        drawCircle(color, 1.5f * w, Offset(8.5f * w, 9.2f * w))
+        drawPath(Path().apply {
+            moveTo(4.6f * w, 17.2f * w)
+            lineTo(9.4f * w, 12.6f * w)
+            lineTo(13f * w, 16f * w)
+            lineTo(16f * w, 13.2f * w)
+            lineTo(19.6f * w, 17.2f * w)
+        }, color, style = stroke)
+    }
+}
+
+@Composable
+fun ArchiveZipIcon(modifier: Modifier = Modifier.size(20.dp)) {
+    val color = LocalContentColor.current
+    Canvas(modifier) {
+        val w = size.width / 24f
+        val stroke = Stroke(1.8f * w, cap = StrokeCap.Round, join = StrokeJoin.Round)
+        drawRoundRect(
+            color = color,
+            topLeft = Offset(4f * w, 4.5f * w),
+            size = Size(16f * w, 15f * w),
+            cornerRadius = CornerRadius(2.5f * w),
+            style = stroke
+        )
+        drawLine(color, Offset(4.5f * w, 9f * w), Offset(19.5f * w, 9f * w), 1.6f * w)
+        drawLine(color, Offset(10f * w, 13.2f * w), Offset(14f * w, 13.2f * w), 2f * w, StrokeCap.Round)
+    }
+}
+
+@Composable
+fun ImportBackupIcon(modifier: Modifier = Modifier.size(20.dp)) {
+    val color = LocalContentColor.current
+    Canvas(modifier) {
+        val w = size.width / 24f
+        val stroke = Stroke(1.85f * w, cap = StrokeCap.Round, join = StrokeJoin.Round)
+        drawLine(color, Offset(12f * w, 4.5f * w), Offset(12f * w, 15f * w), 1.85f * w, StrokeCap.Round)
+        drawPath(Path().apply {
+            moveTo(7.5f * w, 10.7f * w)
+            lineTo(12f * w, 15.2f * w)
+            lineTo(16.5f * w, 10.7f * w)
+        }, color, style = stroke)
+        drawPath(Path().apply {
+            moveTo(5f * w, 13.5f * w)
+            lineTo(5f * w, 18.5f * w)
+            lineTo(19f * w, 18.5f * w)
+            lineTo(19f * w, 13.5f * w)
+        }, color, style = stroke)
+    }
+}
+
+@Composable
+fun PostcardShowcaseIcon(modifier: Modifier = Modifier.size(20.dp)) {
+    val color = LocalContentColor.current
+    Canvas(modifier) {
+        val w = size.width / 24f
+        val stroke = Stroke(1.75f * w, cap = StrokeCap.Round, join = StrokeJoin.Round)
+        drawRoundRect(color, Offset(3.5f * w, 3.5f * w), Size(17f * w, 17f * w), CornerRadius(2.8f * w), style = stroke)
+        drawRoundRect(color, Offset(6.5f * w, 6.2f * w), Size(11f * w, 5.2f * w), CornerRadius(1.2f * w), style = stroke)
+        drawRoundRect(color, Offset(6.5f * w, 13.2f * w), Size(11f * w, 4.6f * w), CornerRadius(1.2f * w), style = stroke)
+    }
+}
+
+@Composable
+fun ShareTextIcon(modifier: Modifier = Modifier.size(20.dp)) {
+    val color = LocalContentColor.current
+    Canvas(modifier) {
+        val w = size.width / 24f
+        val stroke = Stroke(1.8f * w, cap = StrokeCap.Round, join = StrokeJoin.Round)
+        drawRoundRect(color, Offset(4f * w, 4f * w), Size(16f * w, 16f * w), CornerRadius(2.5f * w), style = stroke)
+        drawLine(color, Offset(7.5f * w, 9f * w), Offset(16.5f * w, 9f * w), 1.7f * w, StrokeCap.Round)
+        drawLine(color, Offset(7.5f * w, 12.5f * w), Offset(16.5f * w, 12.5f * w), 1.7f * w, StrokeCap.Round)
+        drawLine(color, Offset(7.5f * w, 16f * w), Offset(13f * w, 16f * w), 1.7f * w, StrokeCap.Round)
+    }
+}

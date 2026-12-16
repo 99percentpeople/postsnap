@@ -1,0 +1,1796 @@
+package app.postsnap
+
+import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.animateContentSize
+import androidx.compose.animation.core.Spring
+import androidx.compose.animation.core.spring
+import androidx.compose.animation.core.tween
+import androidx.compose.animation.fadeIn
+import androidx.compose.animation.fadeOut
+import androidx.compose.foundation.BorderStroke
+import androidx.compose.foundation.background
+import androidx.compose.foundation.border
+import androidx.compose.foundation.clickable
+import androidx.compose.foundation.layout.*
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.text.KeyboardActions
+import androidx.compose.foundation.text.KeyboardOptions
+import androidx.compose.foundation.text.selection.SelectionContainer
+import androidx.compose.foundation.verticalScroll
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.filled.ArrowBack
+import androidx.compose.material.icons.filled.*
+import androidx.compose.material3.*
+import androidx.compose.runtime.*
+import androidx.compose.runtime.saveable.rememberSaveable
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.clipToBounds
+import androidx.compose.ui.graphics.TransformOrigin
+import androidx.compose.ui.graphics.asImageBitmap
+import androidx.compose.ui.graphics.graphicsLayer
+import androidx.compose.ui.layout.layout
+import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.input.ImeAction
+import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.dp
+import androidx.compose.ui.zIndex
+import kotlinx.coroutines.launch
+import kotlin.math.roundToInt
+
+private val coreContactSlots = listOf(ContactType.PHONE, ContactType.EMAIL)
+
+private data class PickRequest(
+    val target: PickTarget,
+    val initialValue: String = "",
+    val editingIndex: Int? = null,
+    val multiSelect: Boolean = false,
+    val platformLabel: String = ""
+)
+
+private data class SocialEditorRequest(
+    val initialPlatform: String = "WeChat",
+    val initialValue: String = "",
+    val editingIndex: Int? = null
+)
+
+@Composable
+private fun SectionCard(
+    title: String,
+    icon: (@Composable () -> Unit)? = null,
+    trailing: @Composable RowScope.() -> Unit = {},
+    content: @Composable ColumnScope.() -> Unit
+) {
+    Surface(
+        shape = RoundedCornerShape(18.dp),
+        color = MaterialTheme.colorScheme.surfaceContainer,
+        modifier = Modifier.fillMaxWidth().animateContentSize()
+    ) {
+        Column(Modifier.fillMaxWidth().padding(start = 16.dp, end = 10.dp, top = 6.dp, bottom = 14.dp)) {
+            Row(
+                Modifier.fillMaxWidth().heightIn(min = 42.dp),
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                if (icon != null) {
+                    icon()
+                    Spacer(Modifier.width(8.dp))
+                }
+                Text(
+                    title,
+                    Modifier.weight(1f),
+                    style = MaterialTheme.typography.titleSmall,
+                    fontWeight = FontWeight.SemiBold
+                )
+                trailing()
+            }
+            content()
+        }
+    }
+}
+
+@OptIn(ExperimentalLayoutApi::class)
+@Composable
+fun Detail(album: Album, card: Card, cards: List<Card>) {
+    val context = LocalContext.current
+    val density = LocalDensity.current
+    val scope = rememberCoroutineScope()
+    val scrollState = rememberScrollState()
+    val topBarHeight = 56.dp
+    val titleSlotHeight = 52.dp
+    val topBarPx = with(density) { topBarHeight.toPx() }
+    val titleSlotPx = with(density) { titleSlotHeight.toPx() }
+    val heroAtRest by remember { derivedStateOf { scrollState.value == 0 } }
+    var editor by rememberSaveable { mutableStateOf("") }
+    var editingTargetName by rememberSaveable { mutableStateOf("") }
+    var editingMethodIndex by rememberSaveable { mutableIntStateOf(-1) }
+    var inlineDraft by rememberSaveable { mutableStateOf("") }
+    var savingInline by remember { mutableStateOf(false) }
+    var pickRequest by remember { mutableStateOf<PickRequest?>(null) }
+    var socialRequest by remember { mutableStateOf<SocialEditorRequest?>(null) }
+    var savedMenu by remember { mutableStateOf(false) }
+    var selectToFill by rememberSaveable { mutableStateOf(false) }
+    var exporting by remember { mutableStateOf(false) }
+    var cardMenuOpen by remember { mutableStateOf(false) }
+
+    val back = album.showBack
+    val side = if (back) card.back else card.front
+    val frontThumb = remember(card.front.file) {
+        album.thumbnails.get(album.shelf.file(card.front, true))?.asImageBitmap()
+    }
+    val frontImage = rememberPhoto(album.shelf.file(card.front), maxSide = 1600) ?: frontThumb
+    val backImage = card.back?.let { rememberPhoto(album.shelf.file(it), maxSide = 1600) }
+    val frontText = card.front.text
+    val backText = card.back?.text.orEmpty()
+    val hasCardText = frontText.isNotBlank() || backText.isNotBlank()
+    val options = remember(frontText, backText) { ContactOptions(frontText, backText) }
+    val suggestedName = remember(frontText, backText) { contactDraft(backText, frontText).name }
+    val autoFillMethods = remember(options) {
+        options.suggestions.map { it.method }.filter { it.type != ContactType.ADDRESS }
+    }
+    val previousPeople = remember(cards, card.id) {
+        cards.filter { it.id != card.id && (it.name.isNotBlank() || it.company.isNotBlank()) }
+            .distinctBy { Triple(it.name, it.company, it.methods) }
+    }
+
+    val editingTarget = PickTarget.entries.firstOrNull { it.name == editingTargetName }
+    fun startInline(target: PickTarget, initial: String, index: Int = -1) {
+        editingTargetName = target.name
+        editingMethodIndex = index
+        inlineDraft = initial
+    }
+    fun cancelInline() {
+        editingTargetName = ""
+        editingMethodIndex = -1
+        inlineDraft = ""
+    }
+    fun copyText(value: String, label: String = "Copied") {
+        if (value.isBlank()) return
+        copyToClipboard(context, value)
+        album.message(label)
+    }
+    fun replaceMethod(index: Int, next: ContactMethod?) {
+        val existing = card.methods.getOrNull(index) ?: return
+        savingInline = true
+        album.run {
+            try {
+                album.shelf.replaceMethod(card.id, existing, next)
+                cancelInline()
+            } finally { savingInline = false }
+        }
+    }
+    fun toggleMethod(method: ContactMethod) {
+        album.run { album.shelf.toggleMethod(card.id, method) }
+    }
+    fun applyValue(
+        target: PickTarget,
+        rawValue: String,
+        editingIndex: Int? = null,
+        platformLabel: String = "",
+        notify: Boolean = false
+    ) {
+        val clean = rawValue.trim()
+        when (target) {
+            PickTarget.TITLE -> {
+                savingInline = true
+                album.run {
+                    try {
+                        album.shelf.edit(card.id, title = clean)
+                        cancelInline()
+                        if (notify) album.message("Saved to Title")
+                    } finally { savingInline = false }
+                }
+            }
+            PickTarget.NAME -> {
+                savingInline = true
+                album.run {
+                    try {
+                        album.shelf.edit(card.id, name = clean)
+                        cancelInline()
+                        if (notify) album.message("Saved to Name")
+                    } finally { savingInline = false }
+                }
+            }
+            PickTarget.COMPANY -> {
+                savingInline = true
+                album.run {
+                    try {
+                        album.shelf.edit(card.id, company = clean)
+                        cancelInline()
+                        if (notify) album.message("Saved to Organization")
+                    } finally { savingInline = false }
+                }
+            }
+            PickTarget.NOTES -> {
+                savingInline = true
+                val nextNotes = if (notify && card.notes.isNotBlank() && clean.isNotEmpty())
+                    card.notes.trimEnd() + "\n" + clean else clean
+                album.run {
+                    try {
+                        album.shelf.edit(card.id, notes = nextNotes)
+                        cancelInline()
+                        if (notify) album.message("Added to Notes")
+                    } finally { savingInline = false }
+                }
+            }
+            else -> {
+                val type = target.contactType ?: return
+                val resolved = if (platformLabel.isNotBlank()) socialMethodFor(platformLabel, clean)
+                else ContactMethod(type, clean)
+                if (editingIndex != null && editingIndex in card.methods.indices) {
+                    val existing = card.methods[editingIndex]
+                    val updated = if (clean.isEmpty()) null else {
+                        if (platformLabel.isNotBlank()) resolved
+                        else existing.copy(type = type, value = clean)
+                    }
+                    replaceMethod(editingIndex, updated)
+                } else if (clean.isNotEmpty()) {
+                    savingInline = true
+                    album.run {
+                        try {
+                            album.shelf.addMethod(card.id, resolved)
+                            cancelInline()
+                            if (notify) album.message("Added to ${resolved.platform}")
+                        } finally { savingInline = false }
+                    }
+                } else {
+                    cancelInline()
+                }
+            }
+        }
+    }
+    fun scan() {
+        if (card.back == null) {
+            album.pairing = card.id
+            album.fromDetail = true
+        }
+    }
+
+    BoxWithConstraints(Modifier.fillMaxSize()) {
+        val frontAspect = card.front.aspect.coerceAtLeast(0.1f)
+        val backAspect = (card.back?.aspect ?: frontAspect).coerceAtLeast(0.1f)
+        val heroWidth = (maxWidth - 32.dp).coerceAtLeast(1.dp)
+        val heroHeight = minOf(396.dp, maxOf(heroWidth / frontAspect, heroWidth / backAspect))
+        val heroHeightPx = with(density) { heroHeight.toPx() }
+        val collapseSpanPx = (heroHeightPx + titleSlotPx).coerceAtLeast(1f)
+        val cardCollapsed by remember(collapseSpanPx) {
+            derivedStateOf { scrollState.value > collapseSpanPx * 0.72f }
+        }
+
+        // Exact visible card box inside PostcardFaces for the active face (handles landscape, portrait, and square)
+        val activeAspect = if (back && card.back != null) backAspect else frontAspect
+        val actualCardW = minOf(heroWidth, heroHeight * activeAspect)
+        val actualCardH = actualCardW / activeAspect
+        val miniScale = minOf(40.dp / actualCardW, 30.dp / actualCardH).coerceIn(0.06f, 0.30f)
+        val shrunkCardW = actualCardW * miniScale
+
+        val startCenterXPx = with(density) { (maxWidth / 2).toPx() }
+        val startCenterYPx = topBarPx + heroHeightPx / 2f
+        val endCenterXPx = with(density) { (52.dp + shrunkCardW / 2).toPx() }
+        val endCenterYPx = topBarPx / 2f
+
+        val collapsedTitleScale = 0.82f
+        val collapsedTitleX = 52.dp + shrunkCardW + 10.dp
+        val titleLayoutWidth = minOf(
+            maxWidth - 32.dp,
+            ((maxWidth - collapsedTitleX - 102.dp) / collapsedTitleScale).coerceAtLeast(100.dp)
+        )
+        val maxWidthPx = with(density) { maxWidth.toPx() }
+        val minEdgeXPx = with(density) { 16.dp.toPx() }
+        val collapsedXPx = with(density) { collapsedTitleX.toPx() }
+
+        // 1. Solid Top Bar (clips scrolled cards underneath)
+        Column(
+            Modifier
+                .align(Alignment.TopStart)
+                .fillMaxWidth()
+                .height(topBarHeight)
+                .zIndex(2f)
+                .background(MaterialTheme.colorScheme.surface)
+                .detailContentTransition(
+                    enter = fadeIn(tween(220, delayMillis = 40)),
+                    exit = fadeOut(tween(120))
+                )
+        ) {
+            Row(
+                Modifier
+                    .fillMaxWidth()
+                    .weight(1f)
+                    .padding(horizontal = 4.dp),
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                IconButton({ album.selected = null }) {
+                    Icon(Icons.AutoMirrored.Filled.ArrowBack, "Back")
+                }
+                Spacer(Modifier.weight(1f))
+                IconButton(
+                    onClick = { exporting = true },
+                    modifier = Modifier.semantics { contentDescription = "Export postcard" }
+                ) {
+                    CompositionLocalProvider(LocalContentColor provides MaterialTheme.colorScheme.onSurfaceVariant) {
+                        ExportIcon(Modifier.size(20.dp))
+                    }
+                }
+                IconButton({ cardMenuOpen = true }) {
+                    Icon(Icons.Default.MoreVert, "Card options", Modifier.size(20.dp), tint = MaterialTheme.colorScheme.onSurfaceVariant)
+                }
+            }
+            HorizontalDivider(
+                Modifier.graphicsLayer {
+                    val p = (scrollState.value.toFloat() / collapseSpanPx).coerceIn(0f, 1f)
+                    alpha = ((p - 0.78f) / 0.22f).coerceIn(0f, 1f) * 0.45f
+                },
+                color = MaterialTheme.colorScheme.outlineVariant
+            )
+        }
+
+        // 2. Single continuous Postcard gliding & shrinking smoothly right into the Top Bar slot beside Back
+        Box(
+            Modifier
+                .align(Alignment.TopStart)
+                .zIndex(3f)
+                .padding(top = topBarHeight, start = 16.dp, end = 16.dp)
+                .fillMaxWidth()
+                .height(heroHeight)
+                .graphicsLayer {
+                    val p = (scrollState.value.toFloat() / collapseSpanPx).coerceIn(0f, 1f)
+                    if (p > 0f) {
+                        val scaleT = p * (1.45f - 0.45f * p)
+                        val s = 1f + (miniScale - 1f) * scaleT
+                        scaleX = s
+                        scaleY = s
+                        transformOrigin = TransformOrigin(0.5f, 0.5f)
+                        translationX = (endCenterXPx - startCenterXPx) * p
+                        translationY = (endCenterYPx - startCenterYPx) * p
+                    }
+                }
+        ) {
+            if (frontImage != null) {
+                key(card.front.file, card.back?.file) {
+                    PostcardFaces(
+                        frontImage, backImage, back, { album.showBack = !back }, ::scan,
+                        Modifier.fillMaxWidth(),
+                        onDelete = { album.delete(card) },
+                        onSwap = { album.run { album.shelf.swap(card) } },
+                        onEdit = { editor = "Edit title" },
+                        onRetake = { album.startRetake(card, it) },
+                        onExport = { exporting = true },
+                        externalMenuOpen = cardMenuOpen,
+                        onExternalMenuDismiss = { cardMenuOpen = false },
+                        heroEnabled = heroAtRest,
+                        enabled = heroAtRest,
+                        cardTitle = card.label,
+                        cardId = card.id,
+                        hasBack = card.back != null,
+                        backAspect = card.back?.aspect
+                    )
+                }
+            } else {
+                Box(Modifier.fillMaxWidth().height(heroHeight), contentAlignment = Alignment.Center) {
+                    CircularProgressIndicator()
+                }
+            }
+        }
+
+        // Tap target over the collapsed mini-postcard in the Top Bar to smoothly expand back to top
+        if (cardCollapsed) {
+            Box(
+                Modifier
+                    .align(Alignment.TopStart)
+                    .zIndex(4f)
+                    .offset(x = 50.dp, y = 8.dp)
+                    .size(shrunkCardW + 8.dp, 40.dp)
+                    .clip(RoundedCornerShape(6.dp))
+                    .semantics { contentDescription = "Scroll to postcard" }
+                    .clickable {
+                        scope.launch {
+                            scrollState.animateScrollTo(0, spring(stiffness = Spring.StiffnessMediumLow))
+                        }
+                    }
+            )
+        }
+
+        // 3. Single continuous Title: centered below postcard at rest, gliding smoothly beside mini-postcard in Top Bar
+        Row(
+            Modifier
+                .align(Alignment.TopStart)
+                .zIndex(3f)
+                .widthIn(max = titleLayoutWidth)
+                .layout { measurable, constraints ->
+                    val placeable = measurable.measure(constraints)
+                    layout(placeable.width, placeable.height) {
+                        val p = (scrollState.value.toFloat() / collapseSpanPx).coerceIn(0f, 1f)
+                        val xT = p * p * (3f - 2f * p)
+                        val expandedX = ((maxWidthPx - placeable.width) / 2f).coerceAtLeast(minEdgeXPx)
+                        val expandedY = topBarPx + heroHeightPx + (titleSlotPx - placeable.height) / 2f
+                        val collapsedY = (topBarPx - placeable.height) / 2f
+                        val x = expandedX + (collapsedXPx - expandedX) * xT
+                        val y = expandedY + (collapsedY - expandedY) * p
+                        placeable.placeRelative(x.roundToInt(), y.roundToInt())
+                    }
+                }
+                .detailContentTransition()
+                .graphicsLayer {
+                    val p = (scrollState.value.toFloat() / collapseSpanPx).coerceIn(0f, 1f)
+                    val s = 1f - (1f - collapsedTitleScale) * p
+                    scaleX = s
+                    scaleY = s
+                    transformOrigin = TransformOrigin(0f, 0.5f)
+                }
+                .clip(RoundedCornerShape(8.dp))
+                .clickable(onClickLabel = "Edit title") { editor = "Edit title" }
+                .padding(vertical = 2.dp),
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            Text(
+                card.label,
+                Modifier.weight(1f, fill = false),
+                style = MaterialTheme.typography.headlineSmall,
+                fontWeight = FontWeight.SemiBold,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis
+            )
+            Spacer(Modifier.width(6.dp))
+            Icon(
+                Icons.Default.Edit,
+                null,
+                Modifier
+                    .size(16.dp)
+                    .graphicsLayer {
+                        val p = (scrollState.value.toFloat() / collapseSpanPx).coerceIn(0f, 1f)
+                        alpha = (1f - p * 2.4f).coerceIn(0f, 1f)
+                    },
+                tint = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.7f)
+            )
+        }
+
+        // 4. Scrollable metadata cards clipped strictly below Top Bar
+        Column(
+            Modifier
+                .fillMaxSize()
+                .padding(top = topBarHeight)
+                .clipToBounds()
+                .verticalScroll(scrollState)
+                .imePadding()
+                .padding(horizontal = 16.dp)
+        ) {
+            Spacer(Modifier.height(heroHeight + titleSlotHeight))
+
+            Column(
+                Modifier
+                    .fillMaxWidth()
+                    .zIndex(1f)
+                    .detailContentTransition(),
+                verticalArrangement = Arrangement.spacedBy(12.dp)
+            ) {
+
+            // 1-tap auto-fill banner for fresh cards when OCR detected structured details
+            val isFreshInfo = card.name.isBlank() && card.company.isBlank() && card.methods.isEmpty()
+            val detectedCompany = options.companies.firstOrNull().orEmpty()
+            val hasDetectedInfo = suggestedName.isNotBlank() || detectedCompany.isNotBlank() || autoFillMethods.isNotEmpty()
+            AnimatedVisibility(visible = isFreshInfo && hasDetectedInfo) {
+                Surface(
+                    shape = RoundedCornerShape(16.dp),
+                    color = MaterialTheme.colorScheme.primaryContainer,
+                    modifier = Modifier.fillMaxWidth()
+                ) {
+                    Row(
+                        Modifier.padding(horizontal = 14.dp, vertical = 10.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(10.dp)
+                    ) {
+                        Column(Modifier.weight(1f)) {
+                            Text(
+                                "Detected card details",
+                                style = MaterialTheme.typography.labelLarge,
+                                color = MaterialTheme.colorScheme.onPrimaryContainer
+                            )
+                            val preview = buildList {
+                                if (suggestedName.isNotBlank()) add(suggestedName)
+                                if (detectedCompany.isNotBlank()) add(detectedCompany)
+                                autoFillMethods.take(2).forEach { add(it.value) }
+                            }.joinToString(" · ")
+                            Text(
+                                preview,
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onPrimaryContainer.copy(alpha = 0.85f),
+                                maxLines = 2,
+                                overflow = TextOverflow.Ellipsis
+                            )
+                        }
+                        FilledTonalButton(
+                            onClick = {
+                                album.run {
+                                    album.shelf.edit(
+                                        card.id,
+                                        name = suggestedName.ifBlank { null },
+                                        company = detectedCompany.ifBlank { null },
+                                        methods = autoFillMethods.ifEmpty { null }
+                                    )
+                                }
+                            },
+                            contentPadding = PaddingValues(horizontal = 14.dp, vertical = 6.dp)
+                        ) {
+                            Text("Fill all")
+                        }
+                    }
+                }
+            }
+
+            // 1. Standalone Person section (Name + Organization)
+            SectionCard(
+                title = "Person",
+                icon = { Icon(Icons.Default.Person, null, Modifier.size(18.dp), tint = MaterialTheme.colorScheme.primary) },
+                trailing = {
+                    if (previousPeople.isNotEmpty()) Box {
+                        TextButton({ savedMenu = true }, contentPadding = PaddingValues(horizontal = 8.dp)) {
+                            Text("Use saved")
+                        }
+                        DropdownMenu(savedMenu, { savedMenu = false }, Modifier.heightIn(max = 320.dp)) {
+                            previousPeople.forEach { other ->
+                                DropdownMenuItem(
+                                    text = {
+                                        Column {
+                                            Text(other.name.ifBlank { other.company }, fontWeight = FontWeight.Medium)
+                                            if (other.name.isNotBlank() && other.company.isNotBlank()) {
+                                                Text(other.company, style = MaterialTheme.typography.bodySmall,
+                                                    color = MaterialTheme.colorScheme.onSurfaceVariant)
+                                            }
+                                        }
+                                    },
+                                    onClick = {
+                                        savedMenu = false
+                                        album.run {
+                                            album.shelf.edit(
+                                                card.id,
+                                                name = other.name,
+                                                company = other.company,
+                                                methods = other.methods
+                                            )
+                                        }
+                                    }
+                                )
+                            }
+                        }
+                    }
+                }
+            ) {
+                SingleInlineField(
+                    label = "Name",
+                    value = card.name,
+                    placeholder = "Tap to add name",
+                    isEditing = editingTarget == PickTarget.NAME,
+                    draft = inlineDraft,
+                    saving = savingInline,
+                    hasCardText = hasCardText,
+                    suggestedHint = if (card.name.isBlank() && suggestedName.isNotBlank()) suggestedName else null,
+                    onDraftChange = { inlineDraft = it },
+                    onStartEdit = { startInline(PickTarget.NAME, card.name) },
+                    onSave = { applyValue(PickTarget.NAME, inlineDraft) },
+                    onCancel = ::cancelInline,
+                    onCopy = { copyText(card.name, "Copied name") },
+                    onPick = {
+                        pickRequest = PickRequest(
+                            target = PickTarget.NAME,
+                            initialValue = if (editingTarget == PickTarget.NAME) inlineDraft else card.name
+                        )
+                    },
+                    onQuickUseSuggested = { applyValue(PickTarget.NAME, suggestedName) }
+                )
+                HorizontalDivider(Modifier.padding(vertical = 4.dp), color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.5f))
+                SingleInlineField(
+                    label = "Organization",
+                    value = card.company,
+                    placeholder = "Tap to add organization",
+                    isEditing = editingTarget == PickTarget.COMPANY,
+                    draft = inlineDraft,
+                    saving = savingInline,
+                    hasCardText = hasCardText,
+                    suggestedHint = if (card.company.isBlank() && detectedCompany.isNotBlank()) detectedCompany else null,
+                    onDraftChange = { inlineDraft = it },
+                    onStartEdit = { startInline(PickTarget.COMPANY, card.company) },
+                    onSave = { applyValue(PickTarget.COMPANY, inlineDraft) },
+                    onCancel = ::cancelInline,
+                    onCopy = { copyText(card.company, "Copied organization") },
+                    onPick = {
+                        pickRequest = PickRequest(
+                            target = PickTarget.COMPANY,
+                            initialValue = if (editingTarget == PickTarget.COMPANY) inlineDraft else card.company
+                        )
+                    },
+                    onQuickUseSuggested = { applyValue(PickTarget.COMPANY, detectedCompany) }
+                )
+            }
+
+            // 2. Standalone Address section (supports multiple addresses + pick from text)
+            val addressIndices = card.methods.indices.filter { card.methods[it].type == ContactType.ADDRESS }
+            val selectedAddressKeys = addressIndices.map { card.methods[it].key }.toSet()
+            val suggestedAddresses = remember(options) { options.suggested(ContactType.ADDRESS) }
+            val unaddedAddressCount = suggestedAddresses.count { it.method.key !in selectedAddressKeys }
+            SectionCard(
+                title = "Address",
+                icon = { Icon(Icons.Default.LocationOn, null, Modifier.size(18.dp), tint = MaterialTheme.colorScheme.primary) },
+                trailing = {
+                    if (unaddedAddressCount > 0) {
+                        SuggestionBadge("$unaddedAddressCount suggested") {
+                            pickRequest = PickRequest(PickTarget.ADDRESS, multiSelect = true)
+                        }
+                    }
+                    if (hasCardText) {
+                        IconButton(
+                            { pickRequest = PickRequest(PickTarget.ADDRESS, multiSelect = true) },
+                            Modifier.semantics { contentDescription = "Pick Address from text" }
+                        ) { PickTextIcon() }
+                    }
+                    IconButton({ startInline(PickTarget.ADDRESS, "", index = -1) }) {
+                        Icon(Icons.Default.Add, "Add Address")
+                    }
+                }
+            ) {
+                if (addressIndices.isEmpty() && editingTarget != PickTarget.ADDRESS) {
+                    Text(
+                        if (hasCardText) "Tap + to add, or pick from card text" else "Tap + to add an address",
+                        Modifier
+                            .fillMaxWidth()
+                            .clickable {
+                                if (hasCardText) pickRequest = PickRequest(PickTarget.ADDRESS, multiSelect = true)
+                                else startInline(PickTarget.ADDRESS, "", index = -1)
+                            }
+                            .padding(vertical = 6.dp),
+                        style = MaterialTheme.typography.bodyMedium,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                }
+                addressIndices.forEachIndexed { ordinal, index ->
+                    val method = card.methods[index]
+                    val isEditingThis = editingTarget == PickTarget.ADDRESS && editingMethodIndex == index
+                    if (isEditingThis) {
+                        InlineMethodEditor(
+                            target = PickTarget.ADDRESS,
+                            label = "Address",
+                            description = "Address ${ordinal + 1}",
+                            draft = inlineDraft,
+                            saving = savingInline,
+                            hasCardText = hasCardText,
+                            onDraftChange = { inlineDraft = it },
+                            onSave = { applyValue(PickTarget.ADDRESS, inlineDraft, editingIndex = index) },
+                            onCancel = ::cancelInline,
+                            onPick = {
+                                pickRequest = PickRequest(
+                                    target = PickTarget.ADDRESS,
+                                    initialValue = inlineDraft,
+                                    editingIndex = index
+                                )
+                            }
+                        )
+                    } else {
+                        MethodDisplayRow(
+                            method = method,
+                            description = "Address ${ordinal + 1}",
+                            hasCardText = hasCardText,
+                            showPlatform = false,
+                            onEdit = { startInline(PickTarget.ADDRESS, method.value, index = index) },
+                            onChangePlatform = null,
+                            onPick = {
+                                pickRequest = PickRequest(
+                                    target = PickTarget.ADDRESS,
+                                    initialValue = method.value,
+                                    editingIndex = index
+                                )
+                            },
+                            onCopy = { copyText(method.value, "Copied address") },
+                            onContact = null,
+                            onUseAsName = {
+                                album.run {
+                                    val remaining = card.methods.filterIndexed { i, _ -> i != index }
+                                    album.shelf.edit(card.id, name = method.value, methods = remaining)
+                                }
+                            },
+                            onRemove = { replaceMethod(index, null) }
+                        )
+                    }
+                }
+                if (editingTarget == PickTarget.ADDRESS && editingMethodIndex == -1) {
+                    InlineMethodEditor(
+                        target = PickTarget.ADDRESS,
+                        label = "Address",
+                        description = "Address ${addressIndices.size + 1}",
+                        draft = inlineDraft,
+                        saving = savingInline,
+                        hasCardText = hasCardText,
+                        onDraftChange = { inlineDraft = it },
+                        onSave = { applyValue(PickTarget.ADDRESS, inlineDraft) },
+                        onCancel = ::cancelInline,
+                        onPick = { pickRequest = PickRequest(PickTarget.ADDRESS, initialValue = inlineDraft) }
+                    )
+                }
+            }
+
+            // 3. Flexible Contact section: Phone & Email as base slots + dynamic Social accounts
+            val socialIndices = card.methods.indices.filter {
+                val type = card.methods[it].type
+                type != ContactType.PHONE && type != ContactType.EMAIL && type != ContactType.ADDRESS
+            }
+            val savedMethodKeys = card.methods.map { it.key }.toSet()
+            val suggestedSocials = remember(options, savedMethodKeys) {
+                options.suggestions.map { it.method }.filter {
+                    it.type != ContactType.PHONE && it.type != ContactType.EMAIL &&
+                        it.type != ContactType.ADDRESS && it.key !in savedMethodKeys
+                }
+            }
+            SectionCard(
+                title = "Contact",
+                icon = { Icon(Icons.Default.Call, null, Modifier.size(18.dp), tint = MaterialTheme.colorScheme.primary) },
+                trailing = {
+                    TextButton(
+                        onClick = { socialRequest = SocialEditorRequest() },
+                        contentPadding = PaddingValues(horizontal = 8.dp)
+                    ) {
+                        Icon(Icons.Default.Add, null, Modifier.size(16.dp))
+                        Spacer(Modifier.width(4.dp))
+                        Text("Social")
+                    }
+                }
+            ) {
+                // Core slots: Phone and Email
+                coreContactSlots.forEach { type ->
+                    val target = PickTarget.entries.first { it.contactType == type }
+                    val indices = card.methods.indices.filter { card.methods[it].type == type }
+                    val selectedKeys = indices.map { card.methods[it].key }.toSet()
+                    val suggested = remember(options, type) { options.suggested(type) }
+                    val unaddedCount = suggested.count { it.method.key !in selectedKeys }
+                    val addingHere = editingTarget == target && editingMethodIndex == -1
+
+                    Column(Modifier.fillMaxWidth()) {
+                        Row(
+                            Modifier
+                                .fillMaxWidth()
+                                .heightIn(min = 44.dp)
+                                .clickable {
+                                    if (hasCardText) pickRequest = PickRequest(target, multiSelect = true)
+                                    else startInline(target, "", index = -1)
+                                },
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            PlatformIcon(type.title, type, Modifier.size(16.dp))
+                            Spacer(Modifier.width(7.dp))
+                            Text(
+                                type.title,
+                                style = MaterialTheme.typography.labelLarge,
+                                color = MaterialTheme.colorScheme.primary
+                            )
+                            if (unaddedCount > 0) {
+                                Spacer(Modifier.width(8.dp))
+                                SuggestionBadge("$unaddedCount suggested") {
+                                    pickRequest = PickRequest(target, multiSelect = true)
+                                }
+                            }
+                            Spacer(Modifier.weight(1f))
+                            if (hasCardText) {
+                                IconButton(
+                                    onClick = { pickRequest = PickRequest(target, multiSelect = true) },
+                                    modifier = Modifier.size(38.dp).semantics {
+                                        contentDescription = "Pick ${type.title} from text"
+                                    }
+                                ) { PickTextIcon() }
+                            }
+                            IconButton(
+                                onClick = { startInline(target, "", index = -1) },
+                                modifier = Modifier.size(38.dp)
+                            ) {
+                                Icon(Icons.Default.Add, "Add ${type.title}", Modifier.size(20.dp))
+                            }
+                        }
+
+                        indices.forEachIndexed { ordinal, index ->
+                            val method = card.methods[index]
+                            val desc = "${type.title} ${ordinal + 1}"
+                            val isEditingThis = editingTarget == target && editingMethodIndex == index
+                            if (isEditingThis) {
+                                InlineMethodEditor(
+                                    target = target,
+                                    label = type.title,
+                                    description = desc,
+                                    draft = inlineDraft,
+                                    saving = savingInline,
+                                    hasCardText = hasCardText,
+                                    onDraftChange = { inlineDraft = it },
+                                    onSave = { applyValue(target, inlineDraft, editingIndex = index) },
+                                    onCancel = ::cancelInline,
+                                    onPick = {
+                                        pickRequest = PickRequest(
+                                            target = target,
+                                            initialValue = inlineDraft,
+                                            editingIndex = index
+                                        )
+                                    }
+                                )
+                            } else {
+                                MethodDisplayRow(
+                                    method = method,
+                                    description = desc,
+                                    hasCardText = hasCardText,
+                                    showPlatform = false,
+                                    onEdit = { startInline(target, method.value, index = index) },
+                                    onChangePlatform = null,
+                                    onPick = {
+                                        pickRequest = PickRequest(
+                                            target = target,
+                                            initialValue = method.value,
+                                            editingIndex = index
+                                        )
+                                    },
+                                    onCopy = { copyText(method.value, "Copied ${type.title.lowercase()}") },
+                                    onContact = { openContactMethod(context, method, album::message) },
+                                    onUseAsName = {
+                                        album.run {
+                                            val remaining = card.methods.filterIndexed { i, _ -> i != index }
+                                            album.shelf.edit(card.id, name = method.value, methods = remaining)
+                                        }
+                                    },
+                                    onRemove = { replaceMethod(index, null) }
+                                )
+                            }
+                        }
+
+                        if (addingHere) {
+                            InlineMethodEditor(
+                                target = target,
+                                label = type.title,
+                                description = "${type.title} ${indices.size + 1}",
+                                draft = inlineDraft,
+                                saving = savingInline,
+                                hasCardText = hasCardText,
+                                onDraftChange = { inlineDraft = it },
+                                onSave = { applyValue(target, inlineDraft) },
+                                onCancel = ::cancelInline,
+                                onPick = { pickRequest = PickRequest(target, initialValue = inlineDraft) }
+                            )
+                        }
+                        HorizontalDivider(
+                            Modifier.padding(vertical = 2.dp),
+                            color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.5f)
+                        )
+                    }
+                }
+
+                // Dynamic Social / Other accounts (added on demand — not hardcoded)
+                if (socialIndices.isNotEmpty()) {
+                    Column(Modifier.fillMaxWidth().padding(top = 4.dp)) {
+                        Text(
+                            "Social & accounts",
+                            Modifier.padding(vertical = 4.dp),
+                            style = MaterialTheme.typography.labelLarge,
+                            color = MaterialTheme.colorScheme.primary
+                        )
+                        socialIndices.forEachIndexed { ordinal, index ->
+                            val method = card.methods[index]
+                            val target = PickTarget.entries.firstOrNull { it.contactType == method.type } ?: PickTarget.OTHER
+                            val desc = "${method.platform} ${ordinal + 1}"
+                            val isEditingThis = editingTarget == target && editingMethodIndex == index
+                            if (isEditingThis) {
+                                InlineMethodEditor(
+                                    target = target,
+                                    label = method.platform,
+                                    description = desc,
+                                    draft = inlineDraft,
+                                    saving = savingInline,
+                                    hasCardText = hasCardText,
+                                    onDraftChange = { inlineDraft = it },
+                                    onSave = {
+                                        applyValue(target, inlineDraft, editingIndex = index, platformLabel = method.platform)
+                                    },
+                                    onCancel = ::cancelInline,
+                                    onPick = {
+                                        pickRequest = PickRequest(
+                                            target = target,
+                                            initialValue = inlineDraft,
+                                            editingIndex = index,
+                                            platformLabel = method.platform
+                                        )
+                                    }
+                                )
+                            } else {
+                                MethodDisplayRow(
+                                    method = method,
+                                    description = desc,
+                                    hasCardText = hasCardText,
+                                    showPlatform = true,
+                                    onEdit = { startInline(target, method.value, index = index) },
+                                    onChangePlatform = {
+                                        socialRequest = SocialEditorRequest(
+                                            initialPlatform = method.platform,
+                                            initialValue = method.value,
+                                            editingIndex = index
+                                        )
+                                    },
+                                    onPick = {
+                                        pickRequest = PickRequest(
+                                            target = target,
+                                            initialValue = method.value,
+                                            editingIndex = index,
+                                            platformLabel = method.platform
+                                        )
+                                    },
+                                    onCopy = { copyText(method.value, "Copied ${method.platform}") },
+                                    onContact = { openContactMethod(context, method, album::message) },
+                                    onUseAsName = {
+                                        album.run {
+                                            val remaining = card.methods.filterIndexed { i, _ -> i != index }
+                                            album.shelf.edit(card.id, name = method.value, methods = remaining)
+                                        }
+                                    },
+                                    onRemove = { replaceMethod(index, null) }
+                                )
+                            }
+                        }
+                    }
+                }
+
+                // 1-tap suggested social/website pills detected in OCR
+                if (suggestedSocials.isNotEmpty()) {
+                    FlowRow(
+                        modifier = Modifier.fillMaxWidth().padding(top = 6.dp),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        verticalArrangement = Arrangement.spacedBy(6.dp)
+                    ) {
+                        for (item in suggestedSocials) {
+                            AssistChip(
+                                onClick = { album.run { album.shelf.addMethod(card.id, item) } },
+                                leadingIcon = { PlatformIcon(item.platform, item.type, Modifier.size(16.dp)) },
+                                label = {
+                                    Text("${item.platform}: ${item.value}", maxLines = 1, overflow = TextOverflow.Ellipsis)
+                                }
+                            )
+                        }
+                    }
+                }
+
+                TextButton(
+                    onClick = { socialRequest = SocialEditorRequest() },
+                    modifier = Modifier.padding(top = 4.dp),
+                    contentPadding = PaddingValues(horizontal = 4.dp)
+                ) {
+                    Icon(Icons.Default.Add, null, Modifier.size(18.dp))
+                    Spacer(Modifier.width(6.dp))
+                    Text("Add social account")
+                }
+            }
+
+            // 4. Tags section
+            SectionCard(
+                title = "Tags",
+                trailing = {
+                    TextButton({ editor = "Edit tags" }) {
+                        Text(if (card.tags.isEmpty()) "Add tags" else "Edit")
+                    }
+                }
+            ) {
+                if (card.tags.isEmpty()) {
+                    Text(
+                        "No tags",
+                        Modifier.fillMaxWidth().clickable { editor = "Edit tags" }.padding(vertical = 4.dp),
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                } else {
+                    FlowRow(
+                        modifier = Modifier.fillMaxWidth().clickable { editor = "Edit tags" }.padding(top = 2.dp),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        verticalArrangement = Arrangement.spacedBy(6.dp)
+                    ) {
+                        for (tag in card.tags) {
+                            Text(
+                                tag,
+                                Modifier
+                                    .clip(RoundedCornerShape(14.dp))
+                                    .background(MaterialTheme.colorScheme.primaryContainer)
+                                    .padding(horizontal = 10.dp, vertical = 4.dp),
+                                style = MaterialTheme.typography.labelMedium,
+                                color = MaterialTheme.colorScheme.onPrimaryContainer
+                            )
+                        }
+                    }
+                }
+            }
+
+            // 5. Standalone Notes section
+            SectionCard(
+                title = "Notes",
+                trailing = {
+                    if (card.notes.isNotBlank() && editingTarget != PickTarget.NOTES) {
+                        IconButton({ copyText(card.notes, "Copied notes") }, Modifier.size(38.dp)) {
+                            CopyIcon()
+                        }
+                    }
+                    if (hasCardText) {
+                        IconButton(
+                            { pickRequest = PickRequest(PickTarget.NOTES, initialValue = card.notes) },
+                            Modifier.size(38.dp)
+                        ) { PickTextIcon() }
+                    }
+                    IconButton(
+                        { startInline(PickTarget.NOTES, card.notes) },
+                        Modifier.size(38.dp)
+                    ) {
+                        Icon(Icons.Default.Edit, "Edit notes", Modifier.size(18.dp), tint = MaterialTheme.colorScheme.onSurfaceVariant)
+                    }
+                }
+            ) {
+                if (editingTarget == PickTarget.NOTES) {
+                    InlineMethodEditor(
+                        target = PickTarget.NOTES,
+                        label = "Notes",
+                        description = "Notes",
+                        draft = inlineDraft,
+                        saving = savingInline,
+                        hasCardText = hasCardText,
+                        onDraftChange = { inlineDraft = it },
+                        onSave = { applyValue(PickTarget.NOTES, inlineDraft) },
+                        onCancel = ::cancelInline,
+                        onPick = { pickRequest = PickRequest(PickTarget.NOTES, initialValue = inlineDraft) }
+                    )
+                } else {
+                    Text(
+                        card.notes.ifBlank { "Tap to add a note" },
+                        Modifier
+                            .fillMaxWidth()
+                            .clickable { startInline(PickTarget.NOTES, card.notes) }
+                            .padding(vertical = 4.dp),
+                        style = MaterialTheme.typography.bodyMedium,
+                        color = if (card.notes.isBlank()) MaterialTheme.colorScheme.onSurfaceVariant
+                        else MaterialTheme.colorScheme.onSurface
+                    )
+                }
+            }
+
+            // 6. Recognized text section with direct select-to-fill into any field (including Social)
+            if (side != null) {
+                SectionCard(
+                    title = if (side.correction != null) "Recognized text · Edited" else "Recognized text",
+                    trailing = {
+                        if (side.text.isNotBlank()) {
+                            FilterChip(
+                                selected = selectToFill,
+                                onClick = { selectToFill = !selectToFill },
+                                label = { Text("Select to fill") }
+                            )
+                            IconButton({ copyText(side.text, "Copied text") }, Modifier.size(38.dp)) {
+                                CopyIcon()
+                            }
+                        }
+                        IconButton({ editor = "Review text" }, Modifier.size(38.dp)) {
+                            Icon(Icons.Default.Edit, "Review", Modifier.size(18.dp), tint = MaterialTheme.colorScheme.onSurfaceVariant)
+                        }
+                    }
+                ) {
+                    if (side.text.isNotBlank() && selectToFill) {
+                        QuickSelectTextAssigner(
+                            text = side.text,
+                            card = card,
+                            onAssign = { target, span -> applyValue(target, span, notify = true) },
+                            onAssignSocial = { span ->
+                                val parsed = parseMethod(span)
+                                val guessedPlatform = when {
+                                    parsed.label.isNotBlank() -> parsed.platform
+                                    parsed.type == ContactType.WECHAT -> "WeChat"
+                                    parsed.type == ContactType.WEBSITE -> "Website"
+                                    else -> "WeChat"
+                                }
+                                socialRequest = SocialEditorRequest(
+                                    initialPlatform = guessedPlatform,
+                                    initialValue = if (parsed.label.isNotBlank() || parsed.type == ContactType.WECHAT) parsed.value else span
+                                )
+                            },
+                            onCopy = { span -> copyText(span, "Copied selection") }
+                        )
+                    } else {
+                        SelectionContainer {
+                            Text(
+                                side.text.ifBlank {
+                                    when (side.state) {
+                                        "pending" -> "Reading text…"
+                                        "failed" -> "Text recognition failed"
+                                        else -> "No text found"
+                                    }
+                                },
+                                Modifier.fillMaxWidth().padding(vertical = 2.dp),
+                                style = MaterialTheme.typography.bodyMedium
+                            )
+                        }
+                    }
+                    Row(
+                        Modifier.fillMaxWidth().padding(top = 6.dp),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        if (side.state != "pending") {
+                            TextButton({ album.run { album.shelf.retry(side) } }) {
+                                Text("Read again")
+                            }
+                        }
+                        if (side.text.isNotBlank() && !selectToFill) {
+                            TextButton({ editor = "Review text" }) {
+                                Text("Review & edit")
+                            }
+                        }
+                    }
+                }
+            }
+
+            Spacer(Modifier.height(24.dp))
+            }
+        }
+    }
+
+    socialRequest?.let { req ->
+        AddSocialAccountSheet(
+            initialPlatform = req.initialPlatform,
+            initialValue = req.initialValue,
+            isEditing = req.editingIndex != null,
+            hasCardText = hasCardText,
+            onPickFromText = { chosenPlatform, currentVal ->
+                val target = when (chosenPlatform.lowercase()) {
+                    "wechat", "weixin", "微信" -> PickTarget.WECHAT
+                    "website", "web", "url" -> PickTarget.WEBSITE
+                    else -> PickTarget.OTHER
+                }
+                socialRequest = null
+                pickRequest = PickRequest(
+                    target = target,
+                    initialValue = currentVal,
+                    editingIndex = req.editingIndex,
+                    platformLabel = chosenPlatform
+                )
+            },
+            onSave = { method ->
+                val editIdx = req.editingIndex
+                if (editIdx != null && editIdx in card.methods.indices) {
+                    replaceMethod(editIdx, method)
+                } else {
+                    album.run { album.shelf.addMethod(card.id, method) }
+                }
+            },
+            onDismiss = { socialRequest = null }
+        )
+    }
+
+    pickRequest?.let { req ->
+        val selectedKeys = req.target.contactType?.let { type ->
+            card.methods.filter { it.type == type }.map { it.key }.toSet()
+        }.orEmpty()
+        QuickTextPickerSheet(
+            target = req.target,
+            frontText = frontText,
+            backText = backText,
+            initialValue = req.initialValue,
+            titleOverride = req.platformLabel.takeIf { it.isNotBlank() },
+            selectedKeys = selectedKeys,
+            multiToggle = if (req.multiSelect && req.target.contactType != null) ::toggleMethod else null,
+            onApply = { value ->
+                applyValue(req.target, value, editingIndex = req.editingIndex, platformLabel = req.platformLabel)
+            },
+            onDismiss = { pickRequest = null }
+        )
+    }
+
+    if (editor.isNotEmpty()) {
+        EditSheet(
+            title = editor,
+            album = album,
+            card = card,
+            side = side ?: card.front,
+            cards = cards,
+            hasCardText = hasCardText,
+            onPickTitle = { current ->
+                editor = ""
+                pickRequest = PickRequest(PickTarget.TITLE, initialValue = current)
+            },
+            close = { editor = "" }
+        )
+    }
+
+    if (exporting) {
+        ExportSheet(
+            cards = listOf(card),
+            album = album,
+            onDismiss = { exporting = false },
+            onDone = { msg ->
+                exporting = false
+                album.message(msg)
+            }
+        )
+    }
+}
+
+@Composable
+private fun SuggestionBadge(label: String, onClick: () -> Unit) {
+    Text(
+        label,
+        Modifier
+            .clip(RoundedCornerShape(12.dp))
+            .background(MaterialTheme.colorScheme.primaryContainer)
+            .clickable(onClick = onClick)
+            .padding(horizontal = 8.dp, vertical = 3.dp),
+        style = MaterialTheme.typography.labelSmall,
+        color = MaterialTheme.colorScheme.onPrimaryContainer
+    )
+}
+
+@Composable
+private fun SingleInlineField(
+    label: String,
+    value: String,
+    placeholder: String,
+    isEditing: Boolean,
+    draft: String,
+    saving: Boolean,
+    hasCardText: Boolean,
+    suggestedHint: String?,
+    onDraftChange: (String) -> Unit,
+    onStartEdit: () -> Unit,
+    onSave: () -> Unit,
+    onCancel: () -> Unit,
+    onCopy: () -> Unit,
+    onPick: () -> Unit,
+    onQuickUseSuggested: () -> Unit
+) {
+    if (isEditing) {
+        Column(Modifier.fillMaxWidth().padding(vertical = 4.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+            OutlinedTextField(
+                value = draft,
+                onValueChange = onDraftChange,
+                modifier = Modifier.fillMaxWidth().semantics { contentDescription = label },
+                label = { Text(label) },
+                singleLine = true,
+                keyboardOptions = KeyboardOptions(imeAction = ImeAction.Done),
+                keyboardActions = KeyboardActions(onDone = { onSave() }),
+                trailingIcon = {
+                    if (draft.isNotEmpty()) {
+                        IconButton({ onDraftChange("") }) { Icon(Icons.Default.Close, "Clear $label") }
+                    }
+                }
+            )
+            Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+                if (hasCardText) {
+                    TextButton(onPick, contentPadding = PaddingValues(horizontal = 8.dp)) {
+                        PickTextIcon(Modifier.size(16.dp))
+                        Spacer(Modifier.width(4.dp))
+                        Text("Pick text")
+                    }
+                }
+                Spacer(Modifier.weight(1f))
+                TextButton(onCancel, enabled = !saving) { Text("Cancel") }
+                Button(onSave, enabled = !saving, contentPadding = PaddingValues(horizontal = 16.dp, vertical = 6.dp)) {
+                    Text("Save")
+                }
+            }
+        }
+    } else {
+        Row(
+            Modifier.fillMaxWidth().heightIn(min = 46.dp).clickable(onClick = onStartEdit).padding(vertical = 4.dp),
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            Column(Modifier.weight(1f)) {
+                Text(label, style = MaterialTheme.typography.labelMedium, color = MaterialTheme.colorScheme.primary)
+                Text(
+                    value.ifBlank { placeholder },
+                    style = MaterialTheme.typography.bodyLarge,
+                    fontWeight = if (value.isNotBlank()) FontWeight.Medium else FontWeight.Normal,
+                    color = if (value.isNotBlank()) MaterialTheme.colorScheme.onSurface
+                    else MaterialTheme.colorScheme.onSurfaceVariant
+                )
+                if (suggestedHint != null) {
+                    Spacer(Modifier.height(4.dp))
+                    SuggestionBadge("Use \"$suggestedHint\"", onQuickUseSuggested)
+                }
+            }
+            if (value.isNotBlank()) {
+                IconButton(onCopy, Modifier.size(38.dp)) { CopyIcon() }
+            }
+            if (hasCardText) {
+                IconButton(onPick, Modifier.size(38.dp).semantics { contentDescription = "Pick $label from text" }) {
+                    PickTextIcon()
+                }
+            }
+            IconButton(onStartEdit, Modifier.size(38.dp)) {
+                Icon(Icons.Default.Edit, "Edit $label", Modifier.size(18.dp), tint = MaterialTheme.colorScheme.onSurfaceVariant)
+            }
+        }
+    }
+}
+
+@Composable
+private fun InlineMethodEditor(
+    target: PickTarget,
+    label: String,
+    description: String,
+    draft: String,
+    saving: Boolean,
+    hasCardText: Boolean,
+    onDraftChange: (String) -> Unit,
+    onSave: () -> Unit,
+    onCancel: () -> Unit,
+    onPick: () -> Unit
+) {
+    Column(Modifier.fillMaxWidth().padding(bottom = 8.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+        OutlinedTextField(
+            value = draft,
+            onValueChange = onDraftChange,
+            modifier = Modifier.fillMaxWidth().semantics { contentDescription = description },
+            label = { Text(label) },
+            singleLine = !target.multiLine,
+            minLines = if (target.multiLine) 2 else 1,
+            maxLines = if (target.multiLine) 4 else 2,
+            keyboardOptions = KeyboardOptions(
+                keyboardType = target.keyboardType,
+                imeAction = if (target.multiLine) ImeAction.Default else ImeAction.Done
+            ),
+            keyboardActions = KeyboardActions(onDone = { onSave() }),
+            trailingIcon = {
+                if (draft.isNotEmpty()) {
+                    IconButton({ onDraftChange("") }) { Icon(Icons.Default.Close, "Clear $description") }
+                }
+            }
+        )
+        Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+            if (hasCardText) {
+                TextButton(onPick, contentPadding = PaddingValues(horizontal = 8.dp)) {
+                    PickTextIcon(Modifier.size(16.dp))
+                    Spacer(Modifier.width(4.dp))
+                    Text("Pick text")
+                }
+            }
+            Spacer(Modifier.weight(1f))
+            TextButton(onCancel, enabled = !saving) { Text("Cancel") }
+            Button(onSave, enabled = !saving, contentPadding = PaddingValues(horizontal = 16.dp, vertical = 6.dp)) {
+                Text("Save")
+            }
+        }
+    }
+}
+
+@Composable
+private fun MethodDisplayRow(
+    method: ContactMethod,
+    description: String,
+    hasCardText: Boolean,
+    showPlatform: Boolean,
+    onEdit: () -> Unit,
+    onChangePlatform: (() -> Unit)?,
+    onPick: () -> Unit,
+    onCopy: () -> Unit,
+    onContact: (() -> Unit)?,
+    onUseAsName: () -> Unit,
+    onRemove: () -> Unit
+) {
+    var menu by remember { mutableStateOf(false) }
+    val accent = platformAccentColor(method.platform, method.type)
+    Row(
+        Modifier
+            .fillMaxWidth()
+            .heightIn(min = 50.dp)
+            .clip(RoundedCornerShape(12.dp))
+            .clickable(onClick = onEdit)
+            .padding(start = 4.dp, top = 5.dp, bottom = 5.dp),
+        verticalAlignment = Alignment.CenterVertically
+    ) {
+        if (showPlatform) {
+            ContactPlatformBadge(method, size = 34.dp, iconSize = 18.dp)
+            Spacer(Modifier.width(10.dp))
+        }
+        Column(Modifier.weight(1f).padding(end = 4.dp)) {
+            if (showPlatform) {
+                Text(
+                    method.platform,
+                    style = MaterialTheme.typography.labelSmall,
+                    fontWeight = FontWeight.Medium,
+                    color = accent
+                )
+            }
+            Text(method.value, style = MaterialTheme.typography.bodyMedium)
+        }
+        if (onContact != null) {
+            IconButton(
+                onClick = onContact,
+                modifier = Modifier.size(36.dp).semantics {
+                    contentDescription = "Contact via ${method.platform} ${method.value}"
+                }
+            ) {
+                if (showPlatform) {
+                    CompositionLocalProvider(LocalContentColor provides accent) {
+                        OpenLinkIcon(Modifier.size(18.dp))
+                    }
+                } else {
+                    ContactMethodIcon(method)
+                }
+            }
+        }
+        IconButton(onCopy, Modifier.size(36.dp)) {
+            CopyIcon()
+        }
+        Box {
+            IconButton({ menu = true }, Modifier.size(36.dp)) {
+                Icon(Icons.Default.MoreVert, "Options for $description", Modifier.size(18.dp), tint = MaterialTheme.colorScheme.onSurfaceVariant)
+            }
+            DropdownMenu(menu, { menu = false }) {
+                if (onContact != null) {
+                    DropdownMenuItem(
+                        text = {
+                            Text(
+                                when (method.type) {
+                                    ContactType.PHONE -> "Call"
+                                    ContactType.EMAIL -> "Send email"
+                                    else -> "Contact via ${method.platform}"
+                                }
+                            )
+                        },
+                        onClick = { menu = false; onContact() }
+                    )
+                }
+                DropdownMenuItem(text = { Text("Edit") }, onClick = { menu = false; onEdit() })
+                if (onChangePlatform != null) {
+                    DropdownMenuItem(text = { Text("Change platform") }, onClick = { menu = false; onChangePlatform() })
+                }
+                if (hasCardText) {
+                    DropdownMenuItem(text = { Text("Pick from text") }, onClick = { menu = false; onPick() })
+                }
+                DropdownMenuItem(text = { Text("Copy") }, onClick = { menu = false; onCopy() })
+                DropdownMenuItem(text = { Text("Use as name") }, onClick = { menu = false; onUseAsName() })
+                DropdownMenuItem(
+                    text = { Text("Remove", color = MaterialTheme.colorScheme.error) },
+                    onClick = { menu = false; onRemove() }
+                )
+            }
+        }
+    }
+}
+
+private fun assignedBadgeFor(token: String, card: Card): String? {
+    val clean = token.trim()
+    if (clean.isEmpty()) return null
+    val norm = normalize(clean)
+    if (card.name.isNotBlank() && normalize(card.name) == norm) return "Name"
+    if (card.company.isNotBlank() && normalize(card.company) == norm) return "Org"
+    if (card.title.isNotBlank() && normalize(card.title) == norm) return "Title"
+    val matchedMethod = card.methods.firstOrNull { method ->
+        normalize(method.value) == norm ||
+            (method.type == ContactType.PHONE && method.value.filter(Char::isDigit).let { d ->
+                d.length >= 7 && d == clean.filter(Char::isDigit)
+            })
+    }
+    return matchedMethod?.platform
+}
+
+@OptIn(ExperimentalLayoutApi::class)
+@Composable
+private fun QuickSelectTextAssigner(
+    text: String,
+    card: Card,
+    onAssign: (PickTarget, String) -> Unit,
+    onAssignSocial: (String) -> Unit,
+    onCopy: (String) -> Unit
+) {
+    val lines = remember(text) {
+        text.lineSequence().map(String::trim).filter(String::isNotEmpty).map { it to tokenizeLine(it) }.toList()
+    }
+    var selectedIds by remember(text) { mutableStateOf(emptySet<Pair<Int, Int>>()) }
+    var trimming by remember(text) { mutableStateOf(false) }
+
+    val selectedBase = remember(lines, selectedIds) {
+        if (selectedIds.isEmpty()) return@remember ""
+        selectedIds
+            .groupBy { it.first }
+            .toSortedMap()
+            .entries
+            .joinToString("\n") { (lineIdx, pairs) ->
+                val rawLine = lines.getOrNull(lineIdx)?.first.orEmpty()
+                val tokens = lines.getOrNull(lineIdx)?.second.orEmpty()
+                val sortedTokens = pairs.map { it.second }.sorted().mapNotNull { tokens.getOrNull(it)?.text }
+                if (sortedTokens.size == 1) sortedTokens.first()
+                else {
+                    // Preserve original intervening separators when selecting multiple chunks on the same line.
+                    val firstStart = rawLine.indexOf(sortedTokens.first())
+                    val lastToken = sortedTokens.last()
+                    val lastStart = rawLine.lastIndexOf(lastToken)
+                    if (firstStart >= 0 && lastStart > firstStart) {
+                        rawLine.substring(firstStart, lastStart + lastToken.length).trim()
+                    } else sortedTokens.joinToString(" ")
+                }
+            }
+    }
+    var trimText by remember(selectedBase, trimming) { mutableStateOf(selectedBase) }
+    val activeSelection = remember(selectedBase, trimming, trimText) {
+        if (!trimming) selectedBase else trimText.trim()
+    }
+    val anchorLine = selectedIds.maxOfOrNull { it.first } ?: -1
+
+    fun clearSelection() {
+        selectedIds = emptySet()
+        trimming = false
+    }
+
+    Column(
+        Modifier.fillMaxWidth().padding(top = 4.dp).animateContentSize(),
+        verticalArrangement = Arrangement.spacedBy(8.dp)
+    ) {
+        Text(
+            "Tap text to fill fields · tap multiple to combine",
+            style = MaterialTheme.typography.bodySmall,
+            color = MaterialTheme.colorScheme.onSurfaceVariant
+        )
+        lines.forEachIndexed { lineIdx, (_, tokens) ->
+            Column(Modifier.fillMaxWidth(), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                FlowRow(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                    verticalArrangement = Arrangement.spacedBy(6.dp)
+                ) {
+                    tokens.forEachIndexed { tokIdx, token ->
+                        if (!token.selectable) {
+                            Box(
+                                Modifier.heightIn(min = 32.dp),
+                                contentAlignment = Alignment.CenterStart
+                            ) {
+                                Text(
+                                    token.text,
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                                )
+                            }
+                        } else {
+                            val id = lineIdx to tokIdx
+                            val isSelected = id in selectedIds
+                            val badge = remember(token.text, card.name, card.company, card.title, card.methods) {
+                                assignedBadgeFor(token.text, card)
+                            }
+                            val bg = when {
+                                isSelected -> MaterialTheme.colorScheme.primaryContainer
+                                badge != null -> MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.42f)
+                                else -> MaterialTheme.colorScheme.surfaceContainerHigh
+                            }
+                            val shape = RoundedCornerShape(10.dp)
+                            val borderMod = if (isSelected) {
+                                Modifier.border(BorderStroke(1.5.dp, MaterialTheme.colorScheme.primary), shape)
+                            } else Modifier
+                            Row(
+                                modifier = Modifier
+                                    .clip(shape)
+                                    .background(bg)
+                                    .then(borderMod)
+                                    .clickable {
+                                        selectedIds = if (isSelected) selectedIds - id else selectedIds + id
+                                        trimming = false
+                                    }
+                                    .heightIn(min = 32.dp)
+                                    .padding(horizontal = 10.dp, vertical = 5.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(6.dp)
+                            ) {
+                                Text(
+                                    token.text,
+                                    style = MaterialTheme.typography.bodyMedium,
+                                    fontWeight = if (isSelected) FontWeight.Medium else FontWeight.Normal,
+                                    color = if (isSelected) MaterialTheme.colorScheme.onPrimaryContainer
+                                    else MaterialTheme.colorScheme.onSurface
+                                )
+                                if (badge != null) {
+                                    Text(
+                                        badge,
+                                        style = MaterialTheme.typography.labelSmall,
+                                        color = MaterialTheme.colorScheme.primary
+                                    )
+                                }
+                            }
+                        }
+                    }
+                }
+
+                // Inline assignment bar opens right beneath the tapped line (zero separation from text).
+                AnimatedVisibility(visible = lineIdx == anchorLine && activeSelection.isNotEmpty()) {
+                    Surface(
+                        shape = RoundedCornerShape(14.dp),
+                        color = MaterialTheme.colorScheme.surfaceContainerHigh,
+                        border = BorderStroke(1.dp, MaterialTheme.colorScheme.primary.copy(alpha = 0.35f)),
+                        modifier = Modifier.fillMaxWidth()
+                    ) {
+                        Column(Modifier.padding(10.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                            Row(
+                                Modifier.fillMaxWidth(),
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
+                                Text(
+                                    if (trimming) "Edit selected text" else "Fill into field",
+                                    Modifier.weight(1f),
+                                    style = MaterialTheme.typography.labelMedium,
+                                    color = MaterialTheme.colorScheme.primary
+                                )
+                                TextButton(
+                                    onClick = { trimming = !trimming },
+                                    contentPadding = PaddingValues(horizontal = 8.dp, vertical = 0.dp)
+                                ) {
+                                    Text(if (trimming) "Reset" else "Edit")
+                                }
+                                TextButton(
+                                    onClick = { onCopy(activeSelection); clearSelection() },
+                                    contentPadding = PaddingValues(horizontal = 8.dp, vertical = 0.dp)
+                                ) {
+                                    Text("Copy")
+                                }
+                                IconButton(::clearSelection, Modifier.size(30.dp)) {
+                                    Icon(Icons.Default.Close, "Clear selection", Modifier.size(16.dp))
+                                }
+                            }
+                            if (trimming) {
+                                OutlinedTextField(
+                                    value = trimText,
+                                    onValueChange = { trimText = it },
+                                    modifier = Modifier.fillMaxWidth(),
+                                    maxLines = 4
+                                )
+                            }
+                            FlowRow(
+                                horizontalArrangement = Arrangement.spacedBy(6.dp),
+                                verticalArrangement = Arrangement.spacedBy(6.dp)
+                            ) {
+                                val targets = listOf(
+                                    PickTarget.NAME, PickTarget.COMPANY, PickTarget.ADDRESS,
+                                    PickTarget.PHONE, PickTarget.EMAIL, PickTarget.TITLE, PickTarget.NOTES
+                                )
+                                for (target in targets) {
+                                    Surface(
+                                        onClick = { onAssign(target, activeSelection); clearSelection() },
+                                        shape = RoundedCornerShape(10.dp),
+                                        color = MaterialTheme.colorScheme.primaryContainer
+                                    ) {
+                                        Text(
+                                            target.title,
+                                            Modifier.padding(horizontal = 11.dp, vertical = 6.dp),
+                                            style = MaterialTheme.typography.labelLarge,
+                                            color = MaterialTheme.colorScheme.onPrimaryContainer
+                                        )
+                                    }
+                                }
+                                Surface(
+                                    onClick = { onAssignSocial(activeSelection); clearSelection() },
+                                    shape = RoundedCornerShape(10.dp),
+                                    color = MaterialTheme.colorScheme.primaryContainer
+                                ) {
+                                    Text(
+                                        "Social…",
+                                        Modifier.padding(horizontal = 11.dp, vertical = 6.dp),
+                                        style = MaterialTheme.typography.labelLarge,
+                                        color = MaterialTheme.colorScheme.onPrimaryContainer
+                                    )
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+@OptIn(ExperimentalMaterial3Api::class)
+@Composable
+private fun EditSheet(
+    title: String,
+    album: Album,
+    card: Card,
+    side: Side,
+    cards: List<Card>,
+    hasCardText: Boolean,
+    onPickTitle: (String) -> Unit,
+    close: () -> Unit
+) {
+    val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
+    var text by rememberSaveable(title, card.id) {
+        mutableStateOf(
+            when (title) {
+                "Review text" -> side.text
+                "Edit title" -> card.title
+                else -> ""
+            }
+        )
+    }
+    var all by rememberSaveable(title, card.id) {
+        mutableStateOf(cards.flatMap { it.tags }.distinct().sortedBy(::tagKey))
+    }
+    var checked by rememberSaveable(title, card.id) { mutableStateOf(card.tags) }
+    var original by rememberSaveable(title, card.id) { mutableStateOf(false) }
+    var saving by remember { mutableStateOf(false) }
+    fun addTag() {
+        val label = cleanTags(listOf(text)).firstOrNull() ?: return
+        val tag = all.firstOrNull { tagKey(it) == tagKey(label) } ?: label
+        if (tag !in all) all = listOf(tag) + all
+        if (tag !in checked) checked = checked + tag
+        text = ""
+    }
+    ModalBottomSheet(onDismissRequest = close, sheetState = sheetState) {
+        Column(
+            Modifier
+                .fillMaxWidth()
+                .imePadding()
+                .verticalScroll(rememberScrollState())
+                .padding(horizontal = 20.dp, vertical = 8.dp),
+            verticalArrangement = Arrangement.spacedBy(10.dp)
+        ) {
+            Text(title, style = MaterialTheme.typography.titleLarge)
+            when (title) {
+                "Edit tags" -> {
+                    OutlinedTextField(
+                        text, { text = it.take(40) }, Modifier.fillMaxWidth(),
+                        label = { Text("New tag") }, singleLine = true, trailingIcon = {
+                            IconButton(::addTag, enabled = text.isNotBlank()) { Icon(Icons.Default.Add, "Add tag") }
+                        }, keyboardOptions = KeyboardOptions(imeAction = ImeAction.Done),
+                        keyboardActions = KeyboardActions(onDone = { addTag() })
+                    )
+                    Column(Modifier.heightIn(max = 265.dp).verticalScroll(rememberScrollState())) {
+                        for (tag in all) {
+                            Row(
+                                Modifier.fillMaxWidth().clickable {
+                                    checked = if (tag in checked) checked - tag else checked + tag
+                                }.heightIn(min = 48.dp),
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
+                                Text(tag, Modifier.weight(1f))
+                                Checkbox(tag in checked, null)
+                            }
+                        }
+                    }
+                }
+                "Review text" -> {
+                    Photo(album.shelf.file(side), "Original", Modifier.fillMaxWidth().heightIn(max = 190.dp), maxSide = 960)
+                    OutlinedTextField(
+                        text, { text = it; original = false }, Modifier.fillMaxWidth(),
+                        minLines = 3, maxLines = 8, label = { Text("Postcard text") }
+                    )
+                    TextButton({ text = side.raw; original = true }) { Text("Restore recognized text") }
+                }
+                else -> {
+                    OutlinedTextField(
+                        text, { text = it.take(80) }, Modifier.fillMaxWidth(),
+                        singleLine = true,
+                        label = { Text("Postcard title") },
+                        placeholder = { Text(card.autoLabel) },
+                        trailingIcon = {
+                            if (text.isNotEmpty()) {
+                                IconButton({ text = "" }) { Icon(Icons.Default.Close, "Clear title") }
+                            }
+                        }
+                    )
+                    if (hasCardText) {
+                        TextButton({ onPickTitle(text) }) {
+                            PickTextIcon(Modifier.size(16.dp))
+                            Spacer(Modifier.width(6.dp))
+                            Text("Pick from card text")
+                        }
+                    }
+                }
+            }
+            Button(
+                onClick = {
+                    saving = true
+                    album.run {
+                        try {
+                            when (title) {
+                                "Edit tags" -> { addTag(); album.shelf.setTags(card.id, checked) }
+                                "Review text" -> album.shelf.correct(side, if (original) null else text)
+                                else -> album.shelf.edit(card.id, title = text)
+                            }
+                            close()
+                        } finally { saving = false }
+                    }
+                },
+                enabled = !saving,
+                modifier = Modifier.fillMaxWidth().heightIn(min = 48.dp)
+            ) { Text("Save") }
+            Spacer(Modifier.height(10.dp))
+        }
+    }
+}
