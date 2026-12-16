@@ -15,6 +15,7 @@ import androidx.compose.animation.ExperimentalSharedTransitionApi
 import androidx.compose.animation.SharedTransitionLayout
 import androidx.compose.animation.animateColorAsState
 import androidx.compose.animation.core.FastOutSlowInEasing
+import androidx.compose.animation.core.animate
 import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.animation.core.spring
 import androidx.compose.animation.core.tween
@@ -58,14 +59,22 @@ import androidx.compose.runtime.saveable.rememberSaveableStateHolder
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.clipToBounds
+import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.hapticfeedback.HapticFeedbackType
+import androidx.compose.ui.input.nestedscroll.NestedScrollConnection
+import androidx.compose.ui.input.nestedscroll.NestedScrollSource
+import androidx.compose.ui.input.nestedscroll.nestedScroll
 import androidx.compose.ui.input.pointer.PointerEventPass
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.layout.layout
+import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalFocusManager
 import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.compose.ui.platform.LocalView
@@ -76,8 +85,10 @@ import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.Velocity
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import androidx.compose.ui.zIndex
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.lifecycle.viewModelScope
@@ -87,6 +98,7 @@ import java.io.File
 import java.text.DateFormat
 import java.util.Date
 import kotlin.math.abs
+import kotlin.math.roundToInt
 
 class MainActivity : ComponentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
@@ -493,9 +505,85 @@ internal fun Library(album: Album, cards: List<Card>) {
 
     val ready by album.shelf.ready.collectAsStateWithLifecycle()
     val focus = LocalFocusManager.current
+    val density = LocalDensity.current
+    val surfaceColor = MaterialTheme.colorScheme.surface
     val grid = rememberLazyStaggeredGridState()
     val scope = rememberCoroutineScope()
-    fun resetScroll() { scope.launch { grid.scrollToItem(0) } }
+    val newCount = remember(cards) { cards.count { it.isNew } }
+
+    var titleHeightPx by remember { mutableIntStateOf(with(density) { 54.dp.roundToPx() }) }
+    var headerHeightPx by remember { mutableIntStateOf(with(density) { (if (tags.isNotEmpty()) 164.dp else 128.dp).roundToPx() }) }
+    var headerOffsetPx by remember { mutableFloatStateOf(0f) }
+    var snapJob by remember { mutableStateOf<Job?>(null) }
+
+    fun animateHeaderTo(target: Float) {
+        snapJob?.cancel()
+        if (abs(headerOffsetPx - target) < 0.5f) {
+            headerOffsetPx = target
+            return
+        }
+        snapJob = scope.launch {
+            animate(
+                initialValue = headerOffsetPx,
+                targetValue = target,
+                animationSpec = tween(180, easing = FastOutSlowInEasing)
+            ) { value, _ ->
+                headerOffsetPx = value
+            }
+        }
+    }
+
+    fun resetScroll() {
+        animateHeaderTo(0f)
+        scope.launch { grid.scrollToItem(0) }
+    }
+
+    val latestSelectionMode by rememberUpdatedState(selectionMode)
+    val latestTitleHeight by rememberUpdatedState(titleHeightPx)
+    val headerScrollConnection = remember(grid, scope) {
+        object : NestedScrollConnection {
+            override fun onPostScroll(
+                consumed: Offset,
+                available: Offset,
+                source: NestedScrollSource
+            ): Offset {
+                if (latestSelectionMode) return Offset.Zero
+                val maxCollapse = latestTitleHeight.toFloat()
+                if (maxCollapse <= 0f) return Offset.Zero
+                val dy = when {
+                    consumed.y != 0f -> consumed.y
+                    available.y > 0f && headerOffsetPx < 0f -> available.y
+                    else -> 0f
+                }
+                if (dy == 0f) return Offset.Zero
+                snapJob?.cancel()
+                var next = (headerOffsetPx + dy).coerceIn(-maxCollapse, 0f)
+                if (grid.firstVisibleItemIndex == 0) {
+                    next = maxOf(next, -grid.firstVisibleItemScrollOffset.toFloat())
+                }
+                headerOffsetPx = next
+                return Offset.Zero
+            }
+
+            override suspend fun onPostFling(consumed: Velocity, available: Velocity): Velocity {
+                if (latestSelectionMode) return Velocity.Zero
+                val maxCollapse = latestTitleHeight.toFloat()
+                if (maxCollapse <= 0f) return Velocity.Zero
+                val current = headerOffsetPx
+                if (current <= -maxCollapse + 0.5f || current >= -0.5f) return Velocity.Zero
+                val nearTop = grid.firstVisibleItemIndex == 0 && grid.firstVisibleItemScrollOffset < maxCollapse
+                val target = if (nearTop || -current < maxCollapse * 0.5f) 0f else -maxCollapse
+                animateHeaderTo(target)
+                return Velocity.Zero
+            }
+        }
+    }
+
+    LaunchedEffect(selectionMode, results.isEmpty(), grid.canScrollBackward) {
+        if (selectionMode || results.isEmpty() || !grid.canScrollBackward) {
+            animateHeaderTo(0f)
+        }
+    }
 
     // Pinch-to-zoom smoothly changes gallery column density (1 ↔ 2 ↔ 3 ↔ 4) without interfering with scrolling.
     val columns = album.columns
@@ -525,202 +613,283 @@ internal fun Library(album: Album, cards: List<Card>) {
         2 -> 14.dp
         else -> 16.dp
     }
+    val headerTopPad = with(density) { headerHeightPx.toDp() }
+    val collapseFraction = if (titleHeightPx > 0) (-headerOffsetPx / titleHeightPx.toFloat()).coerceIn(0f, 1f) else 0f
+    val dividerAlpha by animateFloatAsState(
+        targetValue = if (grid.canScrollBackward) 0.45f else 0f,
+        animationSpec = tween(160),
+        label = "libraryHeaderDivider"
+    )
 
-    Box(Modifier.fillMaxSize()) {
-        Column(Modifier.fillMaxSize()) {
-            AnimatedContent(
-                targetState = selectionMode,
-                transitionSpec = { fadeIn(tween(170)) togetherWith fadeOut(tween(130)) },
-                label = "libraryHeader"
-            ) { selecting ->
-                if (selecting) {
-                    Row(
-                        Modifier
-                            .fillMaxWidth()
-                            .padding(start = 6.dp, end = 10.dp, top = 8.dp, bottom = 10.dp),
-                        verticalAlignment = Alignment.CenterVertically
-                    ) {
-                        IconButton(::exitSelection) {
-                            Icon(Icons.Default.Close, "Cancel selection")
+    Box(Modifier.fillMaxSize().nestedScroll(headerScrollConnection)) {
+        if (!ready) {
+            LinearProgressIndicator(Modifier.fillMaxWidth().padding(top = headerTopPad))
+        } else if (results.isEmpty()) {
+            Column(
+                Modifier
+                    .fillMaxSize()
+                    .padding(top = headerTopPad, bottom = 82.dp, start = 18.dp, end = 18.dp),
+                horizontalAlignment = Alignment.CenterHorizontally,
+                verticalArrangement = Arrangement.Center
+            ) {
+                if (cards.isEmpty()) {
+                    Image(painterResource(R.drawable.ic_postcard), null, Modifier.size(78.dp))
+                    Spacer(Modifier.height(20.dp))
+                    Text("Your first postcard", style = MaterialTheme.typography.titleLarge)
+                    Text(
+                        "Tap Scan, then tap a card in the frame.",
+                        Modifier.padding(top = 8.dp),
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                } else {
+                    Text("No postcards found", style = MaterialTheme.typography.titleLarge)
+                    TextButton({ query = ""; filters = emptyList() }) { Text("Clear filters") }
+                }
+            }
+        } else {
+            Box(
+                Modifier
+                    .fillMaxSize()
+                    .pointerInput(Unit) {
+                        awaitEachGesture {
+                            awaitFirstDown(requireUnconsumed = false, pass = PointerEventPass.Initial)
+                            var activePinch = false
+                            var accum = 1f
+                            do {
+                                val event = awaitPointerEvent(PointerEventPass.Initial)
+                                val pressedCount = event.changes.count { it.pressed }
+                                if (pressedCount >= 2) {
+                                    if (!activePinch) {
+                                        activePinch = true
+                                        pinchingGrid = true
+                                        accum = 1f
+                                        pinchScale = 1f
+                                    }
+                                    val zoom = event.calculateZoom()
+                                    if (abs(zoom - 1f) > 0.002f) {
+                                        accum = (accum * zoom).coerceIn(0.55f, 1.85f)
+                                        pinchScale = accum
+                                        val cur = latestColumns
+                                        if (accum >= 1.24f && cur > 1) {
+                                            album.updateColumns(cur - 1)
+                                            haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                                            accum = 1f
+                                            pinchScale = 1f
+                                        } else if (accum <= 0.80f && cur < 4) {
+                                            album.updateColumns(cur + 1)
+                                            haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                                            accum = 1f
+                                            pinchScale = 1f
+                                        }
+                                    }
+                                    event.changes.forEach { it.consume() }
+                                } else if (activePinch) {
+                                    event.changes.forEach { it.consume() }
+                                }
+                            } while (event.changes.any { it.pressed })
+                            if (activePinch) {
+                                pinchingGrid = false
+                                pinchScale = 1f
+                            }
                         }
-                        Spacer(Modifier.width(4.dp))
-                        Text(
-                            "${selectedSet.size} selected",
-                            style = MaterialTheme.typography.titleLarge,
-                            fontWeight = FontWeight.Medium
+                    }
+            ) {
+                LazyVerticalStaggeredGrid(
+                    columns = StaggeredGridCells.Fixed(columns),
+                    state = grid,
+                    modifier = Modifier
+                        .fillMaxSize()
+                        .graphicsLayer {
+                            scaleX = animatedGridScale
+                            scaleY = animatedGridScale
+                        },
+                    contentPadding = PaddingValues(
+                        top = headerTopPad + 4.dp,
+                        start = horizontalPad,
+                        end = horizontalPad,
+                        bottom = 108.dp
+                    ),
+                    horizontalArrangement = Arrangement.spacedBy(columnGap),
+                    verticalItemSpacing = rowGap
+                ) {
+                    items(results, key = { it.id }) { card ->
+                        Tile(
+                            album = album,
+                            card = card,
+                            query = query,
+                            columns = columns,
+                            selectionMode = selectionMode,
+                            selected = card.id in selectedSet,
+                            onToggleSelect = { toggleSelection(card.id) },
+                            onEnterSelect = { enterSelectionWith(card.id) },
+                            onExport = { exportTargets = listOf(card) },
+                            modifier = Modifier.animateItem()
                         )
-                        Spacer(Modifier.weight(1f))
-                        if (results.isNotEmpty()) {
-                            TextButton(
-                                onClick = {
-                                    val resultIds = results.map { it.id }
-                                    selectedIds = if (allResultsSelected) {
-                                        val drop = resultIds.toSet()
-                                        selectedIds.filterNot { it in drop }
-                                    } else {
-                                        (selectedIds + resultIds).distinct()
+                    }
+                }
+            }
+        }
+
+        // Scroll-linked collapsible header: Title bar glides smoothly out while Search & Tags dock cleanly at top.
+        Box(
+            Modifier
+                .fillMaxWidth()
+                .align(Alignment.TopCenter)
+                .zIndex(2f)
+                .clipToBounds()
+                .layout { measurable, constraints ->
+                    val placeable = measurable.measure(constraints)
+                    val offsetY = headerOffsetPx.roundToInt()
+                    val visibleHeight = (placeable.height + offsetY).coerceAtLeast(0)
+                    layout(placeable.width, visibleHeight) {
+                        placeable.place(0, offsetY)
+                    }
+                }
+        ) {
+            Column(
+                Modifier
+                    .fillMaxWidth()
+                    .background(surfaceColor)
+                    .onSizeChanged { if (it.height > 0) headerHeightPx = it.height }
+            ) {
+                Box(
+                    Modifier
+                        .fillMaxWidth()
+                        .onSizeChanged { if (it.height > 0) titleHeightPx = it.height }
+                        .graphicsLayer {
+                            alpha = (1f - collapseFraction * 1.25f).coerceIn(0f, 1f)
+                        }
+                ) {
+                    AnimatedContent(
+                        targetState = selectionMode,
+                        transitionSpec = { fadeIn(tween(170)) togetherWith fadeOut(tween(130)) },
+                        label = "libraryHeader"
+                    ) { selecting ->
+                        if (selecting) {
+                            Row(
+                                Modifier
+                                    .fillMaxWidth()
+                                    .padding(start = 6.dp, end = 10.dp, top = 8.dp, bottom = 4.dp),
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
+                                IconButton(::exitSelection) {
+                                    Icon(Icons.Default.Close, "Cancel selection")
+                                }
+                                Spacer(Modifier.width(4.dp))
+                                Text(
+                                    "${selectedSet.size} selected",
+                                    style = MaterialTheme.typography.titleLarge,
+                                    fontWeight = FontWeight.Medium
+                                )
+                                Spacer(Modifier.weight(1f))
+                                if (results.isNotEmpty()) {
+                                    TextButton(
+                                        onClick = {
+                                            val resultIds = results.map { it.id }
+                                            selectedIds = if (allResultsSelected) {
+                                                val drop = resultIds.toSet()
+                                                selectedIds.filterNot { it in drop }
+                                            } else {
+                                                (selectedIds + resultIds).distinct()
+                                            }
+                                        }
+                                    ) {
+                                        Text(if (allResultsSelected) "Clear" else "Select all")
                                     }
                                 }
+                            }
+                        } else {
+                            Row(
+                                Modifier
+                                    .fillMaxWidth()
+                                    .padding(start = 18.dp, end = 6.dp, top = 8.dp, bottom = 4.dp),
+                                verticalAlignment = Alignment.CenterVertically
                             ) {
-                                Text(if (allResultsSelected) "Clear" else "Select all")
+                                Text("Postcards", style = MaterialTheme.typography.headlineMedium, fontWeight = FontWeight.Medium)
+                                Spacer(Modifier.width(10.dp))
+                                Badge(containerColor = MaterialTheme.colorScheme.primaryContainer) {
+                                    Text(results.size.toString(), Modifier.padding(horizontal = 4.dp, vertical = 2.dp))
+                                }
+                                Spacer(Modifier.weight(1f))
+                                Box {
+                                    IconButton(onClick = { menu = true }) {
+                                        Icon(Icons.Default.MoreVert, "Library options")
+                                    }
+                                    DropdownMenu(menu, { menu = false }) {
+                                        if (cards.isNotEmpty()) {
+                                            DropdownMenuItem(
+                                                text = { Text("Select postcards") },
+                                                leadingIcon = { Icon(Icons.Default.Check, null) },
+                                                onClick = {
+                                                    menu = false
+                                                    selectionMode = true
+                                                }
+                                            )
+                                        }
+                                        if (newCount > 0) {
+                                            DropdownMenuItem(
+                                                text = { Text("Clear new marks ($newCount)") },
+                                                leadingIcon = { ClearMarksIcon(Modifier.size(20.dp)) },
+                                                onClick = {
+                                                    menu = false
+                                                    album.run {
+                                                        album.shelf.clearNewMarks()
+                                                        album.message("Cleared new marks")
+                                                    }
+                                                }
+                                            )
+                                        }
+                                        DropdownMenuItem(
+                                            text = { Text("Settings") },
+                                            leadingIcon = { Icon(Icons.Default.Settings, null, Modifier.size(20.dp)) },
+                                            onClick = {
+                                                menu = false
+                                                album.showSettings = true
+                                            }
+                                        )
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                TextField(
+                    query,
+                    { query = it; resetScroll() },
+                    Modifier.fillMaxWidth().padding(start = 14.dp, end = 14.dp, top = 6.dp),
+                    singleLine = true,
+                    shape = RoundedCornerShape(32.dp),
+                    placeholder = { Text("Search postcards") },
+                    leadingIcon = { Icon(Icons.Default.Search, null) },
+                    trailingIcon = {
+                        if (query.isNotEmpty()) IconButton({ query = ""; resetScroll() }) {
+                            Icon(Icons.Default.Close, "Clear search")
+                        }
+                    },
+                    keyboardOptions = KeyboardOptions(imeAction = ImeAction.Search),
+                    keyboardActions = KeyboardActions(onSearch = { focus.clearFocus() }),
+                    colors = TextFieldDefaults.colors(
+                        focusedContainerColor = MaterialTheme.colorScheme.surfaceContainer,
+                        unfocusedContainerColor = MaterialTheme.colorScheme.surfaceContainer,
+                        focusedIndicatorColor = Color.Transparent,
+                        unfocusedIndicatorColor = Color.Transparent
+                    )
+                )
+                if (tags.isNotEmpty()) {
+                    LazyRow(contentPadding = PaddingValues(horizontal = 12.dp)) {
+                        item(key = "__all__") { TagBadge("All", filters.isEmpty()) { filters = emptyList(); resetScroll() } }
+                        items(tags, key = { it }) { tag ->
+                            TagBadge(if (tag == "All") "#All" else tag, tag in filters) {
+                                filters = if (tag in filters) filters - tag else filters + tag
+                                resetScroll()
                             }
                         }
                     }
                 } else {
-                    Row(
-                        Modifier
-                            .fillMaxWidth()
-                            .padding(start = 18.dp, end = 6.dp, top = 8.dp, bottom = 10.dp),
-                        verticalAlignment = Alignment.CenterVertically
-                    ) {
-                        Text("Postcards", style = MaterialTheme.typography.headlineMedium, fontWeight = FontWeight.Medium)
-                        Spacer(Modifier.width(10.dp))
-                        Badge(containerColor = MaterialTheme.colorScheme.primaryContainer) {
-                            Text(results.size.toString(), Modifier.padding(horizontal = 4.dp, vertical = 2.dp))
-                        }
-                        Spacer(Modifier.weight(1f))
-                        Box {
-                            IconButton(onClick = { menu = true }) {
-                                Icon(Icons.Default.MoreVert, "Library options")
-                            }
-                            DropdownMenu(menu, { menu = false }) {
-                                if (cards.isNotEmpty()) {
-                                    DropdownMenuItem(
-                                        text = { Text("Select postcards") },
-                                        leadingIcon = { Icon(Icons.Default.Check, null) },
-                                        onClick = {
-                                            menu = false
-                                            selectionMode = true
-                                        }
-                                    )
-                                }
-                                DropdownMenuItem(
-                                    text = { Text("Settings") },
-                                    leadingIcon = { Icon(Icons.Default.Settings, null, Modifier.size(20.dp)) },
-                                    onClick = {
-                                        menu = false
-                                        album.showSettings = true
-                                    }
-                                )
-                            }
-                        }
-                    }
+                    Spacer(Modifier.height(10.dp))
                 }
-            }
-            TextField(query, { query = it; resetScroll() },
-                Modifier.fillMaxWidth().padding(horizontal = 14.dp), singleLine = true,
-                shape = RoundedCornerShape(32.dp), placeholder = { Text("Search postcards") },
-                leadingIcon = { Icon(Icons.Default.Search, null) },
-                trailingIcon = { if (query.isNotEmpty()) IconButton({ query = ""; resetScroll() }) {
-                    Icon(Icons.Default.Close, "Clear search")
-                } },
-                keyboardOptions = KeyboardOptions(imeAction = ImeAction.Search),
-                keyboardActions = KeyboardActions(onSearch = { focus.clearFocus() }),
-                colors = TextFieldDefaults.colors(
-                    focusedContainerColor = MaterialTheme.colorScheme.surfaceContainer,
-                    unfocusedContainerColor = MaterialTheme.colorScheme.surfaceContainer,
-                    focusedIndicatorColor = Color.Transparent, unfocusedIndicatorColor = Color.Transparent))
-            if (tags.isNotEmpty()) LazyRow(contentPadding = PaddingValues(horizontal = 12.dp)) {
-                item(key = "__all__") { TagBadge("All", filters.isEmpty()) { filters = emptyList(); resetScroll() } }
-                items(tags, key = { it }) { tag ->
-                    TagBadge(if (tag == "All") "#All" else tag, tag in filters) {
-                        filters = if (tag in filters) filters - tag else filters + tag
-                        resetScroll()
-                    }
-                }
-            } else Spacer(Modifier.height(16.dp))
-            if (!ready) LinearProgressIndicator(Modifier.fillMaxWidth())
-            else if (results.isEmpty()) {
-                Column(Modifier.fillMaxWidth().weight(1f).padding(bottom = 82.dp, start = 18.dp, end = 18.dp),
-                    horizontalAlignment = Alignment.CenterHorizontally, verticalArrangement = Arrangement.Center) {
-                    if (cards.isEmpty()) {
-                        Image(painterResource(R.drawable.ic_postcard), null, Modifier.size(78.dp))
-                        Spacer(Modifier.height(20.dp))
-                        Text("Your first postcard", style = MaterialTheme.typography.titleLarge)
-                        Text("Tap Scan, then tap a card in the frame.", Modifier.padding(top = 8.dp),
-                            color = MaterialTheme.colorScheme.onSurfaceVariant)
-                    } else {
-                        Text("No postcards found", style = MaterialTheme.typography.titleLarge)
-                        TextButton({ query = ""; filters = emptyList() }) { Text("Clear filters") }
-                    }
-                }
-            } else {
-                Box(
-                    Modifier
-                        .fillMaxWidth()
-                        .weight(1f)
-                        .pointerInput(Unit) {
-                            awaitEachGesture {
-                                awaitFirstDown(requireUnconsumed = false, pass = PointerEventPass.Initial)
-                                var activePinch = false
-                                var accum = 1f
-                                do {
-                                    val event = awaitPointerEvent(PointerEventPass.Initial)
-                                    val pressedCount = event.changes.count { it.pressed }
-                                    if (pressedCount >= 2) {
-                                        if (!activePinch) {
-                                            activePinch = true
-                                            pinchingGrid = true
-                                            accum = 1f
-                                            pinchScale = 1f
-                                        }
-                                        val zoom = event.calculateZoom()
-                                        if (abs(zoom - 1f) > 0.002f) {
-                                            accum = (accum * zoom).coerceIn(0.55f, 1.85f)
-                                            pinchScale = accum
-                                            val cur = latestColumns
-                                            if (accum >= 1.24f && cur > 1) {
-                                                album.updateColumns(cur - 1)
-                                                haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
-                                                accum = 1f
-                                                pinchScale = 1f
-                                            } else if (accum <= 0.80f && cur < 4) {
-                                                album.updateColumns(cur + 1)
-                                                haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
-                                                accum = 1f
-                                                pinchScale = 1f
-                                            }
-                                        }
-                                        event.changes.forEach { it.consume() }
-                                    } else if (activePinch) {
-                                        event.changes.forEach { it.consume() }
-                                    }
-                                } while (event.changes.any { it.pressed })
-                                if (activePinch) {
-                                    pinchingGrid = false
-                                    pinchScale = 1f
-                                }
-                            }
-                        }
-                ) {
-                    LazyVerticalStaggeredGrid(
-                        columns = StaggeredGridCells.Fixed(columns),
-                        state = grid,
-                        modifier = Modifier
-                            .fillMaxSize()
-                            .graphicsLayer {
-                                scaleX = animatedGridScale
-                                scaleY = animatedGridScale
-                            },
-                        contentPadding = PaddingValues(start = horizontalPad, end = horizontalPad, bottom = 108.dp),
-                        horizontalArrangement = Arrangement.spacedBy(columnGap),
-                        verticalItemSpacing = rowGap
-                    ) {
-                        items(results, key = { it.id }) { card ->
-                            Tile(
-                                album = album,
-                                card = card,
-                                query = query,
-                                columns = columns,
-                                selectionMode = selectionMode,
-                                selected = card.id in selectedSet,
-                                onToggleSelect = { toggleSelection(card.id) },
-                                onEnterSelect = { enterSelectionWith(card.id) },
-                                onExport = { exportTargets = listOf(card) },
-                                modifier = Modifier.animateItem()
-                            )
-                        }
-                    }
+                if (dividerAlpha > 0.01f) {
+                    HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = dividerAlpha))
                 }
             }
         }
@@ -1033,6 +1202,47 @@ private fun Tile(
                             fontWeight = FontWeight.Medium,
                             maxLines = 1,
                             overflow = TextOverflow.Ellipsis
+                        )
+                    }
+                }
+            }
+
+            // Newly added postcard badge in the top-left corner (clearable in 1 tap from top-right menu)
+            androidx.compose.animation.AnimatedVisibility(
+                visible = card.isNew && !selectionMode,
+                enter = fadeIn(tween(160)) + scaleIn(tween(160), initialScale = 0.8f),
+                exit = fadeOut(tween(180)) + scaleOut(tween(180), targetScale = 0.8f),
+                modifier = Modifier
+                    .align(Alignment.TopStart)
+                    .padding(if (columns >= 3) 5.dp else 8.dp)
+            ) {
+                if (columns >= 4) {
+                    Box(
+                        Modifier
+                            .size(9.dp)
+                            .clip(CircleShape)
+                            .background(MaterialTheme.colorScheme.primary)
+                            .border(1.5.dp, Color.White.copy(alpha = 0.92f), CircleShape)
+                            .semantics { contentDescription = "New postcard" }
+                    )
+                } else {
+                    Surface(
+                        shape = RoundedCornerShape(999.dp),
+                        color = MaterialTheme.colorScheme.primary,
+                        contentColor = MaterialTheme.colorScheme.onPrimary,
+                        border = BorderStroke(1.dp, Color.White.copy(alpha = 0.28f)),
+                        shadowElevation = 2.dp
+                    ) {
+                        Text(
+                            "NEW",
+                            Modifier.padding(
+                                horizontal = if (columns == 3) 5.dp else 7.dp,
+                                vertical = if (columns == 3) 1.dp else 2.dp
+                            ),
+                            fontSize = if (columns == 3) 9.sp else 10.sp,
+                            lineHeight = if (columns == 3) 11.sp else 12.sp,
+                            fontWeight = FontWeight.Bold,
+                            letterSpacing = 0.6.sp
                         )
                     }
                 }

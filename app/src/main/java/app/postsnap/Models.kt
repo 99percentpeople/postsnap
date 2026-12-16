@@ -29,7 +29,8 @@ data class Card(
     val methods: List<ContactMethod> = emptyList(),
     val tags: List<String> = emptyList(),
     val company: String = "",
-    val notes: String = ""
+    val notes: String = "",
+    val isNew: Boolean = false
 ) {
     val contact get() = methods.joinToString("\n") { it.value }
     val autoLabel get() = front.text.lineSequence().firstOrNull { it.isNotBlank() }?.take(54) ?: "Postcard #$id"

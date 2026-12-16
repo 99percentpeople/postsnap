@@ -14,7 +14,6 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
-import androidx.compose.material.icons.filled.Check
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
@@ -174,9 +173,17 @@ internal fun SettingsScreen(
             SettingsGroup(title = "Appearance") {
                 Column(
                     Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 14.dp),
-                    verticalArrangement = Arrangement.spacedBy(10.dp)
+                    verticalArrangement = Arrangement.spacedBy(12.dp)
                 ) {
-                    Text("Theme", style = MaterialTheme.typography.bodyLarge, fontWeight = FontWeight.Medium)
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(14.dp)
+                    ) {
+                        CompositionLocalProvider(LocalContentColor provides MaterialTheme.colorScheme.primary) {
+                            ThemePaletteIcon(Modifier.size(20.dp))
+                        }
+                        Text("Theme", style = MaterialTheme.typography.bodyLarge, fontWeight = FontWeight.Medium)
+                    }
                     Surface(
                         shape = RoundedCornerShape(14.dp),
                         color = MaterialTheme.colorScheme.surfaceContainerHigh,
@@ -188,6 +195,8 @@ internal fun SettingsScreen(
                         ) {
                             ThemeMode.entries.forEach { mode ->
                                 val selected = album.themeMode == mode
+                                val contentColor = if (selected) MaterialTheme.colorScheme.onPrimaryContainer
+                                else MaterialTheme.colorScheme.onSurfaceVariant
                                 Surface(
                                     onClick = {
                                         if (!selected) {
@@ -202,23 +211,21 @@ internal fun SettingsScreen(
                                 ) {
                                     Row(
                                         Modifier.padding(vertical = 10.dp, horizontal = 6.dp),
-                                        horizontalArrangement = Arrangement.spacedBy(4.dp, Alignment.CenterHorizontally),
+                                        horizontalArrangement = Arrangement.spacedBy(6.dp, Alignment.CenterHorizontally),
                                         verticalAlignment = Alignment.CenterVertically
                                     ) {
-                                        if (selected) {
-                                            Icon(
-                                                Icons.Default.Check,
-                                                null,
-                                                Modifier.size(15.dp),
-                                                tint = MaterialTheme.colorScheme.onPrimaryContainer
-                                            )
+                                        CompositionLocalProvider(LocalContentColor provides contentColor) {
+                                            when (mode) {
+                                                ThemeMode.SYSTEM -> SystemModeIcon(Modifier.size(16.dp))
+                                                ThemeMode.LIGHT -> LightModeIcon(Modifier.size(16.dp))
+                                                ThemeMode.DARK -> DarkModeIcon(Modifier.size(16.dp))
+                                            }
                                         }
                                         Text(
                                             mode.label,
                                             style = MaterialTheme.typography.labelLarge,
                                             fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Medium,
-                                            color = if (selected) MaterialTheme.colorScheme.onPrimaryContainer
-                                            else MaterialTheme.colorScheme.onSurfaceVariant,
+                                            color = contentColor,
                                             maxLines = 1
                                         )
                                     }
@@ -235,8 +242,12 @@ internal fun SettingsScreen(
                     Modifier
                         .fillMaxWidth()
                         .padding(horizontal = 16.dp, vertical = 14.dp),
-                    verticalAlignment = Alignment.CenterVertically
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(14.dp)
                 ) {
+                    CompositionLocalProvider(LocalContentColor provides MaterialTheme.colorScheme.primary) {
+                        LibraryStackIcon(Modifier.size(20.dp))
+                    }
                     Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
                         Text("Local library", style = MaterialTheme.typography.bodyLarge, fontWeight = FontWeight.Medium)
                         val stats = buildString {
@@ -252,7 +263,7 @@ internal fun SettingsScreen(
                     }
                 }
                 HorizontalDivider(
-                    Modifier.padding(horizontal = 16.dp),
+                    Modifier.padding(start = 50.dp, end = 16.dp),
                     color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.45f)
                 )
                 SettingsActionRow(
@@ -264,7 +275,7 @@ internal fun SettingsScreen(
                     exportAllLauncher.launch(defaultZipFileName(cards))
                 }
                 HorizontalDivider(
-                    Modifier.padding(start = 52.dp, end = 16.dp),
+                    Modifier.padding(start = 50.dp, end = 16.dp),
                     color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.45f)
                 )
                 SettingsActionRow(

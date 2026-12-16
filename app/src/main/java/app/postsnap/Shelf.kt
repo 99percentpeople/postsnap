@@ -21,7 +21,7 @@ class PostSnapApp : Application() {
     val shelf by lazy { Shelf(this, reader) }
 }
 
-private class Database(context: Context, name: String) : SQLiteOpenHelper(context, name, null, 6) {
+private class Database(context: Context, name: String) : SQLiteOpenHelper(context, name, null, 7) {
     private fun createMethods(db: SQLiteDatabase) {
         db.execSQL("""CREATE TABLE contact_method(card INTEGER NOT NULL REFERENCES card(id) ON DELETE CASCADE,
             position INTEGER NOT NULL,kind TEXT NOT NULL,value TEXT NOT NULL,label TEXT DEFAULT '',PRIMARY KEY(card,position))""")
@@ -30,7 +30,7 @@ private class Database(context: Context, name: String) : SQLiteOpenHelper(contex
     override fun onCreate(db: SQLiteDatabase) {
         db.execSQL("""CREATE TABLE card(id INTEGER PRIMARY KEY AUTOINCREMENT, created INTEGER NOT NULL,
             signature BLOB NOT NULL, backSignature BLOB, title TEXT DEFAULT '', name TEXT DEFAULT '',
-            contact TEXT DEFAULT '', company TEXT DEFAULT '', notes TEXT DEFAULT '')""")
+            contact TEXT DEFAULT '', company TEXT DEFAULT '', notes TEXT DEFAULT '', isNew INTEGER DEFAULT 0)""")
         db.execSQL("""CREATE TABLE side(file TEXT PRIMARY KEY, card INTEGER NOT NULL REFERENCES card(id) ON DELETE CASCADE,
             back INTEGER NOT NULL, raw TEXT DEFAULT '', correction TEXT, state TEXT DEFAULT 'pending',
             lines TEXT DEFAULT '[]', aspect REAL, UNIQUE(card,back))""")
@@ -51,6 +51,9 @@ private class Database(context: Context, name: String) : SQLiteOpenHelper(contex
         if (old < 6) {
             // Version 3+ already created contact_method without the label column.
             if (old >= 3) db.execSQL("ALTER TABLE contact_method ADD COLUMN label TEXT DEFAULT ''")
+        }
+        if (old < 7) {
+            db.execSQL("ALTER TABLE card ADD COLUMN isNew INTEGER DEFAULT 0")
         }
     }
 }
@@ -155,14 +158,14 @@ class Shelf(context: Context, private val reader: OfflineReader, directory: Stri
         }
         val previous = _cards.value.associateBy { it.id }
         return buildList {
-            db.rawQuery("SELECT id,created,signature,title,name,contact,company,notes FROM card ORDER BY id DESC", null).use {
+            db.rawQuery("SELECT id,created,signature,title,name,contact,company,notes,isNew FROM card ORDER BY id DESC", null).use {
                 while (it.moveToNext()) {
                     val id = it.getLong(0)
                     val front = sides[id to false] ?: continue
                     val next = Card(id, it.getLong(1), front, sides[id to true],
                         Signature(it.getBlob(2)), it.getString(3).orEmpty(), it.getString(4).orEmpty(),
                         methods[id] ?: legacyMethods(it.getString(5).orEmpty()), tags[id].orEmpty(),
-                        it.getString(6).orEmpty(), it.getString(7).orEmpty())
+                        it.getString(6).orEmpty(), it.getString(7).orEmpty(), it.getInt(8) != 0)
                     val prior = previous[id]
                     add(if (prior == next) prior else next)
                 }
@@ -268,6 +271,7 @@ class Shelf(context: Context, private val reader: OfflineReader, directory: Stri
                     put("created", System.currentTimeMillis())
                     put("signature", front.signature.bytes)
                     if (back != null) put("backSignature", back.signature.bytes)
+                    put("isNew", 1)
                 })
                 insertOrThrow("side", null, ContentValues().apply {
                     put("file", frontName)
@@ -338,6 +342,7 @@ class Shelf(context: Context, private val reader: OfflineReader, directory: Stri
                 val id = backOf ?: insertOrThrow("card", null, ContentValues().apply {
                     put("created", System.currentTimeMillis())
                     put("signature", signature.bytes)
+                    put("isNew", 1)
                 })
                 insertOrThrow("side", null, ContentValues().apply {
                     put("file", file)
@@ -664,9 +669,54 @@ class Shelf(context: Context, private val reader: OfflineReader, directory: Stri
             "file=?", arrayOf(side.file)) == 1)
     }
 
+    suspend fun clearNewMarks() = write {
+        execSQL("UPDATE card SET isNew=0 WHERE isNew!=0")
+    }
+
     suspend fun retry(side: Side) {
         write { execSQL("UPDATE side SET state='pending' WHERE file=?", arrayOf(side.file)) }
         resumeOcr()
+    }
+
+    private fun autoFillFromOcr(db: SQLiteDatabase, fileName: String, recognizedText: String) {
+        if (recognizedText.isBlank()) return
+        val cardId = db.rawQuery("SELECT card FROM side WHERE file=?", arrayOf(fileName)).use {
+            if (it.moveToFirst()) it.getLong(0) else return
+        }
+        var currentName = ""
+        var currentCompany = ""
+        db.rawQuery("SELECT name,company FROM card WHERE id=?", arrayOf(cardId.toString())).use {
+            if (!it.moveToFirst()) return
+            currentName = it.getString(0).orEmpty()
+            currentCompany = it.getString(1).orEmpty()
+        }
+        var frontText = ""
+        var backText = ""
+        db.rawQuery("SELECT back,COALESCE(correction,raw) FROM side WHERE card=?", arrayOf(cardId.toString())).use {
+            while (it.moveToNext()) {
+                if (it.getInt(0) == 1) backText = it.getString(1).orEmpty()
+                else frontText = it.getString(1).orEmpty()
+            }
+        }
+        val sideOptions = ContactOptions(recognizedText, "")
+        val fullOptions = ContactOptions(frontText, backText)
+        val detectedName = contactDraft(backText, frontText).name
+        val detectedCompany = fullOptions.companies.firstOrNull().orEmpty()
+        val cardUpdates = ContentValues()
+        if (currentName.isBlank() && detectedName.isNotBlank()) cardUpdates.put("name", detectedName)
+        if (currentCompany.isBlank() && detectedCompany.isNotBlank()) cardUpdates.put("company", detectedCompany)
+        if (cardUpdates.size() > 0) {
+            db.update("card", cardUpdates, "id=?", arrayOf(cardId.toString()))
+        }
+        val detectedMethods = sideOptions.suggestions.map { it.method }
+        if (detectedMethods.isNotEmpty()) {
+            val existing = readCardMethods(db, cardId)
+            val existingKeys = existing.mapTo(HashSet()) { it.key }
+            val fresh = detectedMethods.filter { it.key !in existingKeys }
+            if (fresh.isNotEmpty()) {
+                writeCardMethods(db, cardId, existing + fresh)
+            }
+        }
     }
 
     // Pending jobs survive process death. A removed side cannot receive a late OCR result.
@@ -689,7 +739,10 @@ class Shelf(context: Context, private val reader: OfflineReader, directory: Stri
                                     put("lines", result.json)
                                 }
                             }
-                            update("side", values, "file=? AND state='pending'", arrayOf(next.file))
+                            val updated = update("side", values, "file=? AND state='pending'", arrayOf(next.file))
+                            if (updated == 1 && result != null) {
+                                autoFillFromOcr(this, next.file, result.text)
+                            }
                         }
                     } catch (_: Exception) {
                         error.value = "Couldn't save recognized text"

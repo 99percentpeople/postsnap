@@ -421,13 +421,16 @@ class ModelTest {
             name = "Aiko",
             company = "Nori Studio",
             methods = listOf(ContactMethod(ContactType.OTHER, "+81 90-1234-5678", label = "WhatsApp")),
-            tags = listOf("Japan")
+            tags = listOf("Japan"),
+            notes = "Met at Print Fair"
         )
         val shared = formatCardShareText(card)
         assertTrue("Kyoto Card" in shared)
         assertTrue("Aiko · Nori Studio" in shared)
         assertTrue("WhatsApp: +81 90-1234-5678" in shared)
         assertTrue("#Japan" in shared)
-        assertTrue("Best wishes" in shared)
+        assertTrue("Met at Print Fair" in shared)
+        assertFalse("Hello Kyoto" in shared)
+        assertFalse("Best wishes" in shared)
     }
 }

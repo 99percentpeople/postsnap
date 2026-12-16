@@ -336,10 +336,14 @@ class FlowTest {
             rule.onNodeWithText("Person").performScrollTo().assertExists()
             rule.onNodeWithText("Address").performScrollTo().assertExists()
             rule.onNodeWithText("Contact").performScrollTo().assertExists()
-            rule.onNodeWithText("Fill all").performScrollTo().performClick()
+            rule.onNodeWithText("Use Lee Sam").performScrollTo().performClick()
             rule.waitUntil(5000) { shelf.cards.value.single().name == "Lee Sam" }
-            assertEquals("Nori Studio", shelf.cards.value.single().company)
-            assertEquals("lee@example.org", shelf.cards.value.single().contact)
+            rule.onNodeWithText("Use Nori Studio").performScrollTo().performClick()
+            rule.waitUntil(5000) { shelf.cards.value.single().company == "Nori Studio" }
+            rule.onNodeWithContentDescription("Pick Email from text").performScrollTo().performClick()
+            rule.onNodeWithText("lee@example.org").performClick()
+            rule.onNodeWithContentDescription("Close Email choices").performClick()
+            rule.waitUntil(5000) { shelf.cards.value.single().contact == "lee@example.org" }
             // Inline edit email right on Detail, and verify late OCR changes do not clobber the active draft.
             rule.onNodeWithText("lee@example.org").performScrollTo().performClick()
             rule.onNodeWithContentDescription("Email 1").performTextReplacement("new@example.org")

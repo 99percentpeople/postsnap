@@ -16,6 +16,10 @@ import android.net.Uri
 import android.os.Build
 import android.os.Environment
 import android.provider.MediaStore
+import android.text.Layout
+import android.text.StaticLayout
+import android.text.TextPaint
+import android.text.TextUtils
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.clickable
@@ -288,12 +292,20 @@ suspend fun prepareShareUris(
     uris
 }
 
-fun launchShareImages(context: Context, uris: ArrayList<Uri>, chooserTitle: String = "Share postcards"): Boolean {
+fun launchShareImages(
+    context: Context,
+    uris: ArrayList<Uri>,
+    chooserTitle: String = "Share postcards",
+    text: String? = null,
+    subject: String? = null
+): Boolean {
     if (uris.isEmpty()) return false
     val intent = if (uris.size == 1) {
         Intent(Intent.ACTION_SEND).apply {
             type = "image/jpeg"
             putExtra(Intent.EXTRA_STREAM, uris.first())
+            if (!text.isNullOrBlank()) putExtra(Intent.EXTRA_TEXT, text)
+            if (!subject.isNullOrBlank()) putExtra(Intent.EXTRA_SUBJECT, subject)
             clipData = ClipData.newRawUri("Postcard", uris.first())
             addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
         }
@@ -301,6 +313,8 @@ fun launchShareImages(context: Context, uris: ArrayList<Uri>, chooserTitle: Stri
         Intent(Intent.ACTION_SEND_MULTIPLE).apply {
             type = "image/jpeg"
             putParcelableArrayListExtra(Intent.EXTRA_STREAM, uris)
+            if (!text.isNullOrBlank()) putExtra(Intent.EXTRA_TEXT, text)
+            if (!subject.isNullOrBlank()) putExtra(Intent.EXTRA_SUBJECT, subject)
             val clip = ClipData.newRawUri("Postcards", uris.first())
             for (i in 1 until uris.size) clip.addItem(ClipData.Item(uris[i]))
             clipData = clip
@@ -313,36 +327,45 @@ fun launchShareImages(context: Context, uris: ArrayList<Uri>, chooserTitle: Stri
     return runCatching { context.startActivity(chooser); true }.getOrDefault(false)
 }
 
-internal fun formatCardShareText(card: Card): String = buildString {
-    append(card.label)
-    val who = listOf(card.name, card.company).filter(String::isNotBlank).joinToString(" · ")
-    if (who.isNotEmpty()) append("\n").append(who)
-    val contacts = card.methods.filter { it.type != ContactType.ADDRESS }
-    if (contacts.isNotEmpty()) {
-        append("\n")
-        for (method in contacts) {
-            append("\n").append(method.platform).append(": ").append(method.value)
+internal fun hasStructuredShareText(card: Card): Boolean =
+    card.title.isNotBlank() ||
+        card.name.isNotBlank() ||
+        card.company.isNotBlank() ||
+        card.methods.isNotEmpty() ||
+        card.tags.isNotEmpty() ||
+        card.notes.isNotBlank()
+
+// Share only parsed and user-formatted details — never raw OCR text.
+internal fun formatCardShareText(card: Card): String {
+    val blocks = mutableListOf<String>()
+    val headerLines = buildList {
+        card.title.trim().takeIf(String::isNotEmpty)?.let(::add)
+        val who = listOf(card.name.trim(), card.company.trim())
+            .filter(String::isNotEmpty)
+            .joinToString(" · ")
+        if (who.isNotEmpty()) add(who)
+    }
+    if (headerLines.isNotEmpty()) blocks += headerLines.joinToString("\n")
+
+    val contactLines = buildList {
+        card.methods.filter { it.type != ContactType.ADDRESS }.forEach { method ->
+            add("${method.platform}: ${method.value}")
+        }
+        card.methods.filter { it.type == ContactType.ADDRESS }.forEach { addr ->
+            add("Address: ${addr.value}")
         }
     }
-    val addresses = card.methods.filter { it.type == ContactType.ADDRESS }
-    for (addr in addresses) {
-        append("\nAddress: ").append(addr.value)
-    }
+    if (contactLines.isNotEmpty()) blocks += contactLines.joinToString("\n")
+
     if (card.tags.isNotEmpty()) {
-        append("\n\n").append(card.tags.joinToString(" ") { "#$it" })
+        blocks += card.tags.joinToString(" ") { "#$it" }
     }
-    if (card.notes.isNotBlank()) {
-        append("\n\n").append(card.notes.trim())
-    }
-    val frontText = card.front.text.trim()
-    val backText = card.back?.text.orEmpty().trim()
-    if (frontText.isNotEmpty() && frontText != card.label) {
-        append("\n\n").append(frontText)
-    }
-    if (backText.isNotEmpty() && backText != frontText) {
-        append("\n\n").append(backText)
-    }
-}.trim()
+    card.notes.trim().takeIf(String::isNotEmpty)?.let { blocks += it }
+    return blocks.joinToString("\n\n").trim()
+}
+
+internal fun formatCardsShareText(cards: List<Card>): String =
+    cards.map(::formatCardShareText).filter(String::isNotBlank).joinToString("\n\n---\n\n")
 
 fun launchShareText(context: Context, text: String, subject: String = "Postcard"): Boolean {
     if (text.isBlank()) return false
@@ -351,7 +374,7 @@ fun launchShareText(context: Context, text: String, subject: String = "Postcard"
         putExtra(Intent.EXTRA_SUBJECT, subject)
         putExtra(Intent.EXTRA_TEXT, text)
     }
-    val chooser = Intent.createChooser(intent, "Share postcard details")
+    val chooser = Intent.createChooser(intent, "Share postcard text")
     return runCatching { context.startActivity(chooser); true }.getOrDefault(false)
 }
 
@@ -365,7 +388,22 @@ private fun decodeScaledForShowcase(file: File, targetLongSide: Int): Bitmap? {
     return BitmapFactory.decodeFile(file.path, BitmapFactory.Options().apply { inSampleSize = sample })
 }
 
-// Compose a clean archival postcard showcase image (front + optional back on a warm gallery mat).
+private fun buildShowcaseTextLayout(
+    text: String,
+    paint: TextPaint,
+    widthPx: Int,
+    maxLines: Int,
+    extraSpacing: Float = 8f
+): StaticLayout = StaticLayout.Builder
+    .obtain(text, 0, text.length, paint, widthPx.coerceAtLeast(1))
+    .setAlignment(Layout.Alignment.ALIGN_NORMAL)
+    .setIncludePad(false)
+    .setLineSpacing(extraSpacing, 1f)
+    .setMaxLines(maxLines)
+    .setEllipsize(TextUtils.TruncateAt.END)
+    .build()
+
+// Compose a clean archival postcard showcase image (front + optional back + structured formatted details).
 internal fun renderPostcardShowcase(shelf: Shelf, card: Card, includeBack: Boolean = true): Bitmap? {
     val frontBmp = decodeScaledForShowcase(shelf.file(card.front), 1500) ?: return null
     val backBmp = if (includeBack && card.back != null) {
@@ -393,20 +431,104 @@ internal fun renderPostcardShowcase(shelf: Shelf, card: Card, includeBack: Boole
         val (fw, fh) = fitFace(frontBmp)
         val backSize = backBmp?.let(::fitFace)
 
-        val captionTitle = card.title.trim().ifBlank { card.name.trim() }
-        val metaParts = buildList {
-            if (card.title.isNotBlank() && card.name.isNotBlank()) add(card.name.trim())
-            if (card.company.isNotBlank()) add(card.company.trim())
-            if (card.created > 0L) add(SimpleDateFormat("yyyy.MM.dd", Locale.US).format(Date(card.created)))
+        val textWidthPx = (innerW - 16f).toInt()
+        val titlePaint = TextPaint(Paint.ANTI_ALIAS_FLAG).apply {
+            color = AndroidColor.rgb(36, 34, 31)
+            textSize = 38f
+            typeface = Typeface.create(Typeface.DEFAULT, Typeface.BOLD)
         }
-        val captionMeta = metaParts.joinToString("  ·  ")
-        val hasFooter = captionTitle.isNotEmpty() || captionMeta.isNotEmpty()
-        val footerH = when {
-            captionTitle.isNotEmpty() && captionMeta.isNotEmpty() -> 114f
-            hasFooter -> 76f
-            else -> 0f
+        val whoPaint = TextPaint(Paint.ANTI_ALIAS_FLAG).apply {
+            color = AndroidColor.rgb(104, 98, 90)
+            textSize = 28f
+            typeface = Typeface.create(Typeface.DEFAULT, Typeface.NORMAL)
+        }
+        val contactPaint = TextPaint(Paint.ANTI_ALIAS_FLAG).apply {
+            color = AndroidColor.rgb(54, 50, 46)
+            textSize = 27f
+            typeface = Typeface.create(Typeface.DEFAULT, Typeface.NORMAL)
+        }
+        val notesPaint = TextPaint(Paint.ANTI_ALIAS_FLAG).apply {
+            color = AndroidColor.rgb(88, 83, 76)
+            textSize = 26f
+        }
+        val tagPaint = TextPaint(Paint.ANTI_ALIAS_FLAG).apply {
+            color = AndroidColor.rgb(154, 72, 52)
+            textSize = 25f
+            typeface = Typeface.create(Typeface.DEFAULT, Typeface.BOLD)
+        }
+        val datePaint = TextPaint(Paint.ANTI_ALIAS_FLAG).apply {
+            color = AndroidColor.rgb(138, 132, 122)
+            textSize = 23f
         }
 
+        val captionTitle = card.title.trim().ifBlank { card.name.trim() }
+        val captionWho = buildList {
+            if (card.title.isNotBlank() && card.name.isNotBlank()) add(card.name.trim())
+            if (card.company.isNotBlank()) add(card.company.trim())
+        }.joinToString("  ·  ")
+        val allContactEntries = buildList {
+            card.methods.filter { it.type != ContactType.ADDRESS }.forEach { m ->
+                add("${m.platform}: ${m.value}")
+            }
+            card.methods.filter { it.type == ContactType.ADDRESS }.forEach { a ->
+                add("Address: ${a.value}")
+            }
+        }
+        val shownContactEntries = if (allContactEntries.size > 10) {
+            allContactEntries.take(9) + "+${allContactEntries.size - 9} more"
+        } else allContactEntries
+        val notesText = card.notes.trim()
+        val tagsText = card.tags.joinToString("   ") { "#$it" }
+        val dateText = if (card.created > 0L) SimpleDateFormat("yyyy.MM.dd", Locale.US).format(Date(card.created)) else ""
+
+        data class FooterBlock(val topGap: Float, val drawRuleBefore: Boolean, val layout: StaticLayout)
+        val footerBlocks = mutableListOf<FooterBlock>()
+        var hasHeaderBlock = false
+        if (captionTitle.isNotEmpty()) {
+            footerBlocks += FooterBlock(52f, false, buildShowcaseTextLayout(captionTitle, titlePaint, textWidthPx, 2, 10f))
+            hasHeaderBlock = true
+        }
+        if (captionWho.isNotEmpty()) {
+            footerBlocks += FooterBlock(if (hasHeaderBlock) 12f else 52f, false, buildShowcaseTextLayout(captionWho, whoPaint, textWidthPx, 2, 8f))
+            hasHeaderBlock = true
+        }
+        if (shownContactEntries.isNotEmpty()) {
+            shownContactEntries.forEachIndexed { idx, line ->
+                val isFirst = idx == 0
+                footerBlocks += FooterBlock(
+                    topGap = when {
+                        isFirst && hasHeaderBlock -> 34f
+                        isFirst -> 52f
+                        else -> 12f
+                    },
+                    drawRuleBefore = isFirst && hasHeaderBlock,
+                    layout = buildShowcaseTextLayout(line, contactPaint, textWidthPx, 2, 6f)
+                )
+            }
+        }
+        if (notesText.isNotEmpty()) {
+            footerBlocks += FooterBlock(
+                topGap = if (footerBlocks.isEmpty()) 52f else 26f,
+                drawRuleBefore = false,
+                layout = buildShowcaseTextLayout(notesText, notesPaint, textWidthPx, 5, 8f)
+            )
+        }
+        if (tagsText.isNotEmpty()) {
+            footerBlocks += FooterBlock(
+                topGap = if (footerBlocks.isEmpty()) 52f else 22f,
+                drawRuleBefore = false,
+                layout = buildShowcaseTextLayout(tagsText, tagPaint, textWidthPx, 2, 8f)
+            )
+        }
+        if (dateText.isNotEmpty()) {
+            footerBlocks += FooterBlock(
+                topGap = if (footerBlocks.isEmpty()) 48f else 22f,
+                drawRuleBefore = false,
+                layout = buildShowcaseTextLayout(dateText, datePaint, textWidthPx, 1, 0f)
+            )
+        }
+
+        val footerH = footerBlocks.sumOf { (it.topGap + it.layout.height).toDouble() }.toFloat()
         val contentH = fh + (backSize?.let { gapY + it.second } ?: 0f)
         val canvasHeight = (padTop + contentH + footerH + 84f).toInt().coerceAtLeast(480)
         val out = Bitmap.createBitmap(canvasWidth, canvasHeight, Bitmap.Config.ARGB_8888)
@@ -418,6 +540,10 @@ internal fun renderPostcardShowcase(shelf: Shelf, card: Card, includeBack: Boole
             color = AndroidColor.WHITE
             style = Paint.Style.STROKE
             strokeWidth = 4f
+        }
+        val rulePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            color = AndroidColor.rgb(218, 212, 200)
+            strokeWidth = 2f
         }
         val radius = 18f
 
@@ -454,43 +580,24 @@ internal fun renderPostcardShowcase(shelf: Shelf, card: Card, includeBack: Boole
             cursorY += backSize.second
         }
 
-        if (hasFooter) {
-            val textX = padX + 4f
-            var textY = cursorY + 62f
-            if (captionTitle.isNotEmpty()) {
-                val titlePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-                    color = AndroidColor.rgb(40, 38, 35)
-                    textSize = 36f
-                    typeface = Typeface.create(Typeface.DEFAULT, Typeface.BOLD)
-                }
-                val clippedTitle = ellipsizeText(captionTitle, titlePaint, innerW - 8f)
-                canvas.drawText(clippedTitle, textX, textY, titlePaint)
-                textY += 42f
+        val textX = padX + 8f
+        for (block in footerBlocks) {
+            if (block.drawRuleBefore) {
+                val ruleY = cursorY + block.topGap * 0.48f
+                canvas.drawLine(textX, ruleY, canvasWidth - padX - 8f, ruleY, rulePaint)
             }
-            if (captionMeta.isNotEmpty()) {
-                val metaPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-                    color = AndroidColor.rgb(112, 108, 100)
-                    textSize = 26f
-                }
-                val clippedMeta = ellipsizeText(captionMeta, metaPaint, innerW - 8f)
-                canvas.drawText(clippedMeta, textX, textY, metaPaint)
-            }
+            cursorY += block.topGap
+            canvas.save()
+            canvas.translate(textX, cursorY)
+            block.layout.draw(canvas)
+            canvas.restore()
+            cursorY += block.layout.height
         }
         return out
     } finally {
         frontBmp.recycle()
         backBmp?.recycle()
     }
-}
-
-private fun ellipsizeText(text: String, paint: Paint, maxWidth: Float): String {
-    if (paint.measureText(text) <= maxWidth) return text
-    val ellipsis = "…"
-    var end = text.length
-    while (end > 1 && paint.measureText(text, 0, end) + paint.measureText(ellipsis) > maxWidth) {
-        end--
-    }
-    return text.substring(0, end).trimEnd() + ellipsis
 }
 
 suspend fun prepareShowcaseShareUris(
@@ -882,14 +989,9 @@ internal fun ExportSheet(
         )
     ) {
         val singleCard = cards.singleOrNull()
-        val hasShareableText = singleCard != null && (
-            singleCard.name.isNotBlank() ||
-                singleCard.company.isNotBlank() ||
-                singleCard.methods.isNotEmpty() ||
-                singleCard.notes.isNotBlank() ||
-                singleCard.front.text.isNotBlank() ||
-                singleCard.back?.text.orEmpty().isNotBlank()
-            )
+        val formattedShareText = remember(cards) { formatCardsShareText(cards) }
+        val hasShareableText = formattedShareText.isNotBlank()
+        val shareSubject = singleCard?.title?.trim()?.ifBlank { singleCard.name.trim() }?.ifBlank { "Postcard" } ?: "Postcards"
         Column(
             Modifier
                 .fillMaxWidth()
@@ -979,12 +1081,12 @@ internal fun ExportSheet(
                     )
                     CardActionGroup {
                         ExportActionRow(
-                            title = "Share postcard card",
+                            title = "Share photo & info",
                             subtitle = when {
                                 singleCard != null && includeBacks && singleCard.back != null ->
-                                    "Front & back combined showcase image"
-                                singleCard != null -> "Framed postcard image"
-                                else -> "Combined postcard images (${cards.size})"
+                                    "Front & back showcase card with saved details"
+                                singleCard != null -> "Framed postcard image with saved details"
+                                else -> "Showcase images & saved details (${cards.size})"
                             },
                             icon = { PostcardShowcaseIcon() }
                         ) {
@@ -995,7 +1097,14 @@ internal fun ExportSheet(
                                         progress = it
                                     }
                                     progress = null
-                                    if (launchShareImages(context, uris, "Share postcard")) {
+                                    if (launchShareImages(
+                                            context = context,
+                                            uris = uris,
+                                            chooserTitle = "Share photo & info",
+                                            text = formattedShareText.ifBlank { null },
+                                            subject = shareSubject
+                                        )
+                                    ) {
                                         onDismiss()
                                     } else {
                                         album.message("No app available to share")
@@ -1013,8 +1122,24 @@ internal fun ExportSheet(
                             color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.5f)
                         )
                         ExportActionRow(
-                            title = "Share original photos",
-                            subtitle = if (photoCount > 24) "Large batch · ZIP recommended" else "Send cropped photos to apps",
+                            title = "Share text only",
+                            subtitle = if (hasShareableText) "Saved title, contacts, tags & notes" else "No saved details yet",
+                            enabled = hasShareableText,
+                            icon = { ShareTextIcon() }
+                        ) {
+                            if (launchShareText(context, formattedShareText, shareSubject)) {
+                                onDismiss()
+                            } else {
+                                album.message("No app available to share text")
+                            }
+                        }
+                        HorizontalDivider(
+                            Modifier.padding(start = 52.dp),
+                            color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.5f)
+                        )
+                        ExportActionRow(
+                            title = "Share photos only",
+                            subtitle = if (photoCount > 24) "Large batch · ZIP recommended" else "Original cropped photos without text",
                             icon = { ExportIcon() }
                         ) {
                             scope.launch {
@@ -1024,7 +1149,7 @@ internal fun ExportSheet(
                                         progress = it
                                     }
                                     progress = null
-                                    if (launchShareImages(context, uris)) {
+                                    if (launchShareImages(context, uris, "Share photos")) {
                                         onDismiss()
                                     } else {
                                         album.message("No app available to share photos")
@@ -1037,59 +1162,12 @@ internal fun ExportSheet(
                                 }
                             }
                         }
-                        if (singleCard != null && hasShareableText) {
-                            HorizontalDivider(
-                                Modifier.padding(start = 52.dp),
-                                color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.5f)
-                            )
-                            ExportActionRow(
-                                title = "Share text & contact",
-                                subtitle = "Title, contacts & recognized text",
-                                icon = { ShareTextIcon() }
-                            ) {
-                                val text = formatCardShareText(singleCard)
-                                if (launchShareText(context, text, singleCard.label)) {
-                                    onDismiss()
-                                } else {
-                                    album.message("No app available to share text")
-                                }
-                            }
-                        }
-                        HorizontalDivider(
-                            Modifier.padding(start = 52.dp),
-                            color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.5f)
-                        )
-                        ExportActionRow(
-                            title = "Share backup (.zip)",
-                            subtitle = "Send full archive to another app or phone",
-                            icon = { ArchiveZipIcon() }
-                        ) {
-                            scope.launch {
-                                progress = ExportProgress(0, photoCount + 2, "Packing backup…")
-                                try {
-                                    val uri = prepareZipShareUri(context, album.shelf, cards, includeBacks) {
-                                        progress = it
-                                    }
-                                    progress = null
-                                    if (launchShareZip(context, uri)) {
-                                        onDismiss()
-                                    } else {
-                                        album.message("No app available to share archive")
-                                    }
-                                } catch (e: CancellationException) {
-                                    throw e
-                                } catch (_: Exception) {
-                                    progress = null
-                                    album.message("Couldn't prepare archive to share")
-                                }
-                            }
-                        }
                     }
                 }
 
                 Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
                     Text(
-                        "Save to device",
+                        "Save & backup",
                         Modifier.padding(horizontal = 6.dp),
                         style = MaterialTheme.typography.labelMedium,
                         color = MaterialTheme.colorScheme.primary
@@ -1132,6 +1210,35 @@ internal fun ExportSheet(
                         ) {
                             createZipLauncher.launch(defaultZipFileName(cards))
                         }
+                        HorizontalDivider(
+                            Modifier.padding(start = 52.dp),
+                            color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.5f)
+                        )
+                        ExportActionRow(
+                            title = "Share backup (.zip)",
+                            subtitle = "Send full archive to another app or phone",
+                            icon = { ArchiveZipIcon() }
+                        ) {
+                            scope.launch {
+                                progress = ExportProgress(0, photoCount + 2, "Packing backup…")
+                                try {
+                                    val uri = prepareZipShareUri(context, album.shelf, cards, includeBacks) {
+                                        progress = it
+                                    }
+                                    progress = null
+                                    if (launchShareZip(context, uri)) {
+                                        onDismiss()
+                                    } else {
+                                        album.message("No app available to share archive")
+                                    }
+                                } catch (e: CancellationException) {
+                                    throw e
+                                } catch (_: Exception) {
+                                    progress = null
+                                    album.message("Couldn't prepare archive to share")
+                                }
+                            }
+                        }
                     }
                 }
             }
@@ -1143,24 +1250,35 @@ internal fun ExportSheet(
 private fun ExportActionRow(
     title: String,
     subtitle: String,
+    enabled: Boolean = true,
     icon: @Composable () -> Unit,
     onClick: () -> Unit
 ) {
+    val contentAlpha = if (enabled) 1f else 0.45f
     Row(
         Modifier
             .fillMaxWidth()
-            .clickable(onClick = onClick)
+            .clickable(enabled = enabled, onClick = onClick)
             .heightIn(min = 58.dp)
             .padding(horizontal = 16.dp, vertical = 10.dp),
         verticalAlignment = Alignment.CenterVertically,
         horizontalArrangement = Arrangement.spacedBy(14.dp)
     ) {
-        CompositionLocalProvider(LocalContentColor provides MaterialTheme.colorScheme.primary) {
+        CompositionLocalProvider(LocalContentColor provides MaterialTheme.colorScheme.primary.copy(alpha = contentAlpha)) {
             icon()
         }
         Column(Modifier.weight(1f)) {
-            Text(title, style = MaterialTheme.typography.bodyLarge, fontWeight = FontWeight.Medium)
-            Text(subtitle, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+            Text(
+                title,
+                style = MaterialTheme.typography.bodyLarge,
+                fontWeight = FontWeight.Medium,
+                color = MaterialTheme.colorScheme.onSurface.copy(alpha = contentAlpha)
+            )
+            Text(
+                subtitle,
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = contentAlpha)
+            )
         }
     }
 }

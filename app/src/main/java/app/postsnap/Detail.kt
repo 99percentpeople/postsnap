@@ -130,9 +130,6 @@ fun Detail(album: Album, card: Card, cards: List<Card>) {
     val hasCardText = frontText.isNotBlank() || backText.isNotBlank()
     val options = remember(frontText, backText) { ContactOptions(frontText, backText) }
     val suggestedName = remember(frontText, backText) { contactDraft(backText, frontText).name }
-    val autoFillMethods = remember(options) {
-        options.suggestions.map { it.method }.filter { it.type != ContactType.ADDRESS }
-    }
     val previousPeople = remember(cards, card.id) {
         cards.filter { it.id != card.id && (it.name.isNotBlank() || it.company.isNotBlank()) }
             .distinctBy { Triple(it.name, it.company, it.methods) }
@@ -469,58 +466,7 @@ fun Detail(album: Album, card: Card, cards: List<Card>) {
                 verticalArrangement = Arrangement.spacedBy(12.dp)
             ) {
 
-            // 1-tap auto-fill banner for fresh cards when OCR detected structured details
-            val isFreshInfo = card.name.isBlank() && card.company.isBlank() && card.methods.isEmpty()
             val detectedCompany = options.companies.firstOrNull().orEmpty()
-            val hasDetectedInfo = suggestedName.isNotBlank() || detectedCompany.isNotBlank() || autoFillMethods.isNotEmpty()
-            AnimatedVisibility(visible = isFreshInfo && hasDetectedInfo) {
-                Surface(
-                    shape = RoundedCornerShape(16.dp),
-                    color = MaterialTheme.colorScheme.primaryContainer,
-                    modifier = Modifier.fillMaxWidth()
-                ) {
-                    Row(
-                        Modifier.padding(horizontal = 14.dp, vertical = 10.dp),
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(10.dp)
-                    ) {
-                        Column(Modifier.weight(1f)) {
-                            Text(
-                                "Detected card details",
-                                style = MaterialTheme.typography.labelLarge,
-                                color = MaterialTheme.colorScheme.onPrimaryContainer
-                            )
-                            val preview = buildList {
-                                if (suggestedName.isNotBlank()) add(suggestedName)
-                                if (detectedCompany.isNotBlank()) add(detectedCompany)
-                                autoFillMethods.take(2).forEach { add(it.value) }
-                            }.joinToString(" · ")
-                            Text(
-                                preview,
-                                style = MaterialTheme.typography.bodySmall,
-                                color = MaterialTheme.colorScheme.onPrimaryContainer.copy(alpha = 0.85f),
-                                maxLines = 2,
-                                overflow = TextOverflow.Ellipsis
-                            )
-                        }
-                        FilledTonalButton(
-                            onClick = {
-                                album.run {
-                                    album.shelf.edit(
-                                        card.id,
-                                        name = suggestedName.ifBlank { null },
-                                        company = detectedCompany.ifBlank { null },
-                                        methods = autoFillMethods.ifEmpty { null }
-                                    )
-                                }
-                            },
-                            contentPadding = PaddingValues(horizontal = 14.dp, vertical = 6.dp)
-                        ) {
-                            Text("Fill all")
-                        }
-                    }
-                }
-            }
 
             // 1. Standalone Person section (Name + Organization)
             SectionCard(
