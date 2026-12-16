@@ -95,9 +95,9 @@ internal fun SettingsScreen(
                 @Suppress("DEPRECATION")
                 info.versionCode.toLong()
             }
-            val name = info.versionName ?: "0.1.9"
+            val name = info.versionName ?: "0.1.0"
             name to "Version $name ($code)"
-        }.getOrDefault("0.1.9" to "Version 0.1.9")
+        }.getOrDefault("0.1.0" to "Version 0.1.0")
     }
 
     val unknownSourcesLauncher = rememberLauncherForActivityResult(
