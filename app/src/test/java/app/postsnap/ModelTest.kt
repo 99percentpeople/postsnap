@@ -508,4 +508,32 @@ class ModelTest {
         assertEquals("+86 138 0013 8000", cleaned[1].value)
         assertEquals("lee@example.org", cleaned[2].value)
     }
+
+    @Test fun photoFilterToneCurveClearsGrayHazeAndProtectsDarkScenes() {
+        assertEquals(PhotoFilter.ENHANCE, PhotoFilter.DEFAULT)
+        assertEquals(PhotoFilter.ENHANCE, PhotoFilter.fromKey(null))
+        assertEquals(PhotoFilter.VIVID, PhotoFilter.fromKey("vivid"))
+
+        // Grayish indoor postcard: shadows lifted at 45, paper whites capped at 195
+        val hazy = buildToneCurveLut(
+            pLow = 45, pHigh = 195, meanL = 135.0,
+            blackStrength = 0.72, whiteStrength = 0.80, contrastPunch = 0.12, gamma = 0.96
+        )
+        val liftedBlack = hazy[45].toInt() and 0xff
+        val liftedWhite = hazy[195].toInt() and 0xff
+        assertTrue("Expected gray shadows pulled darker, got $liftedBlack", liftedBlack < 28)
+        assertTrue("Expected gray paper brightened, got $liftedWhite", liftedWhite > 230)
+        // Monotonic non-decreasing curve across 0..255
+        for (i in 1..255) {
+            assertTrue((hazy[i].toInt() and 0xff) >= (hazy[i - 1].toInt() and 0xff))
+        }
+
+        // Dark moody night artwork should stay rich and not wash out midtones
+        val darkArt = buildToneCurveLut(
+            pLow = 8, pHigh = 140, meanL = 58.0,
+            blackStrength = 0.72, whiteStrength = 0.80, contrastPunch = 0.12, gamma = 0.96
+        )
+        val darkMid = darkArt[70].toInt() and 0xff
+        assertTrue("Dark scene should stay dark, got $darkMid", darkMid < 105)
+    }
 }

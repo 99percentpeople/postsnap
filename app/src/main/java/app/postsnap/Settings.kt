@@ -14,6 +14,7 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
+import androidx.compose.material.icons.filled.Check
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
@@ -62,6 +63,7 @@ internal fun SettingsScreen(
     val haptic = LocalHapticFeedback.current
     val scope = rememberCoroutineScope()
     var transferProgress by remember { mutableStateOf<Pair<String, ExportProgress>?>(null) }
+    var showFilterPicker by remember { mutableStateOf(false) }
     var checkingUpdate by remember { mutableStateOf(false) }
     var updateNote by remember { mutableStateOf<String?>(null) }
     var availableRelease by remember { mutableStateOf<ReleaseInfo?>(null) }
@@ -330,7 +332,19 @@ internal fun SettingsScreen(
                 }
             }
 
-            // 2. Library & Backup
+            // 2. Scanning (Default photo filter)
+            SettingsGroup(title = "Scanning") {
+                SettingsActionRow(
+                    title = "Default photo filter",
+                    subtitle = "${album.scanFilter.label} · ${album.scanFilter.description}",
+                    enabled = true,
+                    icon = { FilterMagicIcon(Modifier.size(20.dp)) }
+                ) {
+                    showFilterPicker = true
+                }
+            }
+
+            // 3. Library & Backup
             SettingsGroup(title = "Library & backup") {
                 Row(
                     Modifier
@@ -470,6 +484,65 @@ internal fun SettingsScreen(
 
             Spacer(Modifier.height(16.dp))
         }
+    }
+
+    if (showFilterPicker) {
+        AlertDialog(
+            onDismissRequest = { showFilterPicker = false },
+            title = { Text("Default photo filter") },
+            text = {
+                Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                    PhotoFilter.entries.forEach { option ->
+                        val selected = album.scanFilter == option
+                        Surface(
+                            onClick = {
+                                haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                                album.updateScanFilter(option)
+                                showFilterPicker = false
+                            },
+                            shape = RoundedCornerShape(12.dp),
+                            color = if (selected) MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.7f)
+                            else MaterialTheme.colorScheme.surface
+                        ) {
+                            Row(
+                                Modifier
+                                    .fillMaxWidth()
+                                    .padding(horizontal = 12.dp, vertical = 10.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(10.dp)
+                            ) {
+                                Column(Modifier.weight(1f)) {
+                                    Text(
+                                        option.label + if (option == PhotoFilter.DEFAULT) " (Default)" else "",
+                                        style = MaterialTheme.typography.bodyMedium,
+                                        fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Medium,
+                                        color = if (selected) MaterialTheme.colorScheme.onPrimaryContainer
+                                        else MaterialTheme.colorScheme.onSurface
+                                    )
+                                    Text(
+                                        option.description,
+                                        style = MaterialTheme.typography.bodySmall,
+                                        color = if (selected) MaterialTheme.colorScheme.onPrimaryContainer.copy(alpha = 0.8f)
+                                        else MaterialTheme.colorScheme.onSurfaceVariant
+                                    )
+                                }
+                                if (selected) {
+                                    Icon(
+                                        Icons.Default.Check,
+                                        null,
+                                        Modifier.size(18.dp),
+                                        tint = MaterialTheme.colorScheme.onPrimaryContainer
+                                    )
+                                }
+                            }
+                        }
+                    }
+                }
+            },
+            confirmButton = {
+                TextButton(onClick = { showFilterPicker = false }) { Text("Close") }
+            }
+        )
     }
 
     transferProgress?.let { (dialogTitle, progress) ->

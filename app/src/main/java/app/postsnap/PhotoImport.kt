@@ -31,7 +31,8 @@ internal data class ImportedCard(
     val signature: Signature,
     val sourceFile: File? = null,
     val cropQuad: Quad = fullFrameQuad,
-    val rotationSteps: Int = 0
+    val rotationSteps: Int = 0,
+    val filter: PhotoFilter = PhotoFilter.ORIGINAL
 ) {
     fun toSide() = StagedSide(staged.file, staged.aspect, signature, preview)
 }
@@ -44,7 +45,8 @@ internal data class ImportedSource(
 ) {
     val hasCrop: Boolean get() = cropped.isNotEmpty()
     val activeCards: List<ImportedCard> get() = if (useCrop && cropped.isNotEmpty()) cropped else listOf(original)
-    val allFiles: List<File> get() = (listOf(original) + cropped).map { it.staged.file }
+    val rawSourceFile: File get() = original.sourceFile ?: original.staged.file
+    val allFiles: List<File> get() = (listOf(original) + cropped).flatMap { listOfNotNull(it.staged.file, it.sourceFile) }.distinct()
 }
 
 private fun scaleDownBitmap(bitmap: Bitmap, maxSide: Int): Bitmap {
@@ -153,21 +155,13 @@ internal suspend fun prepareImportedBitmap(
     bitmap: Bitmap,
     shelf: Shelf,
     allowMultiple: Boolean = true,
-    recycleInput: Boolean = false
+    recycleInput: Boolean = false,
+    filter: PhotoFilter = PhotoFilter.DEFAULT
 ): ImportedSource = withContext(Dispatchers.Default) {
     val stagedFiles = mutableListOf<File>()
     try {
-        val originalStaged = shelf.stage(bitmap).also { stagedFiles += it.file }
+        val rawOriginalStaged = shelf.stage(bitmap).also { stagedFiles += it.file }
         val originalSig = Vision.savedSignature(bitmap)
-        val originalPreview = makeImportedPreview(bitmap)
-        val originalCard = ImportedCard(
-            id = importIdGen.getAndIncrement(),
-            staged = originalStaged,
-            preview = originalPreview,
-            signature = originalSig,
-            sourceFile = originalStaged.file,
-            cropQuad = fullFrameQuad
-        )
 
         val croppedCards = mutableListOf<ImportedCard>()
         if (Vision.loaded) {
@@ -189,25 +183,59 @@ internal suspend fun prepareImportedBitmap(
                 for (detection in selected) {
                     coroutineContext.ensureActive()
                     val croppedBmp = Vision.crop(mat, detection.quad, maxSize = 2400)
+                    var filteredBmp: Bitmap? = null
                     try {
-                        val staged = shelf.stage(croppedBmp).also { stagedFiles += it.file }
                         val sig = Vision.savedSignature(croppedBmp)
-                        val preview = makeImportedPreview(croppedBmp)
+                        filteredBmp = PhotoFilters.apply(croppedBmp, filter)
+                        val staged = shelf.stage(filteredBmp).also { stagedFiles += it.file }
+                        val preview = makeImportedPreview(filteredBmp)
                         croppedCards += ImportedCard(
                             id = importIdGen.getAndIncrement(),
                             staged = staged,
                             preview = preview,
                             signature = sig,
-                            sourceFile = originalStaged.file,
-                            cropQuad = detection.quad
+                            sourceFile = rawOriginalStaged.file,
+                            cropQuad = detection.quad,
+                            filter = filter
                         )
                     } finally {
-                        croppedBmp.recycle()
+                        if (filteredBmp != null && filteredBmp !== croppedBmp && !filteredBmp.isRecycled) {
+                            filteredBmp.recycle()
+                        }
+                        if (!croppedBmp.isRecycled) croppedBmp.recycle()
                     }
                 }
             } finally {
                 mat.release()
             }
+        }
+
+        val originalCard = if (croppedCards.isEmpty() && filter != PhotoFilter.ORIGINAL && Vision.loaded) {
+            val filteredOriginal = PhotoFilters.apply(bitmap, filter)
+            try {
+                val filteredStaged = shelf.stage(filteredOriginal).also { stagedFiles += it.file }
+                ImportedCard(
+                    id = importIdGen.getAndIncrement(),
+                    staged = filteredStaged,
+                    preview = makeImportedPreview(filteredOriginal),
+                    signature = originalSig,
+                    sourceFile = rawOriginalStaged.file,
+                    cropQuad = fullFrameQuad,
+                    filter = filter
+                )
+            } finally {
+                if (filteredOriginal !== bitmap && !filteredOriginal.isRecycled) filteredOriginal.recycle()
+            }
+        } else {
+            ImportedCard(
+                id = importIdGen.getAndIncrement(),
+                staged = rawOriginalStaged,
+                preview = makeImportedPreview(bitmap),
+                signature = originalSig,
+                sourceFile = rawOriginalStaged.file,
+                cropQuad = fullFrameQuad,
+                filter = PhotoFilter.ORIGINAL
+            )
         }
 
         ImportedSource(
@@ -228,14 +256,15 @@ internal suspend fun prepareImportedUris(
     context: Context,
     uris: List<Uri>,
     shelf: Shelf,
-    allowMultiple: Boolean = true
+    allowMultiple: Boolean = true,
+    filter: PhotoFilter = PhotoFilter.DEFAULT
 ): List<ImportedSource> = withContext(Dispatchers.Default) {
     val sources = mutableListOf<ImportedSource>()
     try {
         for (uri in uris) {
             coroutineContext.ensureActive()
             val decoded = runCatching { decodeImportedBitmap(context, uri) }.getOrNull() ?: continue
-            sources += prepareImportedBitmap(decoded, shelf, allowMultiple = allowMultiple, recycleInput = true)
+            sources += prepareImportedBitmap(decoded, shelf, allowMultiple = allowMultiple, recycleInput = true, filter = filter)
         }
         sources
     } catch (t: Throwable) {

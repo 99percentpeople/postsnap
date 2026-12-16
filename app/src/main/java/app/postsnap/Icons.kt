@@ -477,3 +477,16 @@ fun UpdateCheckIcon(modifier: Modifier = Modifier.size(20.dp)) {
         }, color, style = stroke)
     }
 }
+
+@Composable
+fun FilterMagicIcon(modifier: Modifier = Modifier.size(20.dp)) {
+    val color = LocalContentColor.current
+    Canvas(modifier) {
+        val w = size.width / 24f
+        val stroke = Stroke(1.75f * w, cap = StrokeCap.Round, join = StrokeJoin.Round)
+        // Three overlapping filter circles (classic photography color-filter glyph)
+        drawCircle(color, 4.6f * w, Offset(12f * w, 8.2f * w), style = stroke)
+        drawCircle(color, 4.6f * w, Offset(8.6f * w, 14.4f * w), style = stroke)
+        drawCircle(color, 4.6f * w, Offset(15.4f * w, 14.4f * w), style = stroke)
+    }
+}

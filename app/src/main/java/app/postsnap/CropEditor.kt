@@ -78,12 +78,15 @@ internal enum class AspectPreset(val label: String, val detail: String, val rati
     CUSTOM("Custom", "W×H", null);
 }
 
+private enum class CropToolTab { RATIO, FILTER }
+
 internal data class CropResult(
     val staged: StagedFile,
     val preview: Bitmap,
     val signature: Signature,
     val quad: Quad,
-    val rotationSteps: Int
+    val rotationSteps: Int,
+    val filter: PhotoFilter = PhotoFilter.ORIGINAL
 )
 
 private fun rotateBitmap90Cw(source: Bitmap, steps: Int): Bitmap {
@@ -175,7 +178,8 @@ internal suspend fun applyPerspectiveCrop(
     quad: Quad,
     rotationSteps: Int,
     shelf: Shelf,
-    forcedRatio: Double? = null
+    forcedRatio: Double? = null,
+    filter: PhotoFilter = PhotoFilter.DEFAULT
 ): CropResult = withContext(Dispatchers.Default) {
     val raw = requireNotNull(BitmapFactory.decodeFile(sourceFile.path)) { "Missing crop source" }
     val oriented = try {
@@ -194,12 +198,17 @@ internal suspend fun applyPerspectiveCrop(
     } finally {
         // Keep oriented alive if cropped === oriented; recycle below after staging.
     }
+    var filtered: Bitmap? = null
     try {
-        val staged = shelf.stage(cropped)
         val signature = Vision.savedSignature(cropped)
-        val preview = scalePreviewBitmap(cropped, 480)
-        CropResult(staged, preview, signature, quad, ((rotationSteps % 4) + 4) % 4)
+        filtered = PhotoFilters.apply(cropped, filter)
+        val staged = shelf.stage(filtered)
+        val preview = scalePreviewBitmap(filtered, 480)
+        CropResult(staged, preview, signature, quad, ((rotationSteps % 4) + 4) % 4, filter)
     } finally {
+        if (filtered != null && filtered !== cropped && filtered !== oriented && !filtered.isRecycled) {
+            filtered.recycle()
+        }
         if (cropped !== oriented && !cropped.isRecycled) cropped.recycle()
         if (!oriented.isRecycled) oriented.recycle()
     }
@@ -211,9 +220,10 @@ internal fun CropEditorOverlay(
     initialQuad: Quad,
     autoQuad: Quad?,
     initialRotationSteps: Int,
+    initialFilter: PhotoFilter = PhotoFilter.DEFAULT,
     busy: Boolean,
     onDismiss: () -> Unit,
-    onApply: (Quad, Int, Double?) -> Unit
+    onApply: (Quad, Int, Double?, PhotoFilter) -> Unit
 ) {
     val haptic = LocalHapticFeedback.current
     val density = LocalDensity.current
@@ -227,11 +237,14 @@ internal fun CropEditorOverlay(
     var showCustomRatioDialog by remember { mutableStateOf(false) }
     var customWidthDraft by remember { mutableStateOf("148") }
     var customHeightDraft by remember { mutableStateOf("100") }
+    var selectedFilter by remember(sourceFile, initialFilter) { mutableStateOf(initialFilter) }
+    var toolTab by remember(sourceFile) { mutableStateOf(CropToolTab.RATIO) }
     var previewMode by remember(sourceFile) { mutableStateOf(false) }
     BackHandler(enabled = !busy) {
         if (previewMode) previewMode = false else onDismiss()
     }
     var previewBitmap by remember(sourceFile) { mutableStateOf<Bitmap?>(null) }
+    var filterThumbBitmaps by remember(sourceFile) { mutableStateOf<Map<PhotoFilter, Bitmap>>(emptyMap()) }
     var renderingPreview by remember { mutableStateOf(false) }
     var activeCorner by remember { mutableIntStateOf(-1) }
     var activeEdge by remember { mutableIntStateOf(-1) }
@@ -259,7 +272,7 @@ internal fun CropEditorOverlay(
     }
     val displayImage = remember(displayBitmap) { displayBitmap?.asImageBitmap() }
 
-    LaunchedEffect(previewMode, displayBitmap, points, selectedRatio) {
+    LaunchedEffect(previewMode, displayBitmap, points, selectedRatio, selectedFilter) {
         if (!previewMode) return@LaunchedEffect
         val bmp = displayBitmap ?: return@LaunchedEffect
         renderingPreview = true
@@ -268,8 +281,11 @@ internal fun CropEditorOverlay(
                 val isFull = selectedRatio == null && points.zip(fullFrameQuad.points).all { (a, b) ->
                     kotlin.math.abs(a.x - b.x) < 0.004f && kotlin.math.abs(a.y - b.y) < 0.004f
                 }
-                if (isFull) bmp.copy(Bitmap.Config.ARGB_8888, false)
+                val base = if (isFull) bmp.copy(Bitmap.Config.ARGB_8888, false)
                 else Vision.cropBitmap(bmp, Quad(points), maxSize = 1080, forcedRatio = selectedRatio)
+                val out = PhotoFilters.apply(base, selectedFilter)
+                if (out !== base && !base.isRecycled) base.recycle()
+                out
             }.getOrNull()
         }
         val old = previewBitmap
@@ -277,14 +293,47 @@ internal fun CropEditorOverlay(
         renderingPreview = false
         if (old != null && old !== rendered && !old.isRecycled) old.recycle()
     }
+
+    // Generate crisp live mini-thumbnails for all 6 filters whenever the Filter strip is active.
+    LaunchedEffect(toolTab, displayBitmap, points, selectedRatio) {
+        if (toolTab != CropToolTab.FILTER) return@LaunchedEffect
+        val bmp = displayBitmap ?: return@LaunchedEffect
+        val nextMap = withContext(Dispatchers.Default) {
+            runCatching {
+                val base = Vision.cropBitmap(bmp, Quad(points), maxSize = 168, forcedRatio = selectedRatio)
+                val map = LinkedHashMap<PhotoFilter, Bitmap>(PhotoFilter.entries.size)
+                try {
+                    for (f in PhotoFilter.entries) {
+                        map[f] = if (f == PhotoFilter.ORIGINAL) {
+                            base.copy(Bitmap.Config.ARGB_8888, false)
+                        } else {
+                            PhotoFilters.apply(base, f)
+                        }
+                    }
+                    map
+                } finally {
+                    if (!base.isRecycled) base.recycle()
+                }
+            }.getOrNull()
+        } ?: return@LaunchedEffect
+        val old = filterThumbBitmaps
+        filterThumbBitmaps = nextMap
+        old.values.forEach { if (!it.isRecycled) it.recycle() }
+    }
+
     DisposableEffect(sourceFile) {
         onDispose {
             previewBitmap?.let { if (!it.isRecycled) it.recycle() }
             previewBitmap = null
+            filterThumbBitmaps.values.forEach { if (!it.isRecycled) it.recycle() }
+            filterThumbBitmaps = emptyMap()
         }
     }
     val previewImage = remember(previewBitmap) {
         previewBitmap?.takeIf { !it.isRecycled }?.asImageBitmap()
+    }
+    val filterThumbImages = remember(filterThumbBitmaps) {
+        filterThumbBitmaps.mapValues { (_, bmp) -> bmp.takeIf { !it.isRecycled }?.asImageBitmap() }
     }
 
     Column(
@@ -487,8 +536,8 @@ internal fun CropEditorOverlay(
                                 }
                                 Spacer(Modifier.height(10.dp))
                                 Text(
-                                    "$presetText  ·  ${String.format(Locale.US, "%.2f", aspect)}:1",
-                                    color = Color.White.copy(alpha = 0.7f),
+                                    "$presetText  ·  ${selectedFilter.label}  ·  ${String.format(Locale.US, "%.2f", aspect)}:1",
+                                    color = Color.White.copy(alpha = 0.72f),
                                     fontSize = 11.sp
                                 )
                             }
@@ -769,49 +818,167 @@ internal fun CropEditorOverlay(
             }
         }
 
-        // Scrollable postcard & card aspect ratio selector strip
-        LazyRow(
-            modifier = Modifier.fillMaxWidth(),
-            contentPadding = PaddingValues(horizontal = 14.dp, vertical = 4.dp),
-            horizontalArrangement = Arrangement.spacedBy(7.dp),
-            verticalAlignment = Alignment.CenterVertically
+        // Compact Ratio | Filter strip switcher
+        Row(
+            Modifier
+                .fillMaxWidth()
+                .padding(horizontal = 14.dp)
+                .padding(top = 2.dp, bottom = 4.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(8.dp)
         ) {
-            items(AspectPreset.entries, key = { it.name }) { preset ->
-                val selected = aspectPreset == preset
-                val subtext = if (preset == AspectPreset.CUSTOM && customRatioTag.isNotBlank()) customRatioTag else preset.detail
+            listOf(
+                CropToolTab.RATIO to "Ratio",
+                CropToolTab.FILTER to "Filter · ${selectedFilter.label}"
+            ).forEach { (tab, label) ->
+                val active = toolTab == tab
                 Surface(
                     onClick = {
-                        if (!busy) {
+                        if (!busy && toolTab != tab) {
+                            toolTab = tab
+                            if (tab == CropToolTab.FILTER && !previewMode) previewMode = true
                             haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
-                            if (preset == AspectPreset.CUSTOM) {
-                                showCustomRatioDialog = true
-                            } else {
-                                aspectPreset = preset
-                            }
                         }
                     },
-                    shape = RoundedCornerShape(12.dp),
-                    color = if (selected) editorMint.copy(alpha = 0.18f) else editorSurface,
+                    shape = CircleShape,
+                    color = if (active) editorMint.copy(alpha = 0.18f) else Color.Transparent,
                     border = BorderStroke(
                         1.dp,
-                        if (selected) editorMint else Color.White.copy(alpha = 0.16f)
+                        if (active) editorMint.copy(alpha = 0.75f) else Color.White.copy(alpha = 0.16f)
                     )
                 ) {
-                    Column(
-                        Modifier.padding(horizontal = 11.dp, vertical = 6.dp),
-                        horizontalAlignment = Alignment.CenterHorizontally
+                    Row(
+                        Modifier.padding(horizontal = 11.dp, vertical = 5.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(5.dp)
                     ) {
+                        if (tab == CropToolTab.FILTER) {
+                            CompositionLocalProvider(
+                                LocalContentColor provides (if (active) editorMint else Color.White.copy(alpha = 0.75f))
+                            ) {
+                                FilterMagicIcon(Modifier.size(13.dp))
+                            }
+                        }
                         Text(
-                            preset.label,
-                            color = if (selected) editorMint else Color.White.copy(alpha = 0.92f),
-                            fontSize = 12.sp,
-                            fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Medium
+                            label,
+                            color = if (active) editorMint else Color.White.copy(alpha = 0.78f),
+                            fontSize = 11.sp,
+                            fontWeight = if (active) FontWeight.SemiBold else FontWeight.Medium
                         )
-                        Text(
-                            subtext,
-                            color = if (selected) editorMint.copy(alpha = 0.85f) else Color.White.copy(alpha = 0.55f),
-                            fontSize = 10.sp
-                        )
+                    }
+                }
+            }
+        }
+
+        // Scrollable Aspect Ratio presets OR live-thumbnail Filter picker
+        AnimatedContent(
+            targetState = toolTab,
+            transitionSpec = { fadeIn(tween(160)) togetherWith fadeOut(tween(110)) },
+            label = "cropToolStrip"
+        ) { activeTab ->
+            if (activeTab == CropToolTab.RATIO) {
+                LazyRow(
+                    modifier = Modifier.fillMaxWidth(),
+                    contentPadding = PaddingValues(horizontal = 14.dp, vertical = 4.dp),
+                    horizontalArrangement = Arrangement.spacedBy(7.dp),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    items(AspectPreset.entries, key = { it.name }) { preset ->
+                        val selected = aspectPreset == preset
+                        val subtext = if (preset == AspectPreset.CUSTOM && customRatioTag.isNotBlank()) customRatioTag else preset.detail
+                        Surface(
+                            onClick = {
+                                if (!busy) {
+                                    haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                                    if (preset == AspectPreset.CUSTOM) {
+                                        showCustomRatioDialog = true
+                                    } else {
+                                        aspectPreset = preset
+                                    }
+                                }
+                            },
+                            shape = RoundedCornerShape(12.dp),
+                            color = if (selected) editorMint.copy(alpha = 0.18f) else editorSurface,
+                            border = BorderStroke(
+                                1.dp,
+                                if (selected) editorMint else Color.White.copy(alpha = 0.16f)
+                            )
+                        ) {
+                            Column(
+                                Modifier.padding(horizontal = 11.dp, vertical = 6.dp),
+                                horizontalAlignment = Alignment.CenterHorizontally
+                            ) {
+                                Text(
+                                    preset.label,
+                                    color = if (selected) editorMint else Color.White.copy(alpha = 0.92f),
+                                    fontSize = 12.sp,
+                                    fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Medium
+                                )
+                                Text(
+                                    subtext,
+                                    color = if (selected) editorMint.copy(alpha = 0.85f) else Color.White.copy(alpha = 0.55f),
+                                    fontSize = 10.sp
+                                )
+                            }
+                        }
+                    }
+                }
+            } else {
+                LazyRow(
+                    modifier = Modifier.fillMaxWidth(),
+                    contentPadding = PaddingValues(horizontal = 14.dp, vertical = 4.dp),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    items(PhotoFilter.entries, key = { it.name }) { filter ->
+                        val selected = selectedFilter == filter
+                        val thumb = filterThumbImages[filter]
+                        Surface(
+                            onClick = {
+                                if (!busy) {
+                                    selectedFilter = filter
+                                    if (!previewMode) previewMode = true
+                                    haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                                }
+                            },
+                            shape = RoundedCornerShape(12.dp),
+                            color = if (selected) editorMint.copy(alpha = 0.16f) else editorSurface,
+                            border = BorderStroke(
+                                if (selected) 1.5.dp else 1.dp,
+                                if (selected) editorMint else Color.White.copy(alpha = 0.16f)
+                            )
+                        ) {
+                            Column(
+                                Modifier.width(64.dp).padding(4.dp),
+                                horizontalAlignment = Alignment.CenterHorizontally,
+                                verticalArrangement = Arrangement.spacedBy(4.dp)
+                            ) {
+                                Box(
+                                    Modifier
+                                        .fillMaxWidth()
+                                        .height(42.dp)
+                                        .clip(RoundedCornerShape(8.dp))
+                                        .background(Color.Black.copy(alpha = 0.45f)),
+                                    contentAlignment = Alignment.Center
+                                ) {
+                                    if (thumb != null) {
+                                        Image(
+                                            bitmap = thumb,
+                                            contentDescription = filter.label,
+                                            contentScale = ContentScale.Crop,
+                                            modifier = Modifier.fillMaxSize()
+                                        )
+                                    }
+                                }
+                                Text(
+                                    filter.label,
+                                    color = if (selected) editorMint else Color.White.copy(alpha = 0.88f),
+                                    fontSize = 10.sp,
+                                    fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Medium,
+                                    maxLines = 1
+                                )
+                            }
+                        }
                     }
                 }
             }
@@ -821,7 +988,7 @@ internal fun CropEditorOverlay(
         Row(
             Modifier
                 .fillMaxWidth()
-                .padding(horizontal = 14.dp, vertical = 12.dp),
+                .padding(horizontal = 14.dp, vertical = 10.dp),
             verticalAlignment = Alignment.CenterVertically,
             horizontalArrangement = Arrangement.spacedBy(8.dp)
         ) {
@@ -860,7 +1027,7 @@ internal fun CropEditorOverlay(
             }
             Spacer(Modifier.weight(1f))
             Button(
-                onClick = { onApply(Quad(points), rotationSteps, selectedRatio) },
+                onClick = { onApply(Quad(points), rotationSteps, selectedRatio, selectedFilter) },
                 enabled = !busy && displayImage != null,
                 colors = ButtonDefaults.buttonColors(containerColor = editorMint, contentColor = Color(0xff062620)),
                 contentPadding = PaddingValues(horizontal = 18.dp, vertical = 10.dp)

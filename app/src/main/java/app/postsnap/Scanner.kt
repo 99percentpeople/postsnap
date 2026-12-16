@@ -86,7 +86,8 @@ private data class Shot(
     val image: Bitmap,
     val preview: Bitmap = image,
     val source: Bitmap? = null,
-    val cropQuad: Quad = fullFrameQuad
+    val cropQuad: Quad = fullFrameQuad,
+    val filter: PhotoFilter = PhotoFilter.DEFAULT
 )
 private data class Review(val shot: Shot, val card: Card, val back: Boolean, val retake: Retake? = null)
 private data class StagedCard(
@@ -101,7 +102,8 @@ private data class StagedCard(
     val cropQuad: Quad = fullFrameQuad,
     val autoQuad: Quad? = null,
     val rotationSteps: Int = 0,
-    val needsCropHint: Boolean = false
+    val needsCropHint: Boolean = false,
+    val filter: PhotoFilter = PhotoFilter.DEFAULT
 ) {
     fun toSide() = StagedSide(file, aspect, signature, preview)
 }
@@ -321,6 +323,7 @@ internal fun ScanSurface(
     var pinchingZoom by remember { mutableStateOf(false) }
     var zoomHudTick by remember { mutableIntStateOf(0) }
     var zoomHudActive by remember { mutableStateOf(false) }
+    var filterBarOpen by remember { mutableStateOf(false) }
     LaunchedEffect(focusId) { delay(1600); focusAt = null }
     LaunchedEffect(pinchingZoom, zoomHudTick) {
         if (pinchingZoom) {
@@ -876,7 +879,8 @@ internal fun ScanSurface(
                     flipped = false,
                     sourceFile = sourceStaged,
                     cropQuad = if (sourceStaged != null) shot.cropQuad else fullFrameQuad,
-                    autoQuad = if (sourceStaged != null) shot.cropQuad else null
+                    autoQuad = if (sourceStaged != null) shot.cropQuad else null,
+                    filter = shot.filter
                 )
                 val endRect = expectedTraySlotRect(item.aspect)
                 tray += item
@@ -1098,7 +1102,8 @@ internal fun ScanSurface(
                 cropQuad = card.cropQuad,
                 autoQuad = if (hasDistinctAuto) card.cropQuad else null,
                 rotationSteps = card.rotationSteps,
-                needsCropHint = uncropped
+                needsCropHint = uncropped,
+                filter = card.filter
             )
             val endRect = expectedTraySlotRect(item.aspect)
             tray += item
@@ -1149,7 +1154,8 @@ internal fun ScanSurface(
                     context = context,
                     uris = uris,
                     shelf = album.shelf,
-                    allowMultiple = normalMode
+                    allowMultiple = normalMode,
+                    filter = album.scanFilter
                 )
                 if (prepared.isEmpty()) {
                     showToast("Couldn't read selected photo", danger)
@@ -1218,7 +1224,7 @@ internal fun ScanSurface(
         croppingCard = item
     }
 
-    fun applyCropToTrayCard(target: StagedCard, quad: Quad, rotationSteps: Int, forcedRatio: Double?) {
+    fun applyCropToTrayCard(target: StagedCard, quad: Quad, rotationSteps: Int, forcedRatio: Double?, filter: PhotoFilter) {
         if (applyingCrop) return
         val source = target.sourceFile?.takeIf(File::exists) ?: target.file
         if (!source.exists()) {
@@ -1229,7 +1235,7 @@ internal fun ScanSurface(
         applyingCrop = true
         album.run {
             try {
-                val result = applyPerspectiveCrop(source, quad, rotationSteps, album.shelf, forcedRatio)
+                val result = applyPerspectiveCrop(source, quad, rotationSteps, album.shelf, forcedRatio, filter)
                 val idx = tray.indexOfFirst { it.id == target.id }
                 if (idx >= 0) {
                     val previousFile = tray[idx].file
@@ -1242,7 +1248,8 @@ internal fun ScanSurface(
                         sourceFile = keepSource,
                         cropQuad = result.quad,
                         rotationSteps = result.rotationSteps,
-                        needsCropHint = false
+                        needsCropHint = false,
+                        filter = result.filter
                     )
                     if (previousFile != keepSource && previousFile != result.staged.file) {
                         album.shelf.discardStaged(previousFile)
@@ -1259,9 +1266,9 @@ internal fun ScanSurface(
         }
     }
 
-    fun applyDirectImportCrop(task: DirectImportCrop, quad: Quad, rotationSteps: Int, forcedRatio: Double?) {
+    fun applyDirectImportCrop(task: DirectImportCrop, quad: Quad, rotationSteps: Int, forcedRatio: Double?, filter: PhotoFilter) {
         if (applyingCrop) return
-        val sourceFile = task.source.original.staged.file
+        val sourceFile = task.source.rawSourceFile
         if (!sourceFile.exists()) {
             directImportCrop = null
             showToast("Source image unavailable", danger)
@@ -1270,7 +1277,7 @@ internal fun ScanSurface(
         applyingCrop = true
         album.run {
             try {
-                val result = applyPerspectiveCrop(sourceFile, quad, rotationSteps, album.shelf, forcedRatio)
+                val result = applyPerspectiveCrop(sourceFile, quad, rotationSteps, album.shelf, forcedRatio, filter)
                 val card = ImportedCard(
                     id = nextEffectId++,
                     staged = result.staged,
@@ -1278,7 +1285,8 @@ internal fun ScanSurface(
                     signature = result.signature,
                     sourceFile = sourceFile,
                     cropQuad = result.quad,
-                    rotationSteps = result.rotationSteps
+                    rotationSteps = result.rotationSteps,
+                    filter = result.filter
                 )
                 directImportCrop = null
                 when (task) {
@@ -1341,15 +1349,32 @@ internal fun ScanSurface(
                     album.message("Couldn't confirm the card. Tap again.")
                     return@launch
                 }
-                val bitmap = captured.crop
+                val rawCrop = captured.crop
                 val sourceBmp = captured.source
                 if (latestPairing?.id != selectedExisting?.id || latestArmed?.id != armed?.id) {
-                    if (ownsBitmaps && !bitmap.isRecycled) bitmap.recycle()
-                    if (ownsBitmaps && sourceBmp !== bitmap && !sourceBmp.isRecycled) sourceBmp.recycle()
+                    if (ownsBitmaps && !rawCrop.isRecycled) rawCrop.recycle()
+                    if (ownsBitmaps && sourceBmp !== rawCrop && !sourceBmp.isRecycled) sourceBmp.recycle()
                     return@launch
                 }
+                val match = if (selectedExisting != null || armed != null || cards.isEmpty() || request != null) null else {
+                    val probe = withContext(Dispatchers.Default) { scalePreview(rawCrop, 720) }
+                    try {
+                        val signature = withContext(Dispatchers.Default) { Vision.savedSignature(probe) }
+                        matcher.find(signature, cards) {
+                            runCatching { album.reader.preview(probe) }.getOrDefault("")
+                        }
+                    } finally { if (probe !== rawCrop) probe.recycle() }
+                }
+                val activeFilter = album.scanFilter
+                val bitmap = withContext(Dispatchers.Default) {
+                    val filtered = PhotoFilters.apply(rawCrop, activeFilter)
+                    if (ownsBitmaps && filtered !== rawCrop && rawCrop !== sourceBmp && !rawCrop.isRecycled) {
+                        rawCrop.recycle()
+                    }
+                    filtered
+                }
                 val displayPreview = withContext(Dispatchers.Default) { scalePreview(bitmap, 480) }
-                val shot = Shot(target, bitmap, displayPreview, sourceBmp, captured.quad)
+                val shot = Shot(target, bitmap, displayPreview, sourceBmp, captured.quad, activeFilter)
                 if (request != null) {
                     if (album.retake != request) {
                         releaseShot(shot)
@@ -1361,15 +1386,6 @@ internal fun ScanSurface(
                         album.message("Card changed. Please try again.")
                     } else review = Review(shot, original, request.back, request)
                     return@launch
-                }
-                val match = if (selectedExisting != null || armed != null || cards.isEmpty()) null else {
-                    val probe = withContext(Dispatchers.Default) { scalePreview(bitmap, 720) }
-                    try {
-                        val signature = withContext(Dispatchers.Default) { Vision.savedSignature(probe) }
-                        matcher.find(signature, cards) {
-                            runCatching { album.reader.preview(probe) }.getOrDefault("")
-                        }
-                    } finally { if (probe !== bitmap) probe.recycle() }
                 }
                 when {
                     selectedExisting != null && confirmExisting -> review = Review(shot, selectedExisting, true)
@@ -1696,6 +1712,94 @@ internal fun ScanSurface(
                         )
                     )
                 )
+            }
+        }
+
+        // Top-right quick capture filter pill & dropdown strip (defaults to Enhance)
+        if (reference == null && activeDrag == null) {
+            val activeFilter = album.scanFilter
+            val isEnhanced = activeFilter != PhotoFilter.ORIGINAL
+            Column(
+                Modifier
+                    .align(Alignment.TopEnd)
+                    .safeDrawingPadding()
+                    .padding(top = 12.dp, start = 14.dp, end = 12.dp),
+                horizontalAlignment = Alignment.End,
+                verticalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
+                Surface(
+                    onClick = {
+                        filterBarOpen = !filterBarOpen
+                        haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                    },
+                    shape = CircleShape,
+                    color = if (filterBarOpen) mint else ink,
+                    border = BorderStroke(
+                        1.dp,
+                        if (filterBarOpen || isEnhanced) mint.copy(alpha = 0.7f) else Color.White.copy(alpha = 0.22f)
+                    ),
+                    modifier = Modifier.semantics { contentDescription = "Scan filter ${activeFilter.label}" }
+                ) {
+                    Row(
+                        Modifier.padding(horizontal = 11.dp, vertical = 7.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(5.dp)
+                    ) {
+                        val fg = when {
+                            filterBarOpen -> Color(0xff062620)
+                            isEnhanced -> mint
+                            else -> Color.White.copy(alpha = 0.9f)
+                        }
+                        CompositionLocalProvider(LocalContentColor provides fg) {
+                            FilterMagicIcon(Modifier.size(15.dp))
+                        }
+                        Text(
+                            activeFilter.label,
+                            color = fg,
+                            fontSize = 12.sp,
+                            fontWeight = FontWeight.Medium
+                        )
+                    }
+                }
+                AnimatedVisibility(
+                    visible = filterBarOpen,
+                    enter = fadeIn(tween(150)) + slideInVertically(tween(170)) { -it / 3 },
+                    exit = fadeOut(tween(120)) + slideOutVertically(tween(130)) { -it / 3 }
+                ) {
+                    Surface(
+                        shape = RoundedCornerShape(18.dp),
+                        color = ink,
+                        border = BorderStroke(1.dp, Color.White.copy(alpha = 0.16f))
+                    ) {
+                        LazyRow(
+                            contentPadding = PaddingValues(horizontal = 8.dp, vertical = 6.dp),
+                            horizontalArrangement = Arrangement.spacedBy(6.dp)
+                        ) {
+                            items(PhotoFilter.entries.size, key = { PhotoFilter.entries[it].name }) { idx ->
+                                val f = PhotoFilter.entries[idx]
+                                val selected = album.scanFilter == f
+                                Surface(
+                                    onClick = {
+                                        album.updateScanFilter(f)
+                                        filterBarOpen = false
+                                        haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                                        showToast("Filter · ${f.label}")
+                                    },
+                                    shape = CircleShape,
+                                    color = if (selected) mint else Color.White.copy(alpha = 0.10f)
+                                ) {
+                                    Text(
+                                        f.label,
+                                        Modifier.padding(horizontal = 11.dp, vertical = 5.dp),
+                                        color = if (selected) Color(0xff062620) else Color.White.copy(alpha = 0.9f),
+                                        fontSize = 12.sp,
+                                        fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Medium
+                                    )
+                                }
+                            }
+                        }
+                    }
+                }
             }
         }
 
@@ -2432,10 +2536,11 @@ internal fun ScanSurface(
             if (showDirectImport) {
                 (directImportCrop ?: lastDirectImportCrop)?.let { task ->
                     CropEditorOverlay(
-                        sourceFile = task.source.original.staged.file,
+                        sourceFile = task.source.rawSourceFile,
                         initialQuad = fullFrameQuad,
                         autoQuad = null,
                         initialRotationSteps = 0,
+                        initialFilter = album.scanFilter,
                         busy = applyingCrop,
                         onDismiss = {
                             if (!applyingCrop) {
@@ -2443,8 +2548,8 @@ internal fun ScanSurface(
                                 album.run { cleanupUnusedImportFiles(listOf(task.source), album.shelf) }
                             }
                         },
-                        onApply = { nextQuad, nextRot, forcedRatio ->
-                            applyDirectImportCrop(task, nextQuad, nextRot, forcedRatio)
+                        onApply = { nextQuad, nextRot, forcedRatio, selectedFilter ->
+                            applyDirectImportCrop(task, nextQuad, nextRot, forcedRatio, selectedFilter)
                         }
                     )
                 }
@@ -2457,10 +2562,11 @@ internal fun ScanSurface(
                         initialQuad = if (hasSource) editing.cropQuad else fullFrameQuad,
                         autoQuad = if (hasSource) editing.autoQuad else null,
                         initialRotationSteps = if (hasSource) editing.rotationSteps else 0,
+                        initialFilter = if (hasSource) editing.filter else PhotoFilter.ORIGINAL,
                         busy = applyingCrop,
                         onDismiss = { if (!applyingCrop) croppingCard = null },
-                        onApply = { nextQuad, nextRot, forcedRatio ->
-                            applyCropToTrayCard(editing, nextQuad, nextRot, forcedRatio)
+                        onApply = { nextQuad, nextRot, forcedRatio, selectedFilter ->
+                            applyCropToTrayCard(editing, nextQuad, nextRot, forcedRatio, selectedFilter)
                         }
                     )
                 }

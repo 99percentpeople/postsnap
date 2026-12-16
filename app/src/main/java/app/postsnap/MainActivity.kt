@@ -185,6 +185,13 @@ class Album(application: Application, val shelf: Shelf) : AndroidViewModel(appli
         themeMode = mode
         preferences.edit().putString("theme", mode.key).apply()
     }
+    var scanFilter by mutableStateOf(PhotoFilter.fromKey(preferences.getString("filter", null)))
+        private set
+    fun updateScanFilter(filter: PhotoFilter) {
+        if (filter == scanFilter) return
+        scanFilter = filter
+        preferences.edit().putString("filter", filter.key).apply()
+    }
     val notices = SnackbarHostState()
 
     fun message(message: String) {
