@@ -391,6 +391,7 @@ class FlowTest {
             rule.waitUntil(5000) { shelf.cards.value.single().methods.size == 2 }
             // Add a WeChat social account by picking an unrecognised line from card text.
             rule.onNodeWithText("Add social account").performScrollTo().performClick()
+            rule.onNodeWithText("WeChat").performClick()
             rule.onNodeWithText("Pick from card text").performScrollTo().performClick()
             rule.onNodeWithText("riverclub").performScrollTo().performClick()
             rule.onNodeWithText("Save").performClick()

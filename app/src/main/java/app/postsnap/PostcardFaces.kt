@@ -13,6 +13,7 @@ import androidx.compose.material.icons.filled.Add
 import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.Delete
 import androidx.compose.material.icons.filled.Edit
+import androidx.compose.material.icons.filled.Share
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
@@ -202,7 +203,7 @@ internal fun PostcardFaces(
             if (onExport != null) {
                 CardQuickTile(
                     label = "Share",
-                    icon = { ExportIcon(Modifier.size(19.dp)) },
+                    icon = { Icon(Icons.Default.Share, null, Modifier.size(19.dp)) },
                     modifier = Modifier.weight(1f)
                 ) { closeMenu(); onExport() }
             }

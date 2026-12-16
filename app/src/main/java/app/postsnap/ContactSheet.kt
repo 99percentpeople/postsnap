@@ -59,6 +59,7 @@ internal val socialPresets = listOf(
     SocialPreset("Instagram", ContactType.OTHER, "@username"),
     SocialPreset("Telegram", ContactType.OTHER, "@username"),
     SocialPreset("X", ContactType.OTHER, "@handle"),
+    SocialPreset("YouTube", ContactType.OTHER, "@channel or URL"),
     SocialPreset("Xiaohongshu", ContactType.OTHER, "ID or profile link"),
     SocialPreset("Website", ContactType.WEBSITE, "example.com"),
     SocialPreset("LINE", ContactType.OTHER, "LINE ID"),
@@ -90,6 +91,7 @@ internal fun socialProfileUrl(method: ContactMethod): String? {
     return when (method.platform.lowercase(Locale.ROOT)) {
         "instagram", "ig", "ins" -> if (handle.isNotEmpty() && ' ' !in handle) "https://instagram.com/$handle" else null
         "x", "twitter" -> if (handle.isNotEmpty() && ' ' !in handle) "https://x.com/$handle" else null
+        "youtube", "yt" -> if (handle.isNotEmpty() && ' ' !in handle) "https://youtube.com/@$handle" else null
         "telegram", "tg" -> if (handle.isNotEmpty() && ' ' !in handle) "https://t.me/$handle" else null
         "whatsapp" -> raw.filter(Char::isDigit).takeIf { it.length >= 7 }?.let { "https://wa.me/$it" }
         "line" -> if (handle.isNotEmpty() && ' ' !in handle) "https://line.me/ti/p/~$handle" else null
@@ -107,6 +109,7 @@ private fun socialAppPackage(platform: String): String? = when (platform.lowerca
     "telegram", "tg" -> "org.telegram.messenger"
     "instagram", "ig", "ins" -> "com.instagram.android"
     "x", "twitter" -> "com.twitter.android"
+    "youtube", "yt" -> "com.google.android.youtube"
     "line" -> "jp.naver.line.android"
     "linkedin" -> "com.linkedin.android"
     "github" -> "com.github.android"
@@ -176,6 +179,7 @@ internal fun platformAccentColor(platform: String, type: ContactType): Color {
         "telegram", "tg" -> if (dark) Color(0xff5cc3fa) else Color(0xff1a88c2)
         "line" -> if (dark) Color(0xff4ce084) else Color(0xff06a947)
         "xiaohongshu", "red", "小红书", "小紅書" -> if (dark) Color(0xffff6e82) else Color(0xffdf223b)
+        "youtube", "yt" -> if (dark) Color(0xffff5c5c) else Color(0xffe52d27)
         "linkedin" -> if (dark) Color(0xff64b0f6) else Color(0xff0a66c2)
         "bilibili", "b站" -> if (dark) Color(0xffff8ab0) else Color(0xffe15480)
         "qq" -> if (dark) Color(0xff62c4f6) else Color(0xff1290d4)
@@ -205,6 +209,7 @@ internal fun PlatformIcon(
                     "instagram", "ig", "ins" -> R.drawable.ic_social_instagram
                     "telegram", "tg" -> R.drawable.ic_social_telegram
                     "x", "twitter" -> R.drawable.ic_social_x
+                    "youtube", "yt" -> R.drawable.ic_social_youtube
                     "line" -> R.drawable.ic_social_line
                     "xiaohongshu", "red", "小红书", "小紅書" -> R.drawable.ic_social_xiaohongshu
                     "linkedin" -> R.drawable.ic_social_linkedin
@@ -300,7 +305,7 @@ internal fun ContactQuickActionRow(
 @OptIn(ExperimentalMaterial3Api::class, ExperimentalLayoutApi::class)
 @Composable
 internal fun AddSocialAccountSheet(
-    initialPlatform: String = "WeChat",
+    initialPlatform: String = "WhatsApp",
     initialValue: String = "",
     isEditing: Boolean = false,
     hasCardText: Boolean = false,
@@ -392,12 +397,19 @@ internal fun AddSocialAccountSheet(
                 },
                 singleLine = true
             )
+            val whatsappPreview = remember(platform, value) {
+                if (!platform.trim().equals("WhatsApp", ignoreCase = true) || value.isBlank()) null
+                else formatPhoneNumber(value).takeIf { it.isNotBlank() && it != value.trim() }
+            }
             OutlinedTextField(
                 value = value,
                 onValueChange = { value = it },
                 modifier = Modifier.fillMaxWidth().padding(horizontal = 20.dp).semantics { contentDescription = "Social account value" },
                 label = { Text(platform.trim().ifBlank { "Account" }) },
                 placeholder = { Text(activePreset?.placeholder ?: "Username, ID, or link") },
+                supportingText = whatsappPreview?.let { preview ->
+                    { Text(preview, color = MaterialTheme.colorScheme.primary) }
+                },
                 singleLine = true,
                 keyboardOptions = KeyboardOptions(
                     keyboardType = when {
@@ -608,7 +620,7 @@ internal fun QuickTextPickerSheet(
                     addAll(options.suggested(ContactType.PHONE).map {
                         it.copy(method = ContactMethod(ContactType.OTHER, it.method.value, label = "WhatsApp"))
                     })
-                } else if (platformLower in setOf("instagram", "ig", "x", "twitter", "telegram", "tg", "threads", "github")) {
+                } else if (platformLower in setOf("instagram", "ig", "x", "twitter", "youtube", "yt", "telegram", "tg", "threads", "github")) {
                     extractedHandles.forEach { handle ->
                         add(Suggestion(ContactMethod(ContactType.OTHER, handle, label = titleOverride.orEmpty()), "Handle"))
                     }

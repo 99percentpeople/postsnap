@@ -120,6 +120,7 @@ class Shelf(context: Context, private val reader: OfflineReader, directory: Stri
                     root.listFiles()?.filter { it.extension == "jpg" && it.name !in live }?.forEach { it.delete() }
                     stagingDir.listFiles()?.forEach { it.delete() }
                     File(cacheRoot, "exports").deleteRecursively()
+                    File(cacheRoot, "updates").deleteRecursively()
                     cacheRoot.listFiles()?.filter { it.isDirectory && it.name.startsWith("import-zip-") }
                         ?.forEach { it.deleteRecursively() }
                 }

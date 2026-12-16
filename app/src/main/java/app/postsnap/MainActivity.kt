@@ -940,7 +940,7 @@ internal fun Library(album: Album, cards: List<Card>) {
                         enabled = hasSelection,
                         contentPadding = PaddingValues(horizontal = 18.dp, vertical = 10.dp)
                     ) {
-                        ExportIcon(Modifier.size(18.dp))
+                        Icon(Icons.Default.Share, null, Modifier.size(18.dp))
                         Spacer(Modifier.width(8.dp))
                         Text(if (hasSelection) "Share (${selectedCards.size})" else "Share")
                     }
@@ -1095,11 +1095,7 @@ private fun Tile(
         3 -> 14.dp
         else -> 18.dp
     }
-    val photoCorner = when (columns) {
-        4 -> 10.dp
-        3 -> 11.dp
-        else -> 14.dp
-    }
+    val photoCorner = cardCorner
     val maxTileHeight = when (columns) {
         1 -> 380.dp
         2 -> 320.dp
@@ -1207,45 +1203,24 @@ private fun Tile(
                 }
             }
 
-            // Newly added postcard badge in the top-left corner (clearable in 1 tap from top-right menu)
+            // Newly added postcard indicator dot in the top-left corner (clearable in 1 tap from top-right menu)
             androidx.compose.animation.AnimatedVisibility(
                 visible = card.isNew && !selectionMode,
-                enter = fadeIn(tween(160)) + scaleIn(tween(160), initialScale = 0.8f),
-                exit = fadeOut(tween(180)) + scaleOut(tween(180), targetScale = 0.8f),
+                enter = fadeIn(tween(160)) + scaleIn(tween(160), initialScale = 0.7f),
+                exit = fadeOut(tween(180)) + scaleOut(tween(180), targetScale = 0.7f),
                 modifier = Modifier
                     .align(Alignment.TopStart)
-                    .padding(if (columns >= 3) 5.dp else 8.dp)
+                    .padding(if (columns >= 3) 6.dp else 9.dp)
             ) {
-                if (columns >= 4) {
-                    Box(
-                        Modifier
-                            .size(9.dp)
-                            .clip(CircleShape)
-                            .background(MaterialTheme.colorScheme.primary)
-                            .border(1.5.dp, Color.White.copy(alpha = 0.92f), CircleShape)
-                            .semantics { contentDescription = "New postcard" }
-                    )
-                } else {
-                    Surface(
-                        shape = RoundedCornerShape(999.dp),
-                        color = MaterialTheme.colorScheme.primary,
-                        contentColor = MaterialTheme.colorScheme.onPrimary,
-                        border = BorderStroke(1.dp, Color.White.copy(alpha = 0.28f)),
-                        shadowElevation = 2.dp
-                    ) {
-                        Text(
-                            "NEW",
-                            Modifier.padding(
-                                horizontal = if (columns == 3) 5.dp else 7.dp,
-                                vertical = if (columns == 3) 1.dp else 2.dp
-                            ),
-                            fontSize = if (columns == 3) 9.sp else 10.sp,
-                            lineHeight = if (columns == 3) 11.sp else 12.sp,
-                            fontWeight = FontWeight.Bold,
-                            letterSpacing = 0.6.sp
-                        )
-                    }
-                }
+                Surface(
+                    shape = CircleShape,
+                    color = MaterialTheme.colorScheme.primary,
+                    border = BorderStroke(1.5.dp, Color.White.copy(alpha = 0.92f)),
+                    shadowElevation = 2.dp,
+                    modifier = Modifier
+                        .size(if (columns >= 3) 9.dp else 10.dp)
+                        .semantics { contentDescription = "New postcard" }
+                ) {}
             }
 
             // Gallery-style selection check indicator in the top-right corner during multi-select
@@ -1313,7 +1288,7 @@ private fun Tile(
                 ) { options = false; album.open(card.id, true) }
                 CardQuickTile(
                     label = "Share",
-                    icon = { ExportIcon(Modifier.size(19.dp)) },
+                    icon = { Icon(Icons.Default.Share, null, Modifier.size(19.dp)) },
                     modifier = Modifier.weight(1f)
                 ) { options = false; onExport() }
             }

@@ -1140,7 +1140,7 @@ internal fun ExportSheet(
                         ExportActionRow(
                             title = "Share photos only",
                             subtitle = if (photoCount > 24) "Large batch · ZIP recommended" else "Original cropped photos without text",
-                            icon = { ExportIcon() }
+                            icon = { ImportPhotoIcon(Modifier.size(20.dp)) }
                         ) {
                             scope.launch {
                                 progress = ExportProgress(0, photoCount, "Preparing photos…")

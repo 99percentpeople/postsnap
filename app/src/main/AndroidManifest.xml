@@ -1,6 +1,7 @@
 <manifest xmlns:android="http://schemas.android.com/apk/res/android" xmlns:tools="http://schemas.android.com/tools">
     <uses-permission android:name="android.permission.CAMERA"/>
-    <uses-permission android:name="android.permission.INTERNET" tools:node="remove"/>
+    <uses-permission android:name="android.permission.INTERNET"/>
+    <uses-permission android:name="android.permission.REQUEST_INSTALL_PACKAGES"/>
     <uses-permission android:name="android.permission.ACCESS_NETWORK_STATE" tools:node="remove"/>
     <uses-feature android:name="android.hardware.camera.any" android:required="false"/>
     <uses-feature android:name="android.hardware.camera.autofocus" android:required="false"/>
@@ -11,6 +12,7 @@
         <package android:name="org.telegram.messenger"/>
         <package android:name="com.instagram.android"/>
         <package android:name="com.twitter.android"/>
+        <package android:name="com.google.android.youtube"/>
         <package android:name="jp.naver.line.android"/>
         <package android:name="com.linkedin.android"/>
         <package android:name="com.github.android"/>

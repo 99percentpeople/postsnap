@@ -28,6 +28,7 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import java.util.Locale
@@ -61,6 +62,15 @@ internal fun SettingsScreen(
     val haptic = LocalHapticFeedback.current
     val scope = rememberCoroutineScope()
     var transferProgress by remember { mutableStateOf<Pair<String, ExportProgress>?>(null) }
+    var checkingUpdate by remember { mutableStateOf(false) }
+    var updateNote by remember { mutableStateOf<String?>(null) }
+    var availableRelease by remember { mutableStateOf<ReleaseInfo?>(null) }
+    var showAvailableDialog by remember { mutableStateOf(false) }
+    var downloadingRelease by remember { mutableStateOf<Pair<ReleaseInfo, DownloadProgress>?>(null) }
+    var downloadJob by remember { mutableStateOf<Job?>(null) }
+    var downloadedRelease by remember { mutableStateOf<DownloadedRelease?>(null) }
+    var showInstallConfirm by remember { mutableStateOf(false) }
+    var installPermissionGranted by remember { mutableStateOf(canInstallUpdates(context)) }
 
     val photoCount = remember(cards) { cards.sumOf { 1 + if (it.back != null) 1 else 0 } }
     val storageBytes by produceState<Long?>(null, cards) {
@@ -73,7 +83,7 @@ internal fun SettingsScreen(
         }
     }
 
-    val appVersion = remember(context) {
+    val (currentVersionName, appVersion) = remember(context) {
         runCatching {
             val info = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
                 context.packageManager.getPackageInfo(context.packageName, PackageManager.PackageInfoFlags.of(0))
@@ -85,8 +95,92 @@ internal fun SettingsScreen(
                 @Suppress("DEPRECATION")
                 info.versionCode.toLong()
             }
-            "Version ${info.versionName ?: "0.1.9"} ($code)"
-        }.getOrDefault("Version 0.1.9")
+            val name = info.versionName ?: "0.1.9"
+            name to "Version $name ($code)"
+        }.getOrDefault("0.1.9" to "Version 0.1.9")
+    }
+
+    val unknownSourcesLauncher = rememberLauncherForActivityResult(
+        ActivityResultContracts.StartActivityForResult()
+    ) {
+        val granted = canInstallUpdates(context)
+        installPermissionGranted = granted
+        val ready = downloadedRelease
+        if (granted && ready != null && ready.file.isFile) {
+            showInstallConfirm = false
+            if (!launchApkInstaller(context, ready.file)) {
+                album.message("Couldn't open package installer")
+            }
+        } else if (!granted) {
+            album.message("Allow install permission to update PostSnap")
+        }
+    }
+
+    fun startDownload(release: ReleaseInfo) {
+        if (downloadingRelease != null) return
+        showAvailableDialog = false
+        downloadingRelease = release to DownloadProgress(0L, release.apkSizeBytes)
+        downloadJob = scope.launch {
+            try {
+                val downloaded = downloadReleaseApk(context, release, currentVersionName) { progress ->
+                    downloadingRelease = release to progress
+                }
+                downloadingRelease = null
+                downloadJob = null
+                downloadedRelease = downloaded
+                updateNote = "Ready to install · ${release.tagName}"
+                installPermissionGranted = canInstallUpdates(context)
+                showInstallConfirm = true
+            } catch (e: CancellationException) {
+                downloadingRelease = null
+                downloadJob = null
+                throw e
+            } catch (e: Exception) {
+                downloadingRelease = null
+                downloadJob = null
+                album.message(e.message ?: "Couldn't download update")
+            }
+        }
+    }
+
+    fun triggerUpdateCheck() {
+        val ready = downloadedRelease
+        if (ready != null && ready.file.isFile) {
+            installPermissionGranted = canInstallUpdates(context)
+            showInstallConfirm = true
+            return
+        }
+        if (availableRelease != null) {
+            showAvailableDialog = true
+            return
+        }
+        if (checkingUpdate || downloadingRelease != null) return
+        checkingUpdate = true
+        scope.launch {
+            try {
+                when (val outcome = checkForStableUpdate(currentVersionName)) {
+                    is UpdateCheckOutcome.Available -> {
+                        availableRelease = outcome.release
+                        updateNote = "Update available · ${outcome.release.tagName}"
+                        showAvailableDialog = true
+                    }
+                    is UpdateCheckOutcome.UpToDate -> {
+                        updateNote = "Up to date (v${outcome.currentVersion})"
+                        album.message("PostSnap v${outcome.currentVersion} is up to date")
+                    }
+                    is UpdateCheckOutcome.NoStableRelease -> {
+                        updateNote = "No stable release published yet"
+                        album.message("No stable release published yet")
+                    }
+                    is UpdateCheckOutcome.Error -> {
+                        updateNote = outcome.message
+                        album.message(outcome.message)
+                    }
+                }
+            } finally {
+                checkingUpdate = false
+            }
+        }
     }
 
     val exportAllLauncher = rememberLauncherForActivityResult(
@@ -204,7 +298,7 @@ internal fun SettingsScreen(
                                             album.updateTheme(mode)
                                         }
                                     },
-                                    shape = RoundedCornerShape(11.dp),
+                                    shape = RoundedCornerShape(10.dp),
                                     color = if (selected) MaterialTheme.colorScheme.primaryContainer
                                     else MaterialTheme.colorScheme.surfaceContainerHigh,
                                     modifier = Modifier.weight(1f)
@@ -322,18 +416,53 @@ internal fun SettingsScreen(
                     Modifier.padding(horizontal = 16.dp),
                     color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.45f)
                 )
+                val readyDownload = downloadedRelease?.takeIf { it.file.isFile }
+                val updateSubtitle = when {
+                    checkingUpdate -> "Checking GitHub releases…"
+                    readyDownload != null -> "Ready to install · ${readyDownload.release.tagName}"
+                    availableRelease != null -> "Update available · ${availableRelease!!.tagName}"
+                    else -> updateNote ?: "Check GitHub for stable releases"
+                }
+                SettingsActionRow(
+                    title = "Check for updates",
+                    subtitle = updateSubtitle,
+                    enabled = !checkingUpdate && downloadingRelease == null,
+                    icon = { UpdateCheckIcon(Modifier.size(20.dp)) },
+                    trailing = {
+                        when {
+                            checkingUpdate -> CircularProgressIndicator(Modifier.size(18.dp), strokeWidth = 2.dp)
+                            readyDownload != null || availableRelease != null -> Surface(
+                                shape = RoundedCornerShape(999.dp),
+                                color = MaterialTheme.colorScheme.primaryContainer
+                            ) {
+                                Text(
+                                    if (readyDownload != null) "Install" else "New",
+                                    Modifier.padding(horizontal = 8.dp, vertical = 3.dp),
+                                    style = MaterialTheme.typography.labelSmall,
+                                    fontWeight = FontWeight.SemiBold,
+                                    color = MaterialTheme.colorScheme.onPrimaryContainer
+                                )
+                            }
+                        }
+                    }
+                ) {
+                    triggerUpdateCheck()
+                }
+                HorizontalDivider(
+                    Modifier.padding(start = 50.dp, end = 16.dp),
+                    color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.45f)
+                )
                 SettingsActionRow(
                     title = "GitHub",
-                    subtitle = "99percentpeople/postsnap",
+                    subtitle = GITHUB_REPO,
                     enabled = true,
                     icon = { Icon(painterResource(R.drawable.ic_social_github), null, Modifier.size(20.dp)) },
                     trailing = { OpenLinkIcon(Modifier.size(16.dp)) }
                 ) {
-                    val repoUrl = "https://github.com/99percentpeople/postsnap"
                     runCatching {
-                        context.startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(repoUrl)))
+                        context.startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(GITHUB_REPO_URL)))
                     }.onFailure {
-                        copyToClipboard(context, repoUrl, "GitHub")
+                        copyToClipboard(context, GITHUB_REPO_URL, "GitHub")
                         album.message("Copied repository link")
                     }
                 }
@@ -357,6 +486,170 @@ internal fun SettingsScreen(
                 }
             },
             confirmButton = {}
+        )
+    }
+
+    val pendingRelease = availableRelease
+    if (showAvailableDialog && pendingRelease != null) {
+        AlertDialog(
+            onDismissRequest = { showAvailableDialog = false },
+            title = { Text(pendingRelease.title) },
+            text = {
+                Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                    val meta = buildList {
+                        add("v${normalizeVersionString(currentVersionName)} → ${pendingRelease.tagName}")
+                        if (pendingRelease.apkSizeBytes > 0L) add(formatStorageSize(pendingRelease.apkSizeBytes))
+                        if (pendingRelease.publishedDate.isNotBlank()) add(pendingRelease.publishedDate)
+                    }.joinToString(" · ")
+                    Text(
+                        meta,
+                        style = MaterialTheme.typography.labelLarge,
+                        color = MaterialTheme.colorScheme.primary
+                    )
+                    if (pendingRelease.notes.isNotBlank()) {
+                        Surface(
+                            shape = RoundedCornerShape(12.dp),
+                            color = MaterialTheme.colorScheme.surfaceContainerHigh,
+                            modifier = Modifier.fillMaxWidth()
+                        ) {
+                            Text(
+                                pendingRelease.notes,
+                                Modifier
+                                    .heightIn(max = 220.dp)
+                                    .verticalScroll(rememberScrollState())
+                                    .padding(12.dp),
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant
+                            )
+                        }
+                    } else {
+                        Text(
+                            "A new stable version of PostSnap is available to download.",
+                            style = MaterialTheme.typography.bodyMedium,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                        )
+                    }
+                    if (pendingRelease.apkUrl == null) {
+                        Text(
+                            "No APK asset attached to this release. Open GitHub to view.",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                        )
+                    }
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = { showAvailableDialog = false }) { Text("Later") }
+            },
+            confirmButton = {
+                if (pendingRelease.apkUrl != null) {
+                    TextButton(onClick = { startDownload(pendingRelease) }) { Text("Download") }
+                } else {
+                    TextButton(
+                        onClick = {
+                            showAvailableDialog = false
+                            runCatching {
+                                context.startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(pendingRelease.htmlUrl)))
+                            }.onFailure {
+                                copyToClipboard(context, pendingRelease.htmlUrl, "Release link")
+                                album.message("Copied release link")
+                            }
+                        }
+                    ) { Text("Open GitHub") }
+                }
+            }
+        )
+    }
+
+    downloadingRelease?.let { (release, progress) ->
+        AlertDialog(
+            onDismissRequest = {},
+            title = { Text("Downloading ${release.tagName}") },
+            text = {
+                Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
+                    if (progress.verifying) {
+                        Text("Verifying package integrity…", style = MaterialTheme.typography.bodyMedium)
+                        LinearProgressIndicator(modifier = Modifier.fillMaxWidth())
+                    } else if (progress.totalBytes > 0L) {
+                        val fraction = (progress.downloadedBytes.toFloat() / progress.totalBytes.toFloat()).coerceIn(0f, 1f)
+                        val pct = (fraction * 100f).toInt()
+                        Text(
+                            "${formatStorageSize(progress.downloadedBytes)} / ${formatStorageSize(progress.totalBytes)} ($pct%)",
+                            style = MaterialTheme.typography.bodyMedium
+                        )
+                        LinearProgressIndicator(progress = { fraction }, modifier = Modifier.fillMaxWidth())
+                    } else {
+                        Text(
+                            "${formatStorageSize(progress.downloadedBytes)} downloaded…",
+                            style = MaterialTheme.typography.bodyMedium
+                        )
+                        LinearProgressIndicator(modifier = Modifier.fillMaxWidth())
+                    }
+                }
+            },
+            confirmButton = {},
+            dismissButton = {
+                TextButton(
+                    onClick = {
+                        downloadJob?.cancel()
+                        downloadJob = null
+                        downloadingRelease = null
+                        album.message("Download cancelled")
+                    }
+                ) { Text("Cancel") }
+            }
+        )
+    }
+
+    val readyApk = downloadedRelease?.takeIf { it.file.isFile }
+    if (showInstallConfirm && readyApk != null) {
+        AlertDialog(
+            onDismissRequest = { showInstallConfirm = false },
+            title = { Text("Confirm update") },
+            text = {
+                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Text(
+                        "PostSnap ${readyApk.release.tagName} has been downloaded and is ready to install.",
+                        style = MaterialTheme.typography.bodyMedium
+                    )
+                    if (readyApk.sha256Verified) {
+                        Text(
+                            "SHA-256 checksum verified",
+                            style = MaterialTheme.typography.labelMedium,
+                            color = MaterialTheme.colorScheme.primary
+                        )
+                    }
+                    Text(
+                        if (!installPermissionGranted) {
+                            "Android requires permission to install updates from PostSnap. Tap Allow & install to enable it."
+                        } else {
+                            "Your saved postcards and settings will be preserved."
+                        },
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = { showInstallConfirm = false }) { Text("Later") }
+            },
+            confirmButton = {
+                TextButton(
+                    onClick = {
+                        if (!canInstallUpdates(context)) {
+                            installPermissionGranted = false
+                            unknownSourcesLauncher.launch(unknownSourcesSettingsIntent(context))
+                        } else {
+                            showInstallConfirm = false
+                            if (!launchApkInstaller(context, readyApk.file)) {
+                                album.message("Couldn't open package installer")
+                            }
+                        }
+                    }
+                ) {
+                    Text(if (installPermissionGranted) "Install update" else "Allow & install")
+                }
+            }
         )
     }
 }

@@ -1,5 +1,6 @@
 package app.postsnap
 
+import android.telephony.PhoneNumberUtils
 import java.text.Normalizer
 import java.util.Locale
 
@@ -29,7 +30,7 @@ private val commonTlds = setOf(
     "photo", "blog", "news", "pub", "link", "ink", "top", "vip", "ltd", "inc"
 )
 private val labeledField = Regex("""(?i)^(wechat|weixin|微信号|微信號|微信|微訊|address|地址|住所|주소|web(?:site)?|url|网站|網址)\s*[:：]\s*(.+)$""")
-private val labeledSocial = Regex("""(?i)^(instagram|ig|ins|twitter|x|telegram|tg|whatsapp|line|linkedin|github|threads|xiaohongshu|red|小红书|小紅書|bilibili|b站|douyin|抖音|qq)\s*[:：]\s*(.+)$""")
+private val labeledSocial = Regex("""(?i)^(instagram|ig|ins|twitter|x|youtube|yt|telegram|tg|whatsapp|line|linkedin|github|threads|xiaohongshu|red|小红书|小紅書|bilibili|b站|douyin|抖音|qq)\s*[:：]\s*(.+)$""")
 private val phone = Regex("""(?<!\d)\+?\(?\d(?:[ \u00a0().-]*\d){6,14}(?![ ().-]*\d)""")
 private val date = Regex("""(?:\d{4}[-. ]\d{1,2}[-. ]\d{1,2}|\d{1,2}[-. ]\d{1,2}[-. ]\d{4})""")
 private val labeledName = Regex("""(?i)^(?:name|from|sender|姓名|寄件人|寄信人|差出人|이름|성명)\s*[:：]\s*(.{2,48})$""")
@@ -73,6 +74,7 @@ fun parseMethod(value: String): ContactMethod {
         val platform = when (social.groupValues[1].lowercase(Locale.ROOT)) {
             "instagram", "ig", "ins" -> "Instagram"
             "twitter", "x" -> "X"
+            "youtube", "yt" -> "YouTube"
             "telegram", "tg" -> "Telegram"
             "whatsapp" -> "WhatsApp"
             "line" -> "LINE"
@@ -99,9 +101,118 @@ fun parseMethod(value: String): ContactMethod {
 fun legacyMethods(text: String): List<ContactMethod> = text.lineSequence().filter(String::isNotBlank)
     .map { parseMethod(it).copy(value = it) }.toList()
 
+private val phoneExtSuffix = Regex("""^(.+?)\s*((?:ext\.?|x|转|分机|#)\s*\d+)$""", RegexOption.IGNORE_CASE)
+private val phoneAllowedChars = Regex("""^[\d+\s\u00a0().\-/·]+$""")
+private val cnMobileDigits = Regex("""^1[3-9]\d{9}$""")
+private val cnServiceDigits = Regex("""^[48]00\d{7}$""")
+private val cnLandline3Digits = Regex("""^0(?:10|2\d)\d{8}$""")
+private val cnLandline4Digits = Regex("""^0[3-9]\d{2}\d{7,8}$""")
+
+private fun formatPhoneFallback(hasPlus: Boolean, digits: String): String? {
+    if (hasPlus) {
+        return when {
+            digits.startsWith("86") -> {
+                val n = digits.substring(2)
+                when {
+                    cnMobileDigits.matches(n) -> "+86 ${n.substring(0, 3)} ${n.substring(3, 7)} ${n.substring(7)}"
+                    (n.startsWith("10") || n.startsWith("2")) && n.length == 10 ->
+                        "+86 ${n.substring(0, 2)} ${n.substring(2, 6)} ${n.substring(6)}"
+                    n.length == 11 && n[0] in '3'..'9' ->
+                        "+86 ${n.substring(0, 3)} ${n.substring(3, 7)} ${n.substring(7)}"
+                    n.length == 10 && n[0] in '3'..'9' ->
+                        "+86 ${n.substring(0, 3)} ${n.substring(3, 6)} ${n.substring(6)}"
+                    else -> null
+                }
+            }
+            (digits.startsWith("852") || digits.startsWith("853")) && digits.length == 11 -> {
+                val cc = digits.substring(0, 3)
+                val n = digits.substring(3)
+                "+$cc ${n.substring(0, 4)} ${n.substring(4)}"
+            }
+            digits.startsWith("886") && digits.length == 12 && digits[3] == '9' -> {
+                val n = digits.substring(3)
+                "+886 ${n.substring(0, 3)} ${n.substring(3, 6)} ${n.substring(6)}"
+            }
+            digits.startsWith("81") && digits.length == 12 && digits.substring(2, 4) in setOf("70", "80", "90") -> {
+                val n = digits.substring(2)
+                "+81 ${n.substring(0, 2)}-${n.substring(2, 6)}-${n.substring(6)}"
+            }
+            digits.startsWith("81") && digits.length == 11 -> {
+                val n = digits.substring(2)
+                "+81 ${n.substring(0, 2)}-${n.substring(2, 5)}-${n.substring(5)}"
+            }
+            digits.startsWith("1") && digits.length == 11 -> {
+                val n = digits.substring(1)
+                "+1 ${n.substring(0, 3)}-${n.substring(3, 6)}-${n.substring(6)}"
+            }
+            else -> null
+        }
+    }
+    return when {
+        cnMobileDigits.matches(digits) -> "${digits.substring(0, 3)} ${digits.substring(3, 7)} ${digits.substring(7)}"
+        cnServiceDigits.matches(digits) -> "${digits.substring(0, 3)} ${digits.substring(3, 6)} ${digits.substring(6)}"
+        cnLandline3Digits.matches(digits) -> "${digits.substring(0, 3)} ${digits.substring(3, 7)} ${digits.substring(7)}"
+        cnLandline4Digits.matches(digits) -> {
+            val tail = digits.substring(4)
+            if (tail.length == 8) "${digits.substring(0, 4)} ${tail.substring(0, 4)} ${tail.substring(4)}"
+            else "${digits.substring(0, 4)} ${tail.substring(0, 3)} ${tail.substring(3)}"
+        }
+        digits.length == 8 && digits[0] != '0' -> "${digits.substring(0, 4)} ${digits.substring(4)}"
+        digits.length == 10 && digits[0] != '0' -> "${digits.substring(0, 3)}-${digits.substring(3, 6)}-${digits.substring(6)}"
+        else -> null
+    }
+}
+
+fun formatPhoneNumber(raw: String, defaultCountry: String = Locale.getDefault().country): String {
+    val normalized = Normalizer.normalize(raw.trim(), Normalizer.Form.NFKC)
+        .replace('\u00a0', ' ')
+        .replace(Regex("""[‐‑–—−]"""), "-")
+        .trim()
+    if (normalized.isEmpty()) return ""
+
+    val extMatch = phoneExtSuffix.matchEntire(normalized)
+    val mainPart = (extMatch?.groupValues?.get(1) ?: normalized).trim()
+    val extPart = extMatch?.groupValues?.get(2)?.trim()
+    if (!phoneAllowedChars.matches(mainPart)) return raw.trim()
+
+    val hasPlus = mainPart.startsWith("+")
+    val digits = mainPart.filter(Char::isDigit)
+    if (digits.length < 7 || digits.length > 15) {
+        return normalized.replace(Regex("""\s+"""), " ")
+    }
+    val compact = if (hasPlus) "+$digits" else digits
+    val looksChinese = !hasPlus && (
+        cnMobileDigits.matches(digits) ||
+            cnServiceDigits.matches(digits) ||
+            cnLandline3Digits.matches(digits) ||
+            cnLandline4Digits.matches(digits)
+        )
+    val region = when {
+        looksChinese -> "CN"
+        defaultCountry.length == 2 -> defaultCountry.uppercase(Locale.ROOT)
+        else -> "CN"
+    }
+    val platformFormatted = runCatching { PhoneNumberUtils.formatNumber(compact, region) }
+        .getOrNull()
+        ?.trim()
+        ?.takeIf { it.isNotEmpty() && it != compact }
+    val formattedMain = platformFormatted
+        ?: formatPhoneFallback(hasPlus, digits)
+        ?: mainPart.replace(Regex("""\s+"""), " ")
+    return if (extPart != null) "$formattedMain $extPart" else formattedMain
+}
+
 fun cleanMethods(methods: List<ContactMethod>) = methods
-    .map { it.copy(value = it.value.trim(), label = it.label.trim()) }
-    .filter { it.value.isNotEmpty() }.distinctBy { it.key }
+    .map { method ->
+        val trimmedValue = method.value.trim()
+        val trimmedLabel = method.label.trim()
+        val isPhoneLike = method.type == ContactType.PHONE ||
+            (method.platform.equals("WhatsApp", ignoreCase = true) && !trimmedValue.startsWith("http", ignoreCase = true))
+        val formatted = if (isPhoneLike && trimmedValue.isNotEmpty()) formatPhoneNumber(trimmedValue) else trimmedValue
+        method.copy(value = formatted, label = trimmedLabel)
+    }
+    .filter { it.value.isNotEmpty() }
+    .distinctBy { it.key }
 
 data class Suggestion(val method: ContactMethod, val source: String)
 
@@ -119,7 +230,7 @@ private val shortLabelPrefix = Regex("""^(?:[A-Za-z]{2,12}|[\u3400-\u9fff]{2,5})
 private val inlineDelimiter = Regex("""(?:\s+/\s+|\s*[|·•、;；,，]\s*|\s{2,})""")
 private val inlineLeadingLabel = Regex("""^((?:[A-Za-z]{2,12}|[\u3400-\u9fff]{2,5})\s*[:：])\s*(.+)$""")
 private val pickKeywordPrefix = Regex(
-    """^(?i)(tel|phone|mob(?:ile)?|cell|fax|email|e-mail|mail|web(?:site)?|url|wechat|weixin|whatsapp|telegram|tg|instagram|ig|ins|twitter|line|linkedin|github|threads|xiaohongshu|red|bilibili|douyin|qq|name|from|sender|address|company|studio|微信号|微信號|微信|微訊|电话|電話|手机|手機|邮箱|郵箱|网址|網址|地址|姓名|公司|工作室|小红书|小紅書|抖音|b站)(?:(?:\s*[:：]\s*)|\s+)(.+)$"""
+    """^(?i)(tel|phone|mob(?:ile)?|cell|fax|email|e-mail|mail|web(?:site)?|url|wechat|weixin|whatsapp|telegram|tg|instagram|ig|ins|twitter|youtube|yt|line|linkedin|github|threads|xiaohongshu|red|bilibili|douyin|qq|name|from|sender|address|company|studio|微信号|微信號|微信|微訊|电话|電話|手机|手機|邮箱|郵箱|网址|網址|地址|姓名|公司|工作室|小红书|小紅書|抖音|b站)(?:(?:\s*[:：]\s*)|\s+)(.+)$"""
 )
 private val atHandle = Regex("""(?<![A-Za-z0-9._%+-])@[A-Za-z0-9._-]{2,32}\b""")
 private val pickSplit = Regex("""(?:\s*[/|·•、;；,，]\s*|\s+)""")

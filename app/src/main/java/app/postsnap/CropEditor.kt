@@ -4,15 +4,32 @@ import android.graphics.Bitmap
 import android.graphics.BitmapFactory
 import android.graphics.Matrix
 import androidx.activity.compose.BackHandler
+import androidx.compose.animation.AnimatedContent
+import androidx.compose.animation.animateColorAsState
+import androidx.compose.animation.core.FastOutSlowInEasing
+import androidx.compose.animation.core.animateDpAsState
+import androidx.compose.animation.core.animateFloatAsState
+import androidx.compose.animation.core.spring
+import androidx.compose.animation.core.tween
+import androidx.compose.animation.fadeIn
+import androidx.compose.animation.fadeOut
+import androidx.compose.animation.scaleIn
+import androidx.compose.animation.togetherWith
+import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
+import androidx.compose.foundation.clickable
 import androidx.compose.foundation.gestures.awaitEachGesture
 import androidx.compose.foundation.gestures.awaitFirstDown
+import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.layout.*
+import androidx.compose.foundation.lazy.LazyRow
+import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Check
 import androidx.compose.material.icons.filled.Close
@@ -32,6 +49,7 @@ import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.unit.IntSize
 import androidx.compose.ui.unit.dp
@@ -39,6 +57,7 @@ import androidx.compose.ui.unit.sp
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import java.io.File
+import java.util.Locale
 import kotlin.math.hypot
 import kotlin.math.min
 import kotlin.math.roundToInt
@@ -47,14 +66,16 @@ private val editorMint = Color(0xff81ffdb)
 private val editorBg = Color(0xf40b1110)
 private val editorSurface = Color(0xff172321)
 
-internal enum class AspectPreset(val label: String, val ratio: Double?) {
-    AUTO("Auto ratio", null),
-    CLASSIC_3_2("3:2", 1.5),
-    POSTCARD_A6("A6", 1.4142),
-    FOUR_THREE("4:3", 4.0 / 3.0),
-    SQUARE("1:1", 1.0);
-
-    fun next(): AspectPreset = entries[(ordinal + 1) % entries.size]
+internal enum class AspectPreset(val label: String, val detail: String, val ratio: Double?) {
+    AUTO("Auto", "Detected", null),
+    POSTCARD_STD("Postcard", "148×100", 148.0 / 100.0),
+    POSTCARD_A6("A6", "148×105", 148.0 / 105.0),
+    PHOTO_4_6("4×6\"", "3:2", 1.5),
+    CARD_5_7("5×7\"", "178×127", 7.0 / 5.0),
+    NAME_CARD("Card", "90×54", 90.0 / 54.0),
+    FOUR_THREE("4:3", "Classic", 4.0 / 3.0),
+    SQUARE("1:1", "Square", 1.0),
+    CUSTOM("Custom", "W×H", null);
 }
 
 internal data class CropResult(
@@ -194,7 +215,6 @@ internal fun CropEditorOverlay(
     onDismiss: () -> Unit,
     onApply: (Quad, Int, Double?) -> Unit
 ) {
-    BackHandler(enabled = !busy) { onDismiss() }
     val haptic = LocalHapticFeedback.current
     val density = LocalDensity.current
 
@@ -202,8 +222,25 @@ internal fun CropEditorOverlay(
     var points by remember(sourceFile, initialQuad) { mutableStateOf(initialQuad.points) }
     var baseAutoPoints by remember(sourceFile, autoQuad) { mutableStateOf(autoQuad?.points) }
     var aspectPreset by remember(sourceFile) { mutableStateOf(AspectPreset.AUTO) }
+    var customRatio by remember(sourceFile) { mutableStateOf<Double?>(null) }
+    var customRatioTag by remember(sourceFile) { mutableStateOf("") }
+    var showCustomRatioDialog by remember { mutableStateOf(false) }
+    var customWidthDraft by remember { mutableStateOf("148") }
+    var customHeightDraft by remember { mutableStateOf("100") }
+    var previewMode by remember(sourceFile) { mutableStateOf(false) }
+    BackHandler(enabled = !busy) {
+        if (previewMode) previewMode = false else onDismiss()
+    }
+    var previewBitmap by remember(sourceFile) { mutableStateOf<Bitmap?>(null) }
+    var renderingPreview by remember { mutableStateOf(false) }
     var activeCorner by remember { mutableIntStateOf(-1) }
     var activeEdge by remember { mutableIntStateOf(-1) }
+
+    val selectedRatio: Double? = when (aspectPreset) {
+        AspectPreset.AUTO -> null
+        AspectPreset.CUSTOM -> customRatio
+        else -> aspectPreset.ratio
+    }
 
     // Decode a display-resolution copy of the source photo; re-orient cleanly when user taps Rotate.
     val rawDisplay by produceState<Bitmap?>(null, sourceFile) {
@@ -222,31 +259,138 @@ internal fun CropEditorOverlay(
     }
     val displayImage = remember(displayBitmap) { displayBitmap?.asImageBitmap() }
 
+    LaunchedEffect(previewMode, displayBitmap, points, selectedRatio) {
+        if (!previewMode) return@LaunchedEffect
+        val bmp = displayBitmap ?: return@LaunchedEffect
+        renderingPreview = true
+        val rendered = withContext(Dispatchers.Default) {
+            runCatching {
+                val isFull = selectedRatio == null && points.zip(fullFrameQuad.points).all { (a, b) ->
+                    kotlin.math.abs(a.x - b.x) < 0.004f && kotlin.math.abs(a.y - b.y) < 0.004f
+                }
+                if (isFull) bmp.copy(Bitmap.Config.ARGB_8888, false)
+                else Vision.cropBitmap(bmp, Quad(points), maxSize = 1080, forcedRatio = selectedRatio)
+            }.getOrNull()
+        }
+        val old = previewBitmap
+        previewBitmap = rendered
+        renderingPreview = false
+        if (old != null && old !== rendered && !old.isRecycled) old.recycle()
+    }
+    DisposableEffect(sourceFile) {
+        onDispose {
+            previewBitmap?.let { if (!it.isRecycled) it.recycle() }
+            previewBitmap = null
+        }
+    }
+    val previewImage = remember(previewBitmap) {
+        previewBitmap?.takeIf { !it.isRecycled }?.asImageBitmap()
+    }
+
     Column(
         Modifier
             .fillMaxSize()
             .background(editorBg)
             .safeDrawingPadding()
     ) {
-        // Top bar
+        // Compact top bar: Close | Animated Corners/Preview segmented pill | Rotate
         Row(
             Modifier
                 .fillMaxWidth()
-                .padding(horizontal = 12.dp, vertical = 8.dp),
+                .padding(horizontal = 10.dp, vertical = 8.dp),
             verticalAlignment = Alignment.CenterVertically
         ) {
             IconButton(onClick = onDismiss, enabled = !busy) {
                 Icon(Icons.Default.Close, "Cancel crop", tint = Color.White)
             }
-            Column(Modifier.weight(1f).padding(horizontal = 6.dp), horizontalAlignment = Alignment.CenterHorizontally) {
-                Text("Adjust corners", color = Color.White, fontSize = 17.sp, fontWeight = FontWeight.SemiBold)
-                Text(
-                    "Drag corners or edges to refine crop",
-                    color = Color.White.copy(alpha = 0.68f),
-                    fontSize = 11.sp
+            Box(Modifier.weight(1f), contentAlignment = Alignment.Center) {
+                val tabWidth = 84.dp
+                val tabHeight = 32.dp
+                val indicatorOffset by animateDpAsState(
+                    targetValue = if (previewMode) tabWidth else 0.dp,
+                    animationSpec = spring(dampingRatio = 0.82f, stiffness = 520f),
+                    label = "cropTabSlide"
                 )
+                val cornersColor by animateColorAsState(
+                    targetValue = if (!previewMode) Color(0xff062620) else Color.White.copy(alpha = 0.78f),
+                    animationSpec = tween(180),
+                    label = "cornersTabColor"
+                )
+                val previewColor by animateColorAsState(
+                    targetValue = if (previewMode) Color(0xff062620) else Color.White.copy(alpha = 0.78f),
+                    animationSpec = tween(180),
+                    label = "previewTabColor"
+                )
+                Surface(
+                    shape = CircleShape,
+                    color = editorSurface,
+                    border = BorderStroke(1.dp, Color.White.copy(alpha = 0.14f))
+                ) {
+                    Box(Modifier.padding(3.dp).width(tabWidth * 2).height(tabHeight)) {
+                        Box(
+                            Modifier
+                                .offset(x = indicatorOffset)
+                                .width(tabWidth)
+                                .fillMaxHeight()
+                                .clip(CircleShape)
+                                .background(editorMint)
+                        )
+                        Row(Modifier.fillMaxSize()) {
+                            Box(
+                                Modifier
+                                    .width(tabWidth)
+                                    .fillMaxHeight()
+                                    .clip(CircleShape)
+                                    .clickable(
+                                        enabled = !busy,
+                                        interactionSource = remember { MutableInteractionSource() },
+                                        indication = null
+                                    ) {
+                                        if (previewMode) {
+                                            previewMode = false
+                                            haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                                        }
+                                    },
+                                contentAlignment = Alignment.Center
+                            ) {
+                                Text(
+                                    "Corners",
+                                    color = cornersColor,
+                                    fontSize = 12.sp,
+                                    fontWeight = if (!previewMode) FontWeight.SemiBold else FontWeight.Medium
+                                )
+                            }
+                            Box(
+                                Modifier
+                                    .width(tabWidth)
+                                    .fillMaxHeight()
+                                    .clip(CircleShape)
+                                    .clickable(
+                                        enabled = !busy,
+                                        interactionSource = remember { MutableInteractionSource() },
+                                        indication = null
+                                    ) {
+                                        if (!previewMode) {
+                                            previewMode = true
+                                            activeCorner = -1
+                                            activeEdge = -1
+                                            haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                                        }
+                                    },
+                                contentAlignment = Alignment.Center
+                            ) {
+                                Text(
+                                    "Preview",
+                                    color = previewColor,
+                                    fontSize = 12.sp,
+                                    fontWeight = if (previewMode) FontWeight.SemiBold else FontWeight.Medium
+                                )
+                            }
+                        }
+                    }
+                }
             }
-            TextButton(
+            IconButton(
                 onClick = {
                     if (!busy) {
                         val nextRot = (rotationSteps + 1) % 4
@@ -258,218 +402,366 @@ internal fun CropEditorOverlay(
                 },
                 enabled = !busy
             ) {
-                Icon(Icons.Default.Refresh, null, tint = editorMint, modifier = Modifier.size(18.dp))
-                Spacer(Modifier.width(4.dp))
-                Text("Rotate", color = editorMint, fontSize = 13.sp)
+                Icon(Icons.Default.Refresh, "Rotate 90°", tint = editorMint, modifier = Modifier.size(22.dp))
             }
         }
 
-        // Interactive 4-corner canvas with generous outer touch margin so edge corners never fight system back gestures
-        BoxWithConstraints(
+        // Main stage: Interactive 4-corner editor OR live perspective-rectified preview (with smooth animated transition)
+        Box(
             Modifier
                 .fillMaxWidth()
                 .weight(1f)
-                .padding(horizontal = 24.dp, vertical = 14.dp),
+                .padding(horizontal = 22.dp, vertical = 10.dp),
             contentAlignment = Alignment.Center
         ) {
             val img = displayImage
             if (img == null) {
                 CircularProgressIndicator(color = editorMint)
             } else {
-                val maxW = constraints.maxWidth.toFloat()
-                val maxH = constraints.maxHeight.toFloat()
-                val scale = min(maxW / img.width.toFloat(), maxH / img.height.toFloat())
-                val imgW = img.width * scale
-                val imgH = img.height * scale
-                val imgLeft = (maxW - imgW) / 2f
-                val imgTop = (maxH - imgH) / 2f
-                val imageRect = Rect(imgLeft, imgTop, imgLeft + imgW, imgTop + imgH)
-
-                val latestPoints by rememberUpdatedState(points)
-                val cornerHitPx = with(density) { 42.dp.toPx() }
-                val edgeHitPx = with(density) { 26.dp.toPx() }
-
-                Box(Modifier.fillMaxSize()) {
-                    // Base photo
-                    Image(
-                        bitmap = img,
-                        contentDescription = "Postcard crop source",
-                        contentScale = ContentScale.Fit,
-                        modifier = Modifier
-                            .offset { IntOffset(imgLeft.roundToInt(), imgTop.roundToInt()) }
-                            .size(with(density) { imgW.toDp() }, with(density) { imgH.toDp() })
-                            .clip(RoundedCornerShape(4.dp))
-                    )
-
-                    // Interactive dimmed mask, perspective grid, handles, and gesture detector
-                    Canvas(
-                        Modifier
-                            .fillMaxSize()
-                            .pointerInput(imageRect, busy) {
-                                if (busy) return@pointerInput
-                                fun toScreen(p: PointF) = Offset(
-                                    imageRect.left + p.x * imageRect.width,
-                                    imageRect.top + p.y * imageRect.height
-                                )
-                                awaitEachGesture {
-                                    val down = awaitFirstDown(requireUnconsumed = false)
-                                    val startPts = latestPoints
-                                    val screenPts = startPts.map(::toScreen)
-
-                                    var grabbedCorner = -1
-                                    var bestCornerDist = cornerHitPx
-                                    for (i in 0..3) {
-                                        val d = (down.position - screenPts[i]).getDistance()
-                                        if (d < bestCornerDist) {
-                                            bestCornerDist = d
-                                            grabbedCorner = i
-                                        }
+                AnimatedContent(
+                    targetState = previewMode,
+                    transitionSpec = {
+                        if (targetState) {
+                            (fadeIn(tween(220)) + scaleIn(tween(240, easing = FastOutSlowInEasing), initialScale = 0.94f))
+                                .togetherWith(fadeOut(tween(140)))
+                        } else {
+                            (fadeIn(tween(200)) + scaleIn(tween(220, easing = FastOutSlowInEasing), initialScale = 1.03f))
+                                .togetherWith(fadeOut(tween(140)))
+                        }
+                    },
+                    modifier = Modifier.fillMaxSize(),
+                    label = "cropStageTransition"
+                ) { showingPreview ->
+                    if (showingPreview) {
+                        val pImg = previewImage
+                        Column(
+                            Modifier.fillMaxSize(),
+                            horizontalAlignment = Alignment.CenterHorizontally,
+                            verticalArrangement = Arrangement.Center
+                        ) {
+                            BoxWithConstraints(
+                                Modifier
+                                    .weight(1f)
+                                    .fillMaxWidth(),
+                                contentAlignment = Alignment.Center
+                            ) {
+                                if (pImg != null) {
+                                    val fitScale = min(
+                                        constraints.maxWidth.toFloat() / pImg.width.coerceAtLeast(1).toFloat(),
+                                        constraints.maxHeight.toFloat() / pImg.height.coerceAtLeast(1).toFloat()
+                                    )
+                                    val previewW = with(density) { (pImg.width * fitScale).toDp() }
+                                    val previewH = with(density) { (pImg.height * fitScale).toDp() }
+                                    Surface(
+                                        shape = RoundedCornerShape(10.dp),
+                                        color = Color.Transparent,
+                                        border = BorderStroke(1.dp, Color.White.copy(alpha = 0.25f)),
+                                        modifier = Modifier
+                                            .size(previewW, previewH)
+                                            .clickable(enabled = !busy) { previewMode = false }
+                                    ) {
+                                        Image(
+                                            bitmap = pImg,
+                                            contentDescription = "Cropped postcard preview",
+                                            contentScale = ContentScale.FillBounds,
+                                            modifier = Modifier.fillMaxSize()
+                                        )
                                     }
-                                    var grabbedEdge = -1
-                                    if (grabbedCorner < 0) {
-                                        var bestEdgeDist = edgeHitPx
-                                        for (i in 0..3) {
-                                            val d = pointToSegmentDistance(down.position, screenPts[i], screenPts[(i + 1) % 4])
-                                            if (d < bestEdgeDist) {
-                                                bestEdgeDist = d
-                                                grabbedEdge = i
-                                            }
-                                        }
-                                    }
-
-                                    if (grabbedCorner >= 0 || grabbedEdge >= 0) {
-                                        activeCorner = grabbedCorner
-                                        activeEdge = grabbedEdge
-                                        haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
-                                        down.consume()
-                                        var lastPos = down.position
-                                        do {
-                                            val event = awaitPointerEvent()
-                                            val change = event.changes.firstOrNull { it.id == down.id } ?: break
-                                            val delta = change.position - lastPos
-                                            lastPos = change.position
-                                            if (change.pressed && delta != Offset.Zero) {
-                                                val dxNorm = delta.x / imageRect.width.coerceAtLeast(1f)
-                                                val dyNorm = delta.y / imageRect.height.coerceAtLeast(1f)
-                                                points = if (grabbedCorner >= 0) {
-                                                    val cur = latestPoints[grabbedCorner]
-                                                    clampCornerMove(latestPoints, grabbedCorner, PointF(cur.x + dxNorm, cur.y + dyNorm))
-                                                } else {
-                                                    clampEdgeMove(latestPoints, grabbedEdge, dxNorm, dyNorm)
-                                                }
-                                                change.consume()
-                                            }
-                                        } while (event.changes.any { it.pressed })
-                                        activeCorner = -1
-                                        activeEdge = -1
-                                    }
+                                } else {
+                                    CircularProgressIndicator(color = editorMint)
+                                }
+                                if (renderingPreview && pImg != null) {
+                                    CircularProgressIndicator(
+                                        Modifier.size(28.dp),
+                                        color = editorMint,
+                                        strokeWidth = 2.5.dp
+                                    )
                                 }
                             }
-                    ) {
-                        val pts = points.map {
-                            Offset(imageRect.left + it.x * imageRect.width, imageRect.top + it.y * imageRect.height)
-                        }
-                        val quadPath = Path().apply {
-                            moveTo(pts[0].x, pts[0].y)
-                            lineTo(pts[1].x, pts[1].y)
-                            lineTo(pts[2].x, pts[2].y)
-                            lineTo(pts[3].x, pts[3].y)
-                            close()
-                        }
-
-                        // EvenOdd mask dimming outside the crop quad
-                        val maskPath = Path().apply {
-                            fillType = PathFillType.EvenOdd
-                            addRect(imageRect)
-                            addPath(quadPath)
-                        }
-                        drawPath(maskPath, Color.Black.copy(alpha = 0.58f))
-
-                        // Subtle 3x3 perspective alignment grid inside the quad
-                        val gridAlpha = if (activeCorner >= 0 || activeEdge >= 0) 0.42f else 0.18f
-                        for (k in 1..2) {
-                            val t = k / 3f
-                            val topP = Offset(pts[0].x + (pts[1].x - pts[0].x) * t, pts[0].y + (pts[1].y - pts[0].y) * t)
-                            val botP = Offset(pts[3].x + (pts[2].x - pts[3].x) * t, pts[3].y + (pts[2].y - pts[3].y) * t)
-                            val leftP = Offset(pts[0].x + (pts[3].x - pts[0].x) * t, pts[0].y + (pts[3].y - pts[0].y) * t)
-                            val rightP = Offset(pts[1].x + (pts[2].x - pts[1].x) * t, pts[1].y + (pts[2].y - pts[1].y) * t)
-                            drawLine(Color.White.copy(alpha = gridAlpha), topP, botP, strokeWidth = 1.dp.toPx())
-                            drawLine(Color.White.copy(alpha = gridAlpha), leftP, rightP, strokeWidth = 1.dp.toPx())
-                        }
-
-                        // Crisp quad outline (highlight active edge if dragging an edge)
-                        drawPath(quadPath, Color.Black.copy(alpha = 0.45f), style = Stroke(4.5.dp.toPx(), join = StrokeJoin.Round))
-                        drawPath(quadPath, editorMint, style = Stroke(2.2.dp.toPx(), join = StrokeJoin.Round))
-                        if (activeEdge in 0..3) {
-                            drawLine(
-                                Color.White,
-                                pts[activeEdge],
-                                pts[(activeEdge + 1) % 4],
-                                strokeWidth = 3.5.dp.toPx(),
-                                cap = StrokeCap.Round
-                            )
-                        }
-
-                        // Subtle midpoint pills on each edge
-                        for (i in 0..3) {
-                            val mid = (pts[i] + pts[(i + 1) % 4]) / 2f
-                            val hot = activeEdge == i
-                            drawCircle(Color.Black.copy(alpha = 0.45f), if (hot) 7.dp.toPx() else 5.dp.toPx(), mid)
-                            drawCircle(if (hot) Color.White else editorMint, if (hot) 5.5.dp.toPx() else 3.5.dp.toPx(), mid)
-                        }
-
-                        // Large touch-friendly corner rings
-                        for (i in 0..3) {
-                            val hot = activeCorner == i
-                            val outerR = if (hot) 15.dp.toPx() else 12.dp.toPx()
-                            val innerR = if (hot) 7.5.dp.toPx() else 5.5.dp.toPx()
-                            drawCircle(Color.Black.copy(alpha = 0.45f), outerR + 2.dp.toPx(), pts[i])
-                            drawCircle(Color.White, outerR, pts[i])
-                            drawCircle(editorMint, outerR - 2.5.dp.toPx(), pts[i])
-                            drawCircle(Color(0xff0b1c19), innerR, pts[i])
-                        }
-                    }
-
-                    // 2.4x Magnifier loupe floating opposite the user's active corner!
-                    if (activeCorner in 0..3) {
-                        val pt = points[activeCorner]
-                        val loupeAlignment = if (pt.x < 0.5f && pt.y < 0.45f) Alignment.TopEnd else Alignment.TopStart
-                        val loupeSize = 96.dp
-                        Box(
-                            Modifier
-                                .align(loupeAlignment)
-                                .padding(6.dp)
-                                .size(loupeSize)
-                                .clip(CircleShape)
-                                .background(Color.Black)
-                                .border(2.5.dp, editorMint, CircleShape)
-                        ) {
-                            Canvas(Modifier.fillMaxSize()) {
-                                val srcW = img.width
-                                val srcH = img.height
-                                val px = (pt.x * srcW).roundToInt()
-                                val py = (pt.y * srcH).roundToInt()
-                                val span = (min(srcW, srcH) * 0.18f).roundToInt().coerceAtLeast(48)
-                                val half = span / 2
-                                val srcLeft = (px - half).coerceIn(0, (srcW - span).coerceAtLeast(0))
-                                val srcTop = (py - half).coerceIn(0, (srcH - span).coerceAtLeast(0))
-                                val actualW = span.coerceAtMost(srcW - srcLeft).coerceAtLeast(1)
-                                val actualH = span.coerceAtMost(srcH - srcTop).coerceAtLeast(1)
-                                drawImage(
-                                    image = img,
-                                    srcOffset = IntOffset(srcLeft, srcTop),
-                                    srcSize = IntSize(actualW, actualH),
-                                    dstSize = IntSize(size.width.roundToInt(), size.height.roundToInt())
+                            if (pImg != null) {
+                                val aspect = maxOf(pImg.width, pImg.height).toFloat() / minOf(pImg.width, pImg.height).coerceAtLeast(1)
+                                val presetText = when (aspectPreset) {
+                                    AspectPreset.AUTO -> "Auto"
+                                    AspectPreset.CUSTOM -> customRatioTag.ifBlank { "Custom" }
+                                    else -> "${aspectPreset.label} ${aspectPreset.detail}"
+                                }
+                                Spacer(Modifier.height(10.dp))
+                                Text(
+                                    "$presetText  ·  ${String.format(Locale.US, "%.2f", aspect)}:1",
+                                    color = Color.White.copy(alpha = 0.7f),
+                                    fontSize = 11.sp
                                 )
-                                // Crosshair positioned at exact corner point inside the loupe crop
-                                val cx = ((px - srcLeft).toFloat() / actualW) * size.width
-                                val cy = ((py - srcTop).toFloat() / actualH) * size.height
-                                val arm = 12.dp.toPx()
-                                drawLine(Color.Black.copy(alpha = 0.65f), Offset(cx - arm, cy), Offset(cx + arm, cy), 3.dp.toPx())
-                                drawLine(Color.Black.copy(alpha = 0.65f), Offset(cx, cy - arm), Offset(cx, cy + arm), 3.dp.toPx())
-                                drawLine(editorMint, Offset(cx - arm, cy), Offset(cx + arm, cy), 1.6.dp.toPx())
-                                drawLine(editorMint, Offset(cx, cy - arm), Offset(cx, cy + arm), 1.6.dp.toPx())
-                                drawCircle(Color.White, 3.dp.toPx(), Offset(cx, cy), style = Stroke(1.5.dp.toPx()))
+                            }
+                        }
+                    } else {
+                        BoxWithConstraints(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
+                            val maxW = constraints.maxWidth.toFloat()
+                            val maxH = constraints.maxHeight.toFloat()
+                            val scale = min(maxW / img.width.toFloat(), maxH / img.height.toFloat())
+                            val imgW = img.width * scale
+                            val imgH = img.height * scale
+                            val imgLeft = (maxW - imgW) / 2f
+                            val imgTop = (maxH - imgH) / 2f
+                            val imageRect = Rect(imgLeft, imgTop, imgLeft + imgW, imgTop + imgH)
+
+                            val latestPoints by rememberUpdatedState(points)
+                            val cornerHitPx = with(density) { 42.dp.toPx() }
+                            val edgeHitPx = with(density) { 26.dp.toPx() }
+
+                            Box(Modifier.fillMaxSize()) {
+                                // Base photo (sharp corners match the EvenOdd crop mask exactly without clipping corner pixels)
+                                Image(
+                                    bitmap = img,
+                                    contentDescription = "Postcard crop source",
+                                    contentScale = ContentScale.Fit,
+                                    modifier = Modifier
+                                        .offset { IntOffset(imgLeft.roundToInt(), imgTop.roundToInt()) }
+                                        .size(with(density) { imgW.toDp() }, with(density) { imgH.toDp() })
+                                )
+
+                                // Interactive dimmed mask, perspective grid, handles, and gesture detector
+                                Canvas(
+                                    Modifier
+                                        .fillMaxSize()
+                                        .pointerInput(imageRect, busy) {
+                                            if (busy) return@pointerInput
+                                            fun toScreen(p: PointF) = Offset(
+                                                imageRect.left + p.x * imageRect.width,
+                                                imageRect.top + p.y * imageRect.height
+                                            )
+                                            awaitEachGesture {
+                                                val down = awaitFirstDown(requireUnconsumed = false)
+                                                val startPts = latestPoints
+                                                val screenPts = startPts.map(::toScreen)
+
+                                                var grabbedCorner = -1
+                                                var bestCornerDist = cornerHitPx
+                                                for (i in 0..3) {
+                                                    val d = (down.position - screenPts[i]).getDistance()
+                                                    if (d < bestCornerDist) {
+                                                        bestCornerDist = d
+                                                        grabbedCorner = i
+                                                    }
+                                                }
+                                                var grabbedEdge = -1
+                                                if (grabbedCorner < 0) {
+                                                    var bestEdgeDist = edgeHitPx
+                                                    for (i in 0..3) {
+                                                        val d = pointToSegmentDistance(down.position, screenPts[i], screenPts[(i + 1) % 4])
+                                                        if (d < bestEdgeDist) {
+                                                            bestEdgeDist = d
+                                                            grabbedEdge = i
+                                                        }
+                                                    }
+                                                }
+
+                                                if (grabbedCorner >= 0 || grabbedEdge >= 0) {
+                                                    activeCorner = grabbedCorner
+                                                    activeEdge = grabbedEdge
+                                                    haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                                                    down.consume()
+                                                    var lastPos = down.position
+                                                    do {
+                                                        val event = awaitPointerEvent()
+                                                        val change = event.changes.firstOrNull { it.id == down.id } ?: break
+                                                        val delta = change.position - lastPos
+                                                        lastPos = change.position
+                                                        if (change.pressed && delta != Offset.Zero) {
+                                                            val dxNorm = delta.x / imageRect.width.coerceAtLeast(1f)
+                                                            val dyNorm = delta.y / imageRect.height.coerceAtLeast(1f)
+                                                            points = if (grabbedCorner >= 0) {
+                                                                val cur = latestPoints[grabbedCorner]
+                                                                clampCornerMove(latestPoints, grabbedCorner, PointF(cur.x + dxNorm, cur.y + dyNorm))
+                                                            } else {
+                                                                clampEdgeMove(latestPoints, grabbedEdge, dxNorm, dyNorm)
+                                                            }
+                                                            change.consume()
+                                                        }
+                                                    } while (event.changes.any { it.pressed })
+                                                    activeCorner = -1
+                                                    activeEdge = -1
+                                                }
+                                            }
+                                        }
+                                ) {
+                                    val pts = points.map {
+                                        Offset(imageRect.left + it.x * imageRect.width, imageRect.top + it.y * imageRect.height)
+                                    }
+                                    val quadPath = Path().apply {
+                                        moveTo(pts[0].x, pts[0].y)
+                                        lineTo(pts[1].x, pts[1].y)
+                                        lineTo(pts[2].x, pts[2].y)
+                                        lineTo(pts[3].x, pts[3].y)
+                                        close()
+                                    }
+
+                                    // EvenOdd mask dimming outside the crop quad
+                                    val maskPath = Path().apply {
+                                        fillType = PathFillType.EvenOdd
+                                        addRect(imageRect)
+                                        addPath(quadPath)
+                                    }
+                                    drawPath(maskPath, Color.Black.copy(alpha = 0.58f))
+
+                                    // Subtle 3x3 perspective alignment grid inside the quad
+                                    val gridAlpha = if (activeCorner >= 0 || activeEdge >= 0) 0.42f else 0.18f
+                                    for (k in 1..2) {
+                                        val t = k / 3f
+                                        val topP = Offset(pts[0].x + (pts[1].x - pts[0].x) * t, pts[0].y + (pts[1].y - pts[0].y) * t)
+                                        val botP = Offset(pts[3].x + (pts[2].x - pts[3].x) * t, pts[3].y + (pts[2].y - pts[3].y) * t)
+                                        val leftP = Offset(pts[0].x + (pts[3].x - pts[0].x) * t, pts[0].y + (pts[3].y - pts[0].y) * t)
+                                        val rightP = Offset(pts[1].x + (pts[2].x - pts[1].x) * t, pts[1].y + (pts[2].y - pts[1].y) * t)
+                                        drawLine(Color.White.copy(alpha = gridAlpha), topP, botP, strokeWidth = 1.dp.toPx())
+                                        drawLine(Color.White.copy(alpha = gridAlpha), leftP, rightP, strokeWidth = 1.dp.toPx())
+                                    }
+
+                                    // Crisp quad outline (highlight active edge if dragging an edge)
+                                    drawPath(quadPath, Color.Black.copy(alpha = 0.45f), style = Stroke(4.5.dp.toPx(), join = StrokeJoin.Round))
+                                    drawPath(quadPath, editorMint, style = Stroke(2.2.dp.toPx(), join = StrokeJoin.Round))
+                                    if (activeEdge in 0..3) {
+                                        drawLine(
+                                            Color.White,
+                                            pts[activeEdge],
+                                            pts[(activeEdge + 1) % 4],
+                                            strokeWidth = 3.5.dp.toPx(),
+                                            cap = StrokeCap.Round
+                                        )
+                                    }
+
+                                    // Subtle midpoint pills on each edge
+                                    for (i in 0..3) {
+                                        val mid = (pts[i] + pts[(i + 1) % 4]) / 2f
+                                        val hot = activeEdge == i
+                                        drawCircle(Color.Black.copy(alpha = 0.45f), if (hot) 7.dp.toPx() else 5.dp.toPx(), mid)
+                                        drawCircle(if (hot) Color.White else editorMint, if (hot) 5.5.dp.toPx() else 3.5.dp.toPx(), mid)
+                                    }
+
+                                    // Large touch-friendly corner rings
+                                    for (i in 0..3) {
+                                        val hot = activeCorner == i
+                                        val outerR = if (hot) 15.dp.toPx() else 12.dp.toPx()
+                                        val innerR = if (hot) 7.5.dp.toPx() else 5.5.dp.toPx()
+                                        drawCircle(Color.Black.copy(alpha = 0.45f), outerR + 2.dp.toPx(), pts[i])
+                                        drawCircle(Color.White, outerR, pts[i])
+                                        drawCircle(editorMint, outerR - 2.5.dp.toPx(), pts[i])
+                                        drawCircle(Color(0xff0b1c19), innerR, pts[i])
+                                    }
+                                }
+
+                                // Finger-tracking magnifier loupe hovering cleanly near the active corner
+                                val loupeSize = 108.dp
+                                val loupeSizePx = with(density) { loupeSize.toPx() }
+                                val loupeR = loupeSizePx * 0.5f
+                                val edgePadPx = with(density) { 4.dp.toPx() }
+                                val aboveOffsetPx = loupeR + with(density) { 36.dp.toPx() }
+                                val sideOffsetPx = loupeR + with(density) { 42.dp.toPx() }
+                                val activePt = if (activeCorner in 0..3) points[activeCorner] else null
+                                val cornerScreenX = activePt?.let { imageRect.left + it.x * imageRect.width } ?: (maxW * 0.5f)
+                                val cornerScreenY = activePt?.let { imageRect.top + it.y * imageRect.height } ?: (maxH * 0.5f)
+                                val fitsAbove = cornerScreenY - aboveOffsetPx - loupeR >= edgePadPx
+                                val targetRelDx = when {
+                                    fitsAbove -> 0f
+                                    cornerScreenX < maxW * 0.5f -> sideOffsetPx
+                                    else -> -sideOffsetPx
+                                }
+                                val targetRelDy = if (fitsAbove) -aboveOffsetPx else with(density) { 12.dp.toPx() }
+                                val relDx by animateFloatAsState(
+                                    targetValue = targetRelDx,
+                                    animationSpec = spring(dampingRatio = 0.84f, stiffness = 620f),
+                                    label = "loupeRelDx"
+                                )
+                                val relDy by animateFloatAsState(
+                                    targetValue = targetRelDy,
+                                    animationSpec = spring(dampingRatio = 0.84f, stiffness = 620f),
+                                    label = "loupeRelDy"
+                                )
+
+                                if (activeCorner in 0..3 && activePt != null) {
+                                    val centerX = (cornerScreenX + relDx).coerceIn(loupeR + edgePadPx, (maxW - loupeR - edgePadPx).coerceAtLeast(loupeR + edgePadPx))
+                                    val centerY = (cornerScreenY + relDy).coerceIn(loupeR + edgePadPx, (maxH - loupeR - edgePadPx).coerceAtLeast(loupeR + edgePadPx))
+                                    val loupeLeft = (centerX - loupeR).roundToInt()
+                                    val loupeTop = (centerY - loupeR).roundToInt()
+                                    Box(
+                                        Modifier
+                                            .offset { IntOffset(loupeLeft, loupeTop) }
+                                            .size(loupeSize)
+                                            .clip(CircleShape)
+                                            .background(Color.Black)
+                                            .border(1.5.dp, editorMint.copy(alpha = 0.92f), CircleShape)
+                                    ) {
+                                        Canvas(Modifier.fillMaxSize()) {
+                                            val srcW = img.width
+                                            val srcH = img.height
+                                            val px = activePt.x * srcW
+                                            val py = activePt.y * srcH
+                                            val span = (min(srcW, srcH) * 0.15f).roundToInt().coerceAtLeast(44)
+                                            val half = span / 2
+                                            val srcLeft = (px.roundToInt() - half).coerceIn(0, (srcW - span).coerceAtLeast(0))
+                                            val srcTop = (py.roundToInt() - half).coerceIn(0, (srcH - span).coerceAtLeast(0))
+                                            val actualW = span.coerceAtMost(srcW - srcLeft).coerceAtLeast(1)
+                                            val actualH = span.coerceAtMost(srcH - srcTop).coerceAtLeast(1)
+                                            drawImage(
+                                                image = img,
+                                                srcOffset = IntOffset(srcLeft, srcTop),
+                                                srcSize = IntSize(actualW, actualH),
+                                                dstSize = IntSize(size.width.roundToInt(), size.height.roundToInt())
+                                            )
+
+                                            fun toLoupe(p: PointF) = Offset(
+                                                ((p.x * srcW - srcLeft) / actualW.toFloat()) * size.width,
+                                                ((p.y * srcH - srcTop) / actualH.toFloat()) * size.height
+                                            )
+                                            val loupePts = points.map(::toLoupe)
+                                            val loupeQuad = Path().apply {
+                                                moveTo(loupePts[0].x, loupePts[0].y)
+                                                lineTo(loupePts[1].x, loupePts[1].y)
+                                                lineTo(loupePts[2].x, loupePts[2].y)
+                                                lineTo(loupePts[3].x, loupePts[3].y)
+                                                close()
+                                            }
+                                            // Subtle dim outside the crop boundary right inside the loupe
+                                            val loupeMask = Path().apply {
+                                                fillType = PathFillType.EvenOdd
+                                                addRect(Rect(0f, 0f, size.width, size.height))
+                                                addPath(loupeQuad)
+                                            }
+                                            drawPath(loupeMask, Color.Black.copy(alpha = 0.34f))
+
+                                            // Draw the magnified connecting crop edges meeting at the active corner
+                                            val corner = loupePts[activeCorner]
+                                            val prevCorner = loupePts[(activeCorner + 3) % 4]
+                                            val nextCorner = loupePts[(activeCorner + 1) % 4]
+                                            val edgeHaloW = 1.7.dp.toPx()
+                                            val edgeLineW = 0.9.dp.toPx()
+                                            val halo = Color.Black.copy(alpha = 0.48f)
+                                            drawLine(halo, prevCorner, corner, edgeHaloW, StrokeCap.Round)
+                                            drawLine(halo, corner, nextCorner, edgeHaloW, StrokeCap.Round)
+                                            drawLine(editorMint, prevCorner, corner, edgeLineW, StrokeCap.Round)
+                                            drawLine(editorMint, corner, nextCorner, edgeLineW, StrokeCap.Round)
+
+                                            // Ultra-fine white optical crosshair with an unobstructed center window around the corner
+                                            val cx = corner.x
+                                            val cy = corner.y
+                                            val arm = 15.dp.toPx()
+                                            val gap = 5.dp.toPx()
+                                            val tickHaloW = 1.25.dp.toPx()
+                                            val tickLineW = 0.65.dp.toPx()
+                                            val tickColor = Color.White.copy(alpha = 0.85f)
+                                            val arms = listOf(
+                                                Offset(cx - arm, cy) to Offset(cx - gap, cy),
+                                                Offset(cx + gap, cy) to Offset(cx + arm, cy),
+                                                Offset(cx, cy - arm) to Offset(cx, cy - gap),
+                                                Offset(cx, cy + gap) to Offset(cx, cy + arm)
+                                            )
+                                            for ((start, end) in arms) {
+                                                drawLine(halo, start, end, tickHaloW, StrokeCap.Round)
+                                                drawLine(tickColor, start, end, tickLineW, StrokeCap.Round)
+                                            }
+                                            drawCircle(halo, 1.7.dp.toPx(), corner)
+                                            drawCircle(Color.White, 1.05.dp.toPx(), corner)
+                                        }
+                                    }
+                                }
                             }
                         }
                     }
@@ -477,55 +769,98 @@ internal fun CropEditorOverlay(
             }
         }
 
-        // Bottom toolbar: Auto / Full / Ratio preset / Apply
+        // Scrollable postcard & card aspect ratio selector strip
+        LazyRow(
+            modifier = Modifier.fillMaxWidth(),
+            contentPadding = PaddingValues(horizontal = 14.dp, vertical = 4.dp),
+            horizontalArrangement = Arrangement.spacedBy(7.dp),
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            items(AspectPreset.entries, key = { it.name }) { preset ->
+                val selected = aspectPreset == preset
+                val subtext = if (preset == AspectPreset.CUSTOM && customRatioTag.isNotBlank()) customRatioTag else preset.detail
+                Surface(
+                    onClick = {
+                        if (!busy) {
+                            haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                            if (preset == AspectPreset.CUSTOM) {
+                                showCustomRatioDialog = true
+                            } else {
+                                aspectPreset = preset
+                            }
+                        }
+                    },
+                    shape = RoundedCornerShape(12.dp),
+                    color = if (selected) editorMint.copy(alpha = 0.18f) else editorSurface,
+                    border = BorderStroke(
+                        1.dp,
+                        if (selected) editorMint else Color.White.copy(alpha = 0.16f)
+                    )
+                ) {
+                    Column(
+                        Modifier.padding(horizontal = 11.dp, vertical = 6.dp),
+                        horizontalAlignment = Alignment.CenterHorizontally
+                    ) {
+                        Text(
+                            preset.label,
+                            color = if (selected) editorMint else Color.White.copy(alpha = 0.92f),
+                            fontSize = 12.sp,
+                            fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Medium
+                        )
+                        Text(
+                            subtext,
+                            color = if (selected) editorMint.copy(alpha = 0.85f) else Color.White.copy(alpha = 0.55f),
+                            fontSize = 10.sp
+                        )
+                    }
+                }
+            }
+        }
+
+        // Bottom toolbar: Auto corners / Full (or Edit corners in preview) / Apply
         Row(
             Modifier
                 .fillMaxWidth()
-                .padding(horizontal = 14.dp, vertical = 14.dp),
+                .padding(horizontal = 14.dp, vertical = 12.dp),
             verticalAlignment = Alignment.CenterVertically,
             horizontalArrangement = Arrangement.spacedBy(8.dp)
         ) {
-            val autoPts = baseAutoPoints
-            if (autoPts != null) {
+            if (previewMode) {
+                OutlinedButton(
+                    onClick = { previewMode = false },
+                    enabled = !busy,
+                    colors = ButtonDefaults.outlinedButtonColors(contentColor = Color.White),
+                    border = BorderStroke(1.dp, Color.White.copy(alpha = 0.35f)),
+                    contentPadding = PaddingValues(horizontal = 12.dp, vertical = 9.dp)
+                ) { Text("Edit corners", fontSize = 12.sp) }
+            } else {
+                val autoPts = baseAutoPoints
+                if (autoPts != null) {
+                    OutlinedButton(
+                        onClick = {
+                            points = autoPts
+                            haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                        },
+                        enabled = !busy,
+                        colors = ButtonDefaults.outlinedButtonColors(contentColor = Color.White),
+                        border = BorderStroke(1.dp, Color.White.copy(alpha = 0.35f)),
+                        contentPadding = PaddingValues(horizontal = 12.dp, vertical = 9.dp)
+                    ) { Text("Auto corners", fontSize = 12.sp) }
+                }
                 OutlinedButton(
                     onClick = {
-                        points = autoPts
+                        points = fullFrameQuad.points
                         haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
                     },
                     enabled = !busy,
                     colors = ButtonDefaults.outlinedButtonColors(contentColor = Color.White),
-                    border = androidx.compose.foundation.BorderStroke(1.dp, Color.White.copy(alpha = 0.35f)),
-                    contentPadding = PaddingValues(horizontal = 11.dp, vertical = 9.dp)
-                ) { Text("Auto", fontSize = 12.sp) }
+                    border = BorderStroke(1.dp, Color.White.copy(alpha = 0.35f)),
+                    contentPadding = PaddingValues(horizontal = 12.dp, vertical = 9.dp)
+                ) { Text("Full", fontSize = 12.sp) }
             }
-            OutlinedButton(
-                onClick = {
-                    points = fullFrameQuad.points
-                    haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
-                },
-                enabled = !busy,
-                colors = ButtonDefaults.outlinedButtonColors(contentColor = Color.White),
-                border = androidx.compose.foundation.BorderStroke(1.dp, Color.White.copy(alpha = 0.35f)),
-                contentPadding = PaddingValues(horizontal = 11.dp, vertical = 9.dp)
-            ) { Text("Full", fontSize = 12.sp) }
-            OutlinedButton(
-                onClick = {
-                    aspectPreset = aspectPreset.next()
-                    haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
-                },
-                enabled = !busy,
-                colors = ButtonDefaults.outlinedButtonColors(
-                    contentColor = if (aspectPreset == AspectPreset.AUTO) Color.White else editorMint
-                ),
-                border = androidx.compose.foundation.BorderStroke(
-                    1.dp,
-                    if (aspectPreset == AspectPreset.AUTO) Color.White.copy(alpha = 0.35f) else editorMint.copy(alpha = 0.75f)
-                ),
-                contentPadding = PaddingValues(horizontal = 11.dp, vertical = 9.dp)
-            ) { Text(aspectPreset.label, fontSize = 12.sp) }
             Spacer(Modifier.weight(1f))
             Button(
-                onClick = { onApply(Quad(points), rotationSteps, aspectPreset.ratio) },
+                onClick = { onApply(Quad(points), rotationSteps, selectedRatio) },
                 enabled = !busy && displayImage != null,
                 colors = ButtonDefaults.buttonColors(containerColor = editorMint, contentColor = Color(0xff062620)),
                 contentPadding = PaddingValues(horizontal = 18.dp, vertical = 10.dp)
@@ -540,5 +875,64 @@ internal fun CropEditorOverlay(
                 Text(if (busy) "Cropping…" else "Apply", fontWeight = FontWeight.SemiBold)
             }
         }
+    }
+
+    if (showCustomRatioDialog) {
+        val wVal = customWidthDraft.trim().toDoubleOrNull()
+        val hVal = customHeightDraft.trim().toDoubleOrNull()
+        val computedRatio = if (wVal != null && hVal != null && wVal > 0.0 && hVal > 0.0) {
+            val r = maxOf(wVal, hVal) / minOf(wVal, hVal)
+            r.takeIf { it in 1.0..5.0 }
+        } else null
+        AlertDialog(
+            onDismissRequest = { showCustomRatioDialog = false },
+            title = { Text("Custom aspect ratio") },
+            text = {
+                Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                    Text(
+                        "Enter width and height (mm, inches, or ratio). Landscape or portrait follows your card automatically.",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                    Row(
+                        horizontalArrangement = Arrangement.spacedBy(10.dp),
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        OutlinedTextField(
+                            value = customWidthDraft,
+                            onValueChange = { if (it.length <= 8) customWidthDraft = it },
+                            label = { Text("Width") },
+                            singleLine = true,
+                            keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Decimal),
+                            modifier = Modifier.weight(1f)
+                        )
+                        Text("×", style = MaterialTheme.typography.titleMedium)
+                        OutlinedTextField(
+                            value = customHeightDraft,
+                            onValueChange = { if (it.length <= 8) customHeightDraft = it },
+                            label = { Text("Height") },
+                            singleLine = true,
+                            keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Decimal),
+                            modifier = Modifier.weight(1f)
+                        )
+                    }
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = { showCustomRatioDialog = false }) { Text("Cancel") }
+            },
+            confirmButton = {
+                TextButton(
+                    enabled = computedRatio != null,
+                    onClick = {
+                        val ratio = computedRatio ?: return@TextButton
+                        customRatio = ratio
+                        customRatioTag = "${customWidthDraft.trim()}×${customHeightDraft.trim()}"
+                        aspectPreset = AspectPreset.CUSTOM
+                        showCustomRatioDialog = false
+                    }
+                ) { Text("Set") }
+            }
+        )
     }
 }

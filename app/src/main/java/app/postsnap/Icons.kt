@@ -453,3 +453,27 @@ fun ClearMarksIcon(modifier: Modifier = Modifier.size(20.dp)) {
         }, color, style = stroke)
     }
 }
+
+@Composable
+fun UpdateCheckIcon(modifier: Modifier = Modifier.size(20.dp)) {
+    val color = LocalContentColor.current
+    Canvas(modifier) {
+        val w = size.width / 24f
+        val stroke = Stroke(1.85f * w, cap = StrokeCap.Round, join = StrokeJoin.Round)
+        val rect = Rect(4.5f * w, 4.5f * w, 19.5f * w, 19.5f * w)
+        drawPath(Path().apply {
+            arcTo(rect, startAngleDegrees = -140f, sweepAngleDegrees = 250f, forceMoveTo = false)
+        }, color, style = stroke)
+        drawPath(Path().apply {
+            moveTo(15.2f * w, 4.6f * w)
+            lineTo(18.6f * w, 5.2f * w)
+            lineTo(18.0f * w, 8.6f * w)
+        }, color, style = stroke)
+        drawLine(color, Offset(12f * w, 15.2f * w), Offset(12f * w, 9.2f * w), 1.85f * w, StrokeCap.Round)
+        drawPath(Path().apply {
+            moveTo(9.4f * w, 11.6f * w)
+            lineTo(12f * w, 9.0f * w)
+            lineTo(14.6f * w, 11.6f * w)
+        }, color, style = stroke)
+    }
+}

@@ -55,7 +55,7 @@ private data class PickRequest(
 )
 
 private data class SocialEditorRequest(
-    val initialPlatform: String = "WeChat",
+    val initialPlatform: String = "WhatsApp",
     val initialValue: String = "",
     val editingIndex: Int? = null
 )
@@ -309,9 +309,12 @@ fun Detail(album: Album, card: Card, cards: List<Card>) {
                     onClick = { exporting = true },
                     modifier = Modifier.semantics { contentDescription = "Export postcard" }
                 ) {
-                    CompositionLocalProvider(LocalContentColor provides MaterialTheme.colorScheme.onSurfaceVariant) {
-                        ExportIcon(Modifier.size(20.dp))
-                    }
+                    Icon(
+                        Icons.Default.Share,
+                        null,
+                        Modifier.size(20.dp),
+                        tint = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
                 }
                 IconButton({ cardMenuOpen = true }) {
                     Icon(Icons.Default.MoreVert, "Card options", Modifier.size(20.dp), tint = MaterialTheme.colorScheme.onSurfaceVariant)
@@ -1025,7 +1028,7 @@ fun Detail(album: Album, card: Card, cards: List<Card>) {
                                     parsed.label.isNotBlank() -> parsed.platform
                                     parsed.type == ContactType.WECHAT -> "WeChat"
                                     parsed.type == ContactType.WEBSITE -> "Website"
-                                    else -> "WeChat"
+                                    else -> "WhatsApp"
                                 }
                                 socialRequest = SocialEditorRequest(
                                     initialPlatform = guessedPlatform,
@@ -1263,12 +1266,19 @@ private fun InlineMethodEditor(
     onCancel: () -> Unit,
     onPick: () -> Unit
 ) {
+    val formattedPhonePreview = remember(target, draft) {
+        if (target != PickTarget.PHONE || draft.isBlank()) null
+        else formatPhoneNumber(draft).takeIf { it.isNotBlank() && it != draft.trim() }
+    }
     Column(Modifier.fillMaxWidth().padding(bottom = 8.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
         OutlinedTextField(
             value = draft,
             onValueChange = onDraftChange,
             modifier = Modifier.fillMaxWidth().semantics { contentDescription = description },
             label = { Text(label) },
+            supportingText = formattedPhonePreview?.let { preview ->
+                { Text(preview, color = MaterialTheme.colorScheme.primary) }
+            },
             singleLine = !target.multiLine,
             minLines = if (target.multiLine) 2 else 1,
             maxLines = if (target.multiLine) 4 else 2,

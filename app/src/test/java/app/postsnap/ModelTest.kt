@@ -433,4 +433,79 @@ class ModelTest {
         assertFalse("Hello Kyoto" in shared)
         assertFalse("Best wishes" in shared)
     }
+
+    @Test fun updateCheckerParsesStableReleasesAndComparesVersions() {
+        assertTrue(isStableVersion("v0.2.0"))
+        assertTrue(isStableVersion("1.0.3"))
+        assertFalse(isStableVersion("v0.2.0-beta.1"))
+        assertFalse(isStableVersion("v0.2.0-rc1"))
+        assertFalse(isStableVersion("draft"))
+
+        assertTrue(compareReleaseVersions("v0.2.0", "0.1.9") > 0)
+        assertTrue(compareReleaseVersions("v0.1.10", "0.1.9") > 0)
+        assertTrue(compareReleaseVersions("v0.2.0", "0.2.0-rc1") > 0)
+        assertEquals(0, compareReleaseVersions("v0.1.9", "0.1.9"))
+        assertTrue(compareReleaseVersions("v0.1.8", "0.1.9") < 0)
+
+        val assets = listOf(
+            ReleaseAsset(
+                name = "PostSnap-v0.2.0.apk",
+                downloadUrl = "https://github.com/99percentpeople/postsnap/releases/download/v0.2.0/PostSnap-v0.2.0.apk",
+                sizeBytes = 52428800L
+            ),
+            ReleaseAsset(
+                name = "PostSnap-v0.2.0.apk.sha256",
+                downloadUrl = "https://github.com/99percentpeople/postsnap/releases/download/v0.2.0/PostSnap-v0.2.0.apk.sha256",
+                sizeBytes = 90L
+            )
+        )
+        val parsed = requireNotNull(
+            selectStableRelease(
+                tagName = "v0.2.0",
+                title = "PostSnap v0.2.0",
+                notes = "Bug fixes and improvements",
+                draft = false,
+                prerelease = false,
+                publishedAt = "2026-12-16T04:00:00Z",
+                htmlUrl = "https://github.com/99percentpeople/postsnap/releases/tag/v0.2.0",
+                assets = assets
+            )
+        )
+        assertEquals("v0.2.0", parsed.tagName)
+        assertEquals("0.2.0", parsed.version)
+        assertEquals("2026-12-16", parsed.publishedDate)
+        assertEquals("PostSnap-v0.2.0.apk", parsed.apkName)
+        assertEquals(52428800L, parsed.apkSizeBytes)
+        assertTrue(parsed.sha256Url!!.endsWith(".sha256"))
+
+        assertNull(selectStableRelease("v0.2.0", "", "", draft = false, prerelease = true, "", "", assets))
+        assertNull(selectStableRelease("v0.2.0", "", "", draft = true, prerelease = false, "", "", assets))
+        assertNull(selectStableRelease("v0.2.0-rc1", "", "", draft = false, prerelease = false, "", "", assets))
+
+        val hash = "a".repeat(64)
+        assertEquals(hash, parseSha256Text("$hash  PostSnap-v0.2.0.apk\n"))
+        assertNull(parseSha256Text("not-a-valid-sha256"))
+    }
+
+    @Test fun phoneFormattingCleansCommonChineseAndInternationalNumbers() {
+        assertEquals("138 0013 8000", formatPhoneNumber("13800138000", "CN"))
+        assertEquals("+86 138 0013 8000", formatPhoneNumber("＋８６１３８００１３８０００", "CN"))
+        assertEquals("010 8888 8888", formatPhoneNumber("01088888888", "CN"))
+        assertEquals("0755 8888 9999", formatPhoneNumber("075588889999", "CN"))
+        assertEquals("400 800 8888", formatPhoneNumber("4008008888", "CN"))
+        assertEquals("+852 2345 6789", formatPhoneNumber("+85223456789", "HK"))
+        assertEquals("+81 90-1234-5678", formatPhoneNumber("+819012345678", "JP"))
+        assertEquals("+1 415-555-0199", formatPhoneNumber("+14155550199", "US"))
+        assertEquals("010 8888 8888 ext. 102", formatPhoneNumber("01088888888 ext. 102", "CN"))
+        assertEquals("10086", formatPhoneNumber("10086", "CN"))
+
+        val cleaned = cleanMethods(listOf(
+            ContactMethod(ContactType.PHONE, "13800138000"),
+            ContactMethod(ContactType.OTHER, "+8613800138000", label = "WhatsApp"),
+            ContactMethod(ContactType.EMAIL, "lee@example.org")
+        ))
+        assertEquals("138 0013 8000", cleaned[0].value)
+        assertEquals("+86 138 0013 8000", cleaned[1].value)
+        assertEquals("lee@example.org", cleaned[2].value)
+    }
 }
