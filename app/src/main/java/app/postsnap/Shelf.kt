@@ -19,9 +19,13 @@ import java.util.UUID
 class PostSnapApp : Application() {
     val reader by lazy { OfflineReader() }
     val shelf by lazy { Shelf(this, reader) }
+    override fun onCreate() {
+        super.onCreate()
+        DocAligner.init(this)
+    }
 }
 
-private class Database(context: Context, name: String) : SQLiteOpenHelper(context, name, null, 7) {
+private class Database(context: Context, name: String) : SQLiteOpenHelper(context, name, null, 8) {
     private fun createMethods(db: SQLiteDatabase) {
         db.execSQL("""CREATE TABLE contact_method(card INTEGER NOT NULL REFERENCES card(id) ON DELETE CASCADE,
             position INTEGER NOT NULL,kind TEXT NOT NULL,value TEXT NOT NULL,label TEXT DEFAULT '',PRIMARY KEY(card,position))""")
@@ -30,7 +34,8 @@ private class Database(context: Context, name: String) : SQLiteOpenHelper(contex
     override fun onCreate(db: SQLiteDatabase) {
         db.execSQL("""CREATE TABLE card(id INTEGER PRIMARY KEY AUTOINCREMENT, created INTEGER NOT NULL,
             signature BLOB NOT NULL, backSignature BLOB, title TEXT DEFAULT '', name TEXT DEFAULT '',
-            contact TEXT DEFAULT '', company TEXT DEFAULT '', notes TEXT DEFAULT '', isNew INTEGER DEFAULT 0)""")
+            contact TEXT DEFAULT '', company TEXT DEFAULT '', notes TEXT DEFAULT '', isNew INTEGER DEFAULT 0,
+            role TEXT DEFAULT '', department TEXT DEFAULT '')""")
         db.execSQL("""CREATE TABLE side(file TEXT PRIMARY KEY, card INTEGER NOT NULL REFERENCES card(id) ON DELETE CASCADE,
             back INTEGER NOT NULL, raw TEXT DEFAULT '', correction TEXT, state TEXT DEFAULT 'pending',
             lines TEXT DEFAULT '[]', aspect REAL, UNIQUE(card,back))""")
@@ -55,6 +60,10 @@ private class Database(context: Context, name: String) : SQLiteOpenHelper(contex
         if (old < 7) {
             db.execSQL("ALTER TABLE card ADD COLUMN isNew INTEGER DEFAULT 0")
         }
+        if (old < 8) {
+            db.execSQL("ALTER TABLE card ADD COLUMN role TEXT DEFAULT ''")
+            db.execSQL("ALTER TABLE card ADD COLUMN department TEXT DEFAULT ''")
+        }
     }
 }
 
@@ -77,7 +86,9 @@ data class RestoredCard(
     val methods: List<ContactMethod>,
     val tags: List<String>,
     val front: RestoredSide,
-    val back: RestoredSide? = null
+    val back: RestoredSide? = null,
+    val role: String = "",
+    val department: String = ""
 )
 
 class Shelf(context: Context, private val reader: OfflineReader, directory: String = "library") {
@@ -159,14 +170,29 @@ class Shelf(context: Context, private val reader: OfflineReader, directory: Stri
         }
         val previous = _cards.value.associateBy { it.id }
         return buildList {
-            db.rawQuery("SELECT id,created,signature,title,name,contact,company,notes,isNew FROM card ORDER BY id DESC", null).use {
+            db.rawQuery(
+                "SELECT id,created,signature,title,name,contact,company,notes,isNew,role,department FROM card ORDER BY id DESC",
+                null
+            ).use {
                 while (it.moveToNext()) {
                     val id = it.getLong(0)
                     val front = sides[id to false] ?: continue
-                    val next = Card(id, it.getLong(1), front, sides[id to true],
-                        Signature(it.getBlob(2)), it.getString(3).orEmpty(), it.getString(4).orEmpty(),
-                        methods[id] ?: legacyMethods(it.getString(5).orEmpty()), tags[id].orEmpty(),
-                        it.getString(6).orEmpty(), it.getString(7).orEmpty(), it.getInt(8) != 0)
+                    val next = Card(
+                        id = id,
+                        created = it.getLong(1),
+                        front = front,
+                        back = sides[id to true],
+                        signature = Signature(it.getBlob(2)),
+                        title = it.getString(3).orEmpty(),
+                        name = it.getString(4).orEmpty(),
+                        methods = methods[id] ?: legacyMethods(it.getString(5).orEmpty()),
+                        tags = tags[id].orEmpty(),
+                        company = it.getString(6).orEmpty(),
+                        notes = it.getString(7).orEmpty(),
+                        isNew = it.getInt(8) != 0,
+                        role = it.getString(9).orEmpty(),
+                        department = it.getString(10).orEmpty()
+                    )
                     val prior = previous[id]
                     add(if (prior == next) prior else next)
                 }
@@ -177,10 +203,10 @@ class Shelf(context: Context, private val reader: OfflineReader, directory: Stri
     private fun thumbnail(file: String) = "small-$file"
     fun file(side: Side, small: Boolean = false) = File(root, if (small) thumbnail(side.file) else side.file)
 
-    private fun jpeg(image: Bitmap, file: File) {
+    private fun jpeg(image: Bitmap, file: File, sync: Boolean = true) {
         file.outputStream().use { stream ->
-            check(image.compress(Bitmap.CompressFormat.JPEG, 94, stream))
-            stream.fd.sync()
+            check(image.compress(Bitmap.CompressFormat.JPEG, 95, stream))
+            if (sync) stream.fd.sync()
         }
     }
 
@@ -241,7 +267,7 @@ class Shelf(context: Context, private val reader: OfflineReader, directory: Stri
         stagingDir.mkdirs()
         val file = File(stagingDir, UUID.randomUUID().toString() + ".jpg")
         val aspect = image.width.toDouble() / image.height
-        jpeg(image, file)
+        jpeg(image, file, sync = false)
         StagedFile(file, aspect.toFloat())
     }
 
@@ -483,6 +509,8 @@ class Shelf(context: Context, private val reader: OfflineReader, directory: Stri
                     if (item.back != null) put("backSignature", item.back.signature.bytes)
                     put("title", item.title.trim())
                     put("name", item.name.trim())
+                    put("role", item.role.trim())
+                    put("department", item.department.trim())
                     put("contact", "")
                     put("company", item.company.trim())
                     put("notes", item.notes.trim())
@@ -630,10 +658,13 @@ class Shelf(context: Context, private val reader: OfflineReader, directory: Stri
 
     suspend fun edit(id: Long, title: String? = null, name: String? = null,
                      methods: List<ContactMethod>? = null, company: String? = null,
-                     notes: String? = null) = write {
+                     notes: String? = null, role: String? = null,
+                     department: String? = null) = write {
         val values = ContentValues().apply {
             title?.let { put("title", it.trim()) }
             name?.let { put("name", it.trim()) }
+            role?.let { put("role", it.trim()) }
+            department?.let { put("department", it.trim()) }
             company?.let { put("company", it.trim()) }
             notes?.let { put("notes", it.trim()) }
             // Older cards retain their free-form contact until the user saves this editor.
@@ -670,6 +701,10 @@ class Shelf(context: Context, private val reader: OfflineReader, directory: Stri
             "file=?", arrayOf(side.file)) == 1)
     }
 
+    suspend fun clearNewMark(id: Long) = write {
+        execSQL("UPDATE card SET isNew=0 WHERE id=? AND isNew!=0", arrayOf(id))
+    }
+
     suspend fun clearNewMarks() = write {
         execSQL("UPDATE card SET isNew=0 WHERE isNew!=0")
     }
@@ -685,11 +720,15 @@ class Shelf(context: Context, private val reader: OfflineReader, directory: Stri
             if (it.moveToFirst()) it.getLong(0) else return
         }
         var currentName = ""
+        var currentRole = ""
+        var currentDepartment = ""
         var currentCompany = ""
-        db.rawQuery("SELECT name,company FROM card WHERE id=?", arrayOf(cardId.toString())).use {
+        db.rawQuery("SELECT name,role,department,company FROM card WHERE id=?", arrayOf(cardId.toString())).use {
             if (!it.moveToFirst()) return
             currentName = it.getString(0).orEmpty()
-            currentCompany = it.getString(1).orEmpty()
+            currentRole = it.getString(1).orEmpty()
+            currentDepartment = it.getString(2).orEmpty()
+            currentCompany = it.getString(3).orEmpty()
         }
         var frontText = ""
         var backText = ""
@@ -702,9 +741,13 @@ class Shelf(context: Context, private val reader: OfflineReader, directory: Stri
         val sideOptions = ContactOptions(recognizedText, "")
         val fullOptions = ContactOptions(frontText, backText)
         val detectedName = contactDraft(backText, frontText).name
+        val detectedRole = fullOptions.roles.firstOrNull().orEmpty()
+        val detectedDepartment = fullOptions.departments.firstOrNull().orEmpty()
         val detectedCompany = fullOptions.companies.firstOrNull().orEmpty()
         val cardUpdates = ContentValues()
         if (currentName.isBlank() && detectedName.isNotBlank()) cardUpdates.put("name", detectedName)
+        if (currentRole.isBlank() && detectedRole.isNotBlank()) cardUpdates.put("role", detectedRole)
+        if (currentDepartment.isBlank() && detectedDepartment.isNotBlank()) cardUpdates.put("department", detectedDepartment)
         if (currentCompany.isBlank() && detectedCompany.isNotBlank()) cardUpdates.put("company", detectedCompany)
         if (cardUpdates.size() > 0) {
             db.update("card", cardUpdates, "id=?", arrayOf(cardId.toString()))

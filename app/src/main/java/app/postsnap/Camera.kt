@@ -1,8 +1,13 @@
 package app.postsnap
 
 import android.Manifest
+import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageManager
+import android.hardware.Sensor
+import android.hardware.SensorEvent
+import android.hardware.SensorEventListener
+import android.hardware.SensorManager
 import android.hardware.camera2.CameraCaptureSession
 import android.hardware.camera2.CameraCharacteristics
 import android.hardware.camera2.CaptureResult
@@ -13,6 +18,7 @@ import android.hardware.camera2.CaptureRequest
 import android.net.Uri
 import android.provider.Settings
 import android.util.Size
+import android.view.Surface
 import androidx.activity.compose.LocalActivity
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
@@ -63,10 +69,12 @@ import androidx.lifecycle.compose.LocalLifecycleOwner
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.asExecutor
 import kotlinx.coroutines.suspendCancellableCoroutine
+import kotlinx.coroutines.withContext
 import kotlin.coroutines.resume
 import java.util.concurrent.Executors
 import java.util.concurrent.TimeUnit
 import kotlin.math.roundToInt
+import kotlin.math.sqrt
 
 @Composable
 fun FullScreenPreview() {
@@ -158,13 +166,7 @@ class CameraControls(val camera: Camera, private val preview: PreviewView, val b
     }
 
     init {
-        // A fixed paper bias keeps AE active without chasing each detection's histogram.
-        val exposure = camera.cameraInfo.exposureState
-        val step = exposure.exposureCompensationStep.toFloat()
-        if (exposure.isExposureCompensationSupported && step > 0f) {
-            val compensation = exposure.exposureCompensationRange.clamp((.5f / step).roundToInt())
-            camera.cameraControl.setExposureCompensationIndex(compensation)
-        }
+        // Keep natural hardware AE metering so dark tones stay rich instead of lifting blacks to gray.
         camera.cameraInfo.zoomState.value?.let { state ->
             minZoom = state.minZoomRatio.coerceAtLeast(0.5f)
             maxZoom = minOf(state.maxZoomRatio, 6f).coerceAtLeast(minZoom)
@@ -268,6 +270,9 @@ fun CameraGate(onExit: () -> Unit, content: @Composable () -> Unit) {
     LaunchedEffect(Unit) {
         if (!allowed) request.launch(Manifest.permission.CAMERA)
     }
+    LaunchedEffect(allowed) {
+        if (allowed) withContext(Dispatchers.Default) { DocAligner.warmUp(context) }
+    }
     if (allowed && Vision.loaded) content()
     else Column(Modifier.fillMaxSize().padding(24.dp), horizontalAlignment = Alignment.CenterHorizontally,
         verticalArrangement = Arrangement.Center) {
@@ -329,12 +334,71 @@ fun CameraStream(
         val provider = ProcessCameraProvider.getInstance(context)
         var bound: ProcessCameraProvider? = null
         var active = true
+        // Track device gravity relative to the upright preview so tilted desk shots recover exact physical aspect ratio.
+        val sensorManager = context.getSystemService(Context.SENSOR_SERVICE) as? SensorManager
+        val gravitySensor = sensorManager?.getDefaultSensor(Sensor.TYPE_GRAVITY)
+            ?: sensorManager?.getDefaultSensor(Sensor.TYPE_ROTATION_VECTOR)
+        val rotMatrix = FloatArray(9)
+        var smoothGx = 0.0
+        var smoothGy = 0.0
+        var smoothGz = 0.0
+        var hasGravity = false
+        val gravityListener = if (gravitySensor != null) object : SensorEventListener {
+            override fun onSensorChanged(event: SensorEvent) {
+                val ax: Double
+                val ay: Double
+                val az: Double
+                if (event.sensor.type == Sensor.TYPE_GRAVITY && event.values.size >= 3) {
+                    ax = event.values[0].toDouble()
+                    ay = event.values[1].toDouble()
+                    az = event.values[2].toDouble()
+                } else if (event.sensor.type == Sensor.TYPE_ROTATION_VECTOR && event.values.size >= 3) {
+                    SensorManager.getRotationMatrixFromVector(rotMatrix, event.values)
+                    ax = rotMatrix[6].toDouble()
+                    ay = rotMatrix[7].toDouble()
+                    az = rotMatrix[8].toDouble()
+                } else return
+                val mag = sqrt(ax * ax + ay * ay + az * az)
+                if (mag < 1e-3) return
+                val ux = ax / mag
+                val uy = ay / mag
+                val uz = az / mag
+                val rotation = view.display?.rotation ?: Surface.ROTATION_0
+                val gx: Double
+                val gy: Double
+                val gz = uz
+                when (rotation) {
+                    Surface.ROTATION_90 -> { gx = uy; gy = ux }
+                    Surface.ROTATION_180 -> { gx = ux; gy = -uy }
+                    Surface.ROTATION_270 -> { gx = -uy; gy = -ux }
+                    else -> { gx = -ux; gy = uy }
+                }
+                if (!hasGravity) {
+                    smoothGx = gx; smoothGy = gy; smoothGz = gz
+                    hasGravity = true
+                } else {
+                    val alpha = 0.28
+                    smoothGx += (gx - smoothGx) * alpha
+                    smoothGy += (gy - smoothGy) * alpha
+                    smoothGz += (gz - smoothGz) * alpha
+                }
+                val sMag = sqrt(smoothGx * smoothGx + smoothGy * smoothGy + smoothGz * smoothGz)
+                if (sMag > 1e-3) {
+                    analyzer.gravity = Gravity3D(smoothGx / sMag, smoothGy / sMag, smoothGz / sMag)
+                }
+            }
+            override fun onAccuracyChanged(sensor: Sensor?, accuracy: Int) = Unit
+        } else null
+        if (sensorManager != null && gravitySensor != null && gravityListener != null) {
+            sensorManager.registerListener(gravityListener, gravitySensor, SensorManager.SENSOR_DELAY_UI)
+        }
         // Leave AF and AE to CameraX so touch focus and the torch can temporarily change modes.
+        // Keep Preview (1080p) and ImageAnalysis (720p) lightweight so ImageCapture gets full sensor HD quality.
         fun selector(width: Int, height: Int) = ResolutionSelector.Builder()
             .setAspectRatioStrategy(AspectRatioStrategy.RATIO_16_9_FALLBACK_AUTO_STRATEGY)
             .setResolutionStrategy(ResolutionStrategy(Size(width, height),
                 ResolutionStrategy.FALLBACK_RULE_CLOSEST_LOWER_THEN_HIGHER)).build()
-        val builder = Preview.Builder().setResolutionSelector(selector(3840,2160))
+        val builder = Preview.Builder().setResolutionSelector(selector(1920, 1080))
         val options = Camera2Interop.Extender(builder)
         options.setCaptureRequestOption(CaptureRequest.CONTROL_AWB_MODE, CaptureRequest.CONTROL_AWB_MODE_AUTO)
         val main = ContextCompat.getMainExecutor(context)
@@ -368,15 +432,27 @@ fun CameraStream(
             .setBackpressureStrategy(ImageAnalysis.STRATEGY_KEEP_ONLY_LATEST)
             .setOutputImageFormat(ImageAnalysis.OUTPUT_IMAGE_FORMAT_RGBA_8888)
             .build()
+        val highResCaptureSelector = ResolutionSelector.Builder()
+            .setAspectRatioStrategy(AspectRatioStrategy.RATIO_16_9_FALLBACK_AUTO_STRATEGY)
+            .setResolutionStrategy(ResolutionStrategy.HIGHEST_AVAILABLE_STRATEGY)
+            .build()
         val capture = ImageCapture.Builder()
-            .setResolutionSelector(selector(3840,2160))
+            .setResolutionSelector(highResCaptureSelector)
             .setCaptureMode(ImageCapture.CAPTURE_MODE_MINIMIZE_LATENCY)
+            .setJpegQuality(96)
+            .setFlashMode(ImageCapture.FLASH_MODE_OFF)
+            .build()
+        val fallbackCapture = ImageCapture.Builder()
+            .setResolutionSelector(selector(3840, 2160))
+            .setCaptureMode(ImageCapture.CAPTURE_MODE_MINIMIZE_LATENCY)
+            .setJpegQuality(95)
             .setFlashMode(ImageCapture.FLASH_MODE_OFF)
             .build()
         val observer = LifecycleEventObserver { _, event ->
             if (event == Lifecycle.Event.ON_PAUSE) { current?.resetColors(); pause() }
         }
         owner.lifecycle.addObserver(observer)
+        var boundCapture: ImageCapture? = null
         provider.addListener({
             if (active) {
                 try {
@@ -384,25 +460,36 @@ fun CameraStream(
                     val viewport = requireNotNull(view.viewPort)
                     preview.setSurfaceProvider(view.surfaceProvider)
                     analysis.setAnalyzer(worker, analyzer)
-                    fun bind(withCapture: Boolean): Camera {
+                    fun bind(cap: ImageCapture?): Camera {
                         val group = UseCaseGroup.Builder().setViewPort(viewport)
                             .addUseCase(preview).addUseCase(analysis)
-                        if (withCapture) group.addUseCase(capture)
-                        return source.bindToLifecycle(owner,CameraSelector.DEFAULT_BACK_CAMERA,group.build())
+                        if (cap != null) group.addUseCase(cap)
+                        return source.bindToLifecycle(owner, CameraSelector.DEFAULT_BACK_CAMERA, group.build())
                     }
                     bound = source
-                    val camera = try { bind(true) } catch (_: IllegalArgumentException) {
-                        source.unbind(preview,analysis,capture)
-                        bind(false)
+                    val camera = try {
+                        boundCapture = capture
+                        bind(capture)
+                    } catch (_: IllegalArgumentException) {
+                        source.unbind(preview, analysis, capture)
+                        try {
+                            boundCapture = fallbackCapture
+                            bind(fallbackCapture)
+                        } catch (_: IllegalArgumentException) {
+                            source.unbind(preview, analysis, fallbackCapture)
+                            boundCapture = null
+                            bind(null)
+                        }
                     }
                     val info = requireNotNull(preview.resolutionInfo)
                     val crop = info.cropRect
                     buffer = if (info.rotationDegrees % 180 == 0) IntSize(crop.width(),crop.height())
                         else IntSize(crop.height(),crop.width())
-                    current = CameraControls(camera, view, buffer, capture.takeIf { source.isBound(it) })
+                    val activeCap = boundCapture?.takeIf { source.isBound(it) }
+                    current = CameraControls(camera, view, buffer, activeCap)
                     analyzer.optics = current?.optics()
                     android.util.Log.i("PostSnapCamera","preview="+preview.resolutionInfo?.resolution+
-                        " analysis="+analysis.resolutionInfo?.resolution+" onTap="+capture.resolutionInfo?.resolution+
+                        " analysis="+analysis.resolutionInfo?.resolution+" onTap="+activeCap?.resolutionInfo?.resolution+
                         " crop="+analysis.resolutionInfo?.cropRect)
                     ready(current)
                 } catch (error: Exception) { android.util.Log.e("PostSnapCamera","Could not bind preview",error); failure() }
@@ -410,12 +497,16 @@ fun CameraStream(
         }, ContextCompat.getMainExecutor(context))
         onDispose {
             active = false
+            if (sensorManager != null && gravityListener != null) {
+                sensorManager.unregisterListener(gravityListener)
+            }
+            analyzer.gravity = null
             owner.lifecycle.removeObserver(observer)
             current?.close()
             pause()
             ready(null)
             analysis.clearAnalyzer()
-            bound?.unbind(preview, analysis, capture)
+            bound?.unbind(preview, analysis, capture, fallbackCapture)
             worker.shutdown()
         }
     }

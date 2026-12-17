@@ -1,0 +1,349 @@
+package app.postsnap
+
+import android.content.Context
+import android.os.SystemClock
+import android.util.Log
+import org.opencv.core.Mat
+import org.opencv.core.MatOfByte
+import org.opencv.core.Scalar
+import org.opencv.core.Size
+import org.opencv.dnn.Dnn
+import org.opencv.dnn.Net
+import org.opencv.imgproc.Imgproc
+import kotlin.math.abs
+import kotlin.math.atan2
+import kotlin.math.hypot
+import kotlin.math.max
+import kotlin.math.min
+
+internal data class NeuralQuad(
+    val quad: Quad,
+    val minConfidence: Float,
+    val meanConfidence: Float
+)
+
+/**
+ * Offline neural document/postcard corner detector powered by DocAligner (LCNet100 + BiFPN)
+ * executed directly through OpenCV 4.12's bundled DNN CPU backend with zero extra native libs.
+ *
+ * Output corners are sub-pixel centroids extracted from the 4 corner heatmaps (TL, TR, BR, BL)
+ * and are intended to be paired with narrow-band CIE Lab edge refinement in [Vision].
+ */
+internal object DocAligner {
+    private const val TAG = "PostSnapVision"
+    private const val MODEL_ASSET = "docaligner_lcnet100.onnx"
+    private const val INPUT_SIZE = 256
+    private const val HEATMAP_SIZE = 128
+    private const val CORNERS = 4
+    internal const val MIN_THRESHOLD = 0.25f
+
+    @Volatile private var appContext: Context? = null
+    private val lock = Any()
+    private var net: Net? = null
+    private var loadAttempted = false
+    private var inferCount = 0
+
+    // Reused inference & BFS scratch buffers (guarded by lock).
+    private val heatmapBuf = FloatArray(CORNERS * HEATMAP_SIZE * HEATMAP_SIZE)
+    private val labelsBuf = IntArray(HEATMAP_SIZE * HEATMAP_SIZE)
+    private val queueBuf = IntArray(HEATMAP_SIZE * HEATMAP_SIZE)
+
+    fun init(context: Context) {
+        appContext = context.applicationContext
+    }
+
+    fun warmUp(context: Context) {
+        init(context)
+        synchronized(lock) { ensureNetLocked() }
+    }
+
+    private fun ensureNetLocked(): Net? {
+        net?.let { return it }
+        if (loadAttempted) return null
+        val context = appContext ?: return null
+        if (!Vision.loaded) return null
+        loadAttempted = true
+        val start = SystemClock.elapsedRealtime()
+        return try {
+            val bytes = context.assets.open(MODEL_ASSET).use { it.readBytes() }
+            val buffer = MatOfByte(*bytes)
+            val loaded = try {
+                Dnn.readNetFromONNX(buffer)
+            } finally {
+                buffer.release()
+            }
+            if (loaded.empty()) {
+                Log.e(TAG, "DocAligner ONNX returned empty Net")
+                null
+            } else {
+                loaded.setPreferableBackend(Dnn.DNN_BACKEND_OPENCV)
+                loaded.setPreferableTarget(Dnn.DNN_TARGET_CPU)
+                net = loaded
+                Log.i(TAG, "DocAligner ONNX loaded (${bytes.size} bytes) in ${SystemClock.elapsedRealtime() - start}ms")
+                loaded
+            }
+        } catch (error: Throwable) {
+            Log.e(TAG, "DocAligner ONNX load failed; falling back to classical edges", error)
+            null
+        }
+    }
+
+    fun detect(rgba: Mat): NeuralQuad? {
+        if (rgba.empty() || appContext == null || !Vision.loaded) return null
+        val srcW = rgba.cols()
+        val srcH = rgba.rows()
+        if (srcW < 32 || srcH < 32) return null
+
+        val bgr = Mat()
+        val resized = Mat()
+        val blob = try {
+            Imgproc.cvtColor(rgba, bgr, Imgproc.COLOR_RGBA2BGR)
+            val interp = if (srcW >= INPUT_SIZE && srcH >= INPUT_SIZE) Imgproc.INTER_AREA else Imgproc.INTER_LINEAR
+            Imgproc.resize(bgr, resized, Size(INPUT_SIZE.toDouble(), INPUT_SIZE.toDouble()), 0.0, 0.0, interp)
+            Dnn.blobFromImage(
+                resized,
+                1.0 / 255.0,
+                Size(INPUT_SIZE.toDouble(), INPUT_SIZE.toDouble()),
+                Scalar(0.0, 0.0, 0.0),
+                false,
+                false
+            )
+        } catch (error: Throwable) {
+            Log.w(TAG, "DocAligner preprocess failed", error)
+            return null
+        } finally {
+            resized.release()
+            bgr.release()
+        }
+
+        val imageAspect = srcW.toFloat() / srcH.toFloat()
+        return try {
+            synchronized(lock) {
+                val activeNet = ensureNetLocked() ?: return null
+                val t0 = SystemClock.elapsedRealtime()
+                activeNet.setInput(blob, "img")
+                val out = activeNet.forward()
+                val result = try {
+                    val expected = CORNERS * HEATMAP_SIZE * HEATMAP_SIZE
+                    if (out.empty() || out.total() != expected.toLong()) {
+                        Log.w(TAG, "Unexpected DocAligner output total=${out.total()} dims=${out.dims()}")
+                        null
+                    } else {
+                        val cont = if (out.isContinuous()) out else out.clone()
+                        try {
+                            val flat = cont.reshape(1, 1)
+                            try {
+                                flat.get(0, 0, heatmapBuf)
+                            } finally {
+                                flat.release()
+                            }
+                        } finally {
+                            if (cont !== out) cont.release()
+                        }
+                        decodeHeatmap(
+                            heatmaps = heatmapBuf,
+                            width = HEATMAP_SIZE,
+                            height = HEATMAP_SIZE,
+                            imageAspect = imageAspect,
+                            threshold = MIN_THRESHOLD,
+                            labelsBuf = labelsBuf,
+                            queueBuf = queueBuf
+                        )
+                    }
+                } finally {
+                    out.release()
+                }
+                val dt = SystemClock.elapsedRealtime() - t0
+                inferCount++
+                if (inferCount <= 5 || inferCount % 60 == 0) {
+                    val conf = result?.let {
+                        "min=${"%.2f".format(it.minConfidence)} mean=${"%.2f".format(it.meanConfidence)}"
+                    } ?: "none"
+                    Log.i(TAG, "DocAligner #$inferCount infer=${dt}ms quad=$conf")
+                }
+                result
+            }
+        } catch (error: Throwable) {
+            Log.e(TAG, "DocAligner inference failed", error)
+            null
+        } finally {
+            blob.release()
+        }
+    }
+
+    /**
+     * Pure-Kotlin connected-component sub-pixel centroid decoder for 4-channel corner heatmaps.
+     * Separated from OpenCV Mat/Net so unit tests can verify exact decoding on synthetic heatmaps.
+     */
+    internal fun decodeHeatmap(
+        heatmaps: FloatArray,
+        width: Int = HEATMAP_SIZE,
+        height: Int = HEATMAP_SIZE,
+        imageAspect: Float = 1f,
+        threshold: Float = MIN_THRESHOLD,
+        labelsBuf: IntArray = IntArray(width * height),
+        queueBuf: IntArray = IntArray(width * height)
+    ): NeuralQuad? {
+        val planeSize = width * height
+        if (heatmaps.size < CORNERS * planeSize) return null
+
+        val rawPoints = ArrayList<PointF>(CORNERS)
+        val peaks = FloatArray(CORNERS)
+
+        for (c in 0 until CORNERS) {
+            val offset = c * planeSize
+            var channelMax = 0f
+            for (i in 0 until planeSize) {
+                val v = heatmaps[offset + i]
+                if (v > channelMax) channelMax = v
+            }
+            if (channelMax < threshold) return null
+
+            labelsBuf.fill(0, 0, planeSize)
+            var nextLabel = 1
+            var bestLabel = 0
+            var bestScore = -1f
+            var bestPeak = 0f
+            var bestMinX = width
+            var bestMaxX = 0
+            var bestMinY = height
+            var bestMaxY = 0
+
+            for (idx in 0 until planeSize) {
+                if (labelsBuf[idx] != 0 || heatmaps[offset + idx] < threshold) continue
+                val label = nextLabel++
+                var head = 0
+                var tail = 0
+                queueBuf[tail++] = idx
+                labelsBuf[idx] = label
+
+                var compEnergy = 0f
+                var compPeak = 0f
+                var minX = width
+                var maxX = 0
+                var minY = height
+                var maxY = 0
+
+                while (head < tail) {
+                    val cur = queueBuf[head++]
+                    val v = heatmaps[offset + cur]
+                    compEnergy += v * v
+                    if (v > compPeak) compPeak = v
+                    val x = cur % width
+                    val y = cur / width
+                    if (x < minX) minX = x
+                    if (x > maxX) maxX = x
+                    if (y < minY) minY = y
+                    if (y > maxY) maxY = y
+
+                    // 4-connected neighborhood
+                    if (x > 0) {
+                        val n = cur - 1
+                        if (labelsBuf[n] == 0 && heatmaps[offset + n] >= threshold) {
+                            labelsBuf[n] = label
+                            queueBuf[tail++] = n
+                        }
+                    }
+                    if (x + 1 < width) {
+                        val n = cur + 1
+                        if (labelsBuf[n] == 0 && heatmaps[offset + n] >= threshold) {
+                            labelsBuf[n] = label
+                            queueBuf[tail++] = n
+                        }
+                    }
+                    if (y > 0) {
+                        val n = cur - width
+                        if (labelsBuf[n] == 0 && heatmaps[offset + n] >= threshold) {
+                            labelsBuf[n] = label
+                            queueBuf[tail++] = n
+                        }
+                    }
+                    if (y + 1 < height) {
+                        val n = cur + width
+                        if (labelsBuf[n] == 0 && heatmaps[offset + n] >= threshold) {
+                            labelsBuf[n] = label
+                            queueBuf[tail++] = n
+                        }
+                    }
+                }
+
+                if (compEnergy > bestScore) {
+                    bestScore = compEnergy
+                    bestLabel = label
+                    bestPeak = compPeak
+                    bestMinX = minX
+                    bestMaxX = maxX
+                    bestMinY = minY
+                    bestMaxY = maxY
+                }
+            }
+
+            if (bestLabel == 0) return null
+
+            // Weighted sub-pixel centroid inside the peak core of the winning component.
+            val coreCut = max(threshold, bestPeak * 0.40f)
+            var sumW = 0f
+            var sumX = 0f
+            var sumY = 0f
+            for (y in bestMinY..bestMaxY) {
+                val row = y * width
+                for (x in bestMinX..bestMaxX) {
+                    val idx = row + x
+                    if (labelsBuf[idx] != bestLabel) continue
+                    val v = heatmaps[offset + idx]
+                    if (v < coreCut) continue
+                    val w = v - coreCut * 0.5f
+                    sumW += w
+                    sumX += w * x
+                    sumY += w * y
+                }
+            }
+            if (sumW <= 1e-6f) return null
+            val nx = ((sumX / sumW) + 0.5f) / width.toFloat()
+            val ny = ((sumY / sumW) + 0.5f) / height.toFloat()
+            rawPoints += PointF(nx.coerceIn(0f, 1f), ny.coerceIn(0f, 1f))
+            peaks[c] = bestPeak
+        }
+
+        // Canonicalize clockwise starting from top-left (min x + y).
+        val cx = rawPoints.sumOf { it.x.toDouble() }.toFloat() * 0.25f
+        val cy = rawPoints.sumOf { it.y.toDouble() }.toFloat() * 0.25f
+        val sorted = rawPoints.sortedBy { atan2(it.y - cy, it.x - cx) }
+        val start = sorted.indices.minBy { sorted[it].x + sorted[it].y }
+        val ordered = List(4) { sorted[(start + it) % 4] }
+
+        // Validate geometry in isotropic image coordinates (preserving true angles & side ratios).
+        val aspect = imageAspect.coerceIn(0.25f, 4.0f)
+        val minIso = min(aspect, 1f)
+        val minEdge = minIso * 0.055f
+        var signedAreaNorm = 0f
+        val lengths = FloatArray(4)
+        for (i in 0..3) {
+            val a = ordered[i]
+            val b = ordered[(i + 1) % 4]
+            val c = ordered[(i + 2) % 4]
+            signedAreaNorm += a.x * b.y - b.x * a.y
+            val abx = (b.x - a.x) * aspect
+            val aby = b.y - a.y
+            val bcx = (c.x - b.x) * aspect
+            val bcy = c.y - b.y
+            val cross = abx * bcy - aby * bcx
+            if (cross <= 0f) return null
+            val l1 = hypot(abx, aby)
+            val l2 = hypot(bcx, bcy)
+            if (l1 < minEdge || l2 < minEdge) return null
+            val cosAngle = (abx * bcx + aby * bcy) / (l1 * l2)
+            if (abs(cosAngle) > 0.72f) return null
+            lengths[i] = l1
+        }
+        val areaNorm = abs(signedAreaNorm) * 0.5f
+        if (areaNorm < 0.025f || areaNorm > 0.96f) return null
+        val sideRatio = (lengths[0] + lengths[2]) / (lengths[1] + lengths[3])
+        if (max(sideRatio, 1f / sideRatio) > 2.65f) return null
+        if (lengths[0] / lengths[2] !in 0.40f..2.50f || lengths[1] / lengths[3] !in 0.40f..2.50f) return null
+
+        val minConf = peaks.min()
+        val meanConf = (peaks[0] + peaks[1] + peaks[2] + peaks[3]) * 0.25f
+        return NeuralQuad(Quad(ordered), minConf, meanConf)
+    }
+}

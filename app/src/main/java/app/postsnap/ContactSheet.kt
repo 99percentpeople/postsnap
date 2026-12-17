@@ -457,6 +457,8 @@ internal fun AddSocialAccountSheet(
 internal enum class PickTarget(val title: String, val contactType: ContactType? = null) {
     TITLE("Title"),
     NAME("Name"),
+    ROLE("Job title"),
+    DEPARTMENT("Department"),
     COMPANY("Organization"),
     ADDRESS("Address", ContactType.ADDRESS),
     PHONE("Phone", ContactType.PHONE),
@@ -609,6 +611,8 @@ internal fun QuickTextPickerSheet(
             PickTarget.NAME -> buildList {
                 if (suggestedName.isNotBlank()) add(Suggestion(ContactMethod(ContactType.OTHER, suggestedName), "Detected"))
             }
+            PickTarget.ROLE -> options.roles.map { Suggestion(ContactMethod(ContactType.OTHER, it), "Detected") }
+            PickTarget.DEPARTMENT -> options.departments.map { Suggestion(ContactMethod(ContactType.OTHER, it), "Detected") }
             PickTarget.COMPANY -> options.companies.map { Suggestion(ContactMethod(ContactType.OTHER, it), "Detected") }
             PickTarget.OTHER -> buildList {
                 val exactPlatform = options.suggestions.filter {
@@ -873,17 +877,8 @@ internal fun QuickTextPickerSheet(
                                     ) {
                                         Row(
                                             Modifier.padding(horizontal = 12.dp, vertical = 9.dp),
-                                            verticalAlignment = Alignment.CenterVertically,
-                                            horizontalArrangement = Arrangement.spacedBy(6.dp)
+                                            verticalAlignment = Alignment.CenterVertically
                                         ) {
-                                            if (isSelected) {
-                                                Icon(
-                                                    Icons.Default.Check,
-                                                    null,
-                                                    Modifier.size(16.dp),
-                                                    tint = MaterialTheme.colorScheme.primary
-                                                )
-                                            }
                                             Text(
                                                 item.method.value,
                                                 style = MaterialTheme.typography.bodyMedium,
@@ -970,21 +965,11 @@ internal fun QuickTextPickerSheet(
                                                             .clickable { toggleToken(lineIdx, tokIdx) }
                                                             .heightIn(min = 32.dp)
                                                             .padding(horizontal = 9.dp, vertical = 4.dp),
-                                                        verticalAlignment = Alignment.CenterVertically,
-                                                        horizontalArrangement = Arrangement.spacedBy(4.dp)
+                                                        verticalAlignment = Alignment.CenterVertically
                                                     ) {
-                                                        if (isPicked) {
-                                                            Icon(
-                                                                Icons.Default.Check,
-                                                                null,
-                                                                Modifier.size(13.dp),
-                                                                tint = MaterialTheme.colorScheme.primary
-                                                            )
-                                                        }
                                                         Text(
                                                             token.text,
                                                             style = MaterialTheme.typography.bodyMedium,
-                                                            fontWeight = if (isPicked) FontWeight.Medium else FontWeight.Normal,
                                                             color = if (isPicked) MaterialTheme.colorScheme.onPrimaryContainer
                                                             else MaterialTheme.colorScheme.onSurface
                                                         )

@@ -2,6 +2,18 @@ package app.postsnap
 
 import kotlin.math.*
 
+// Unit downward gravity vector expressed in the coordinate frame of the image being cropped:
+// +x = right, +y = down, +z = forward along the rear camera optical axis.
+// When shooting straight down at a horizontal table, gravity ≈ (0, 0, +1).
+data class Gravity3D(val x: Double, val y: Double, val z: Double) {
+    fun rotatedForRawBuffer(rotationDegrees: Int): Gravity3D = when (rotationDegrees) {
+        90 -> Gravity3D(y, -x, z)
+        180 -> Gravity3D(-x, -y, z)
+        270 -> Gravity3D(-y, x, z)
+        else -> this
+    }
+}
+
 // A centred stream crops the sensor along the axis that doesn't fit.
 // Pixel focal length scales with the stream, including after a 90-degree rotation.
 // When hardware LENS_INTRINSIC_CALIBRATION + SCALER_CROP_REGION are available,
@@ -11,7 +23,8 @@ data class CameraOptics(
     val focalMm: Double,
     val widthMm: Double,
     val heightMm: Double,
-    val calibratedFocalRatio: Double? = null
+    val calibratedFocalRatio: Double? = null,
+    val gravity: Gravity3D? = null
 ) {
     fun pixels(w: Int, h: Int): Double {
         val ratio = calibratedFocalRatio
@@ -32,6 +45,12 @@ internal object CardGeometry {
         fun length() = hypot(x, y)
     }
 
+    private data class Vec3(val x: Double, val y: Double, val z: Double) {
+        operator fun minus(b: Vec3) = Vec3(x - b.x, y - b.y, z - b.z)
+        fun dot(b: Vec3) = x * b.x + y * b.y + z * b.z
+        fun length() = sqrt(x * x + y * y + z * z)
+    }
+
     fun size(
         quad: Quad,
         width: Int,
@@ -46,17 +65,124 @@ internal object CardGeometry {
         val left = (d - a).length()
         val right = (c - b).length()
         val fallback = sqrt((top * bottom) / (left * right).coerceAtLeast(1e-6))
+        val focalPx = optics?.pixels(width, height)
+        val longSide = max(width, height)
         val ratio = if (forcedRatio != null && forcedRatio > 0.1) {
             if (fallback >= 1.0) max(forcedRatio, 1.0 / forcedRatio)
             else min(forcedRatio, 1.0 / forcedRatio)
         } else {
-            rectify(a, b, c, d, optics?.pixels(width, height), max(width, height), fallback) ?: fallback
+            rectifyWithGravity(a, b, c, d, focalPx, longSide, fallback, optics?.gravity)
+                ?: rectify(a, b, c, d, focalPx, longSide, fallback)
+                ?: fallback
         }
 
         // Preserve detail on the nearer edges, then cap both dimensions together.
         val fullWidth = max(max(top, bottom), max(left, right) * ratio)
         val w = min(fullWidth, limit * min(1.0, ratio))
         return w.roundToInt().coerceAtLeast(2) to (w / ratio).roundToInt().coerceAtLeast(2)
+    }
+
+    // Project the four image corners onto the horizontal table plane defined by the device IMU's
+    // downward gravity vector. Self-validates 3D parallelism & corner orthogonality so cards held
+    // on vertical walls, easels, or tilted hands automatically fall back to monocular rectification.
+    private fun rectifyWithGravity(
+        a: Vec,
+        b: Vec,
+        c: Vec,
+        d: Vec,
+        focal: Double?,
+        longSide: Int,
+        fallback: Double,
+        gravity: Gravity3D?
+    ): Double? {
+        if (gravity == null || focal == null) return null
+        if (focal / longSide !in 0.25..6.5) return null
+        val gNorm = sqrt(gravity.x * gravity.x + gravity.y * gravity.y + gravity.z * gravity.z)
+        if (gNorm !in 0.85..1.15) return null
+        val nx = gravity.x / gNorm
+        val ny = gravity.y / gNorm
+        val nz = gravity.z / gNorm
+        // Require camera pointing downward toward a roughly horizontal surface (within ~65° of nadir).
+        if (nz < 0.42) return null
+
+        // If visual perspective cleanly determines the card's 3D surface normal, verify it agrees with
+        // the horizontal table normal (within ~15°) so slanted / hand-held cards fall back to rectify().
+        visualNormal(a, b, c, d, focal)?.let { vn ->
+            val align = vn.x * nx + vn.y * ny + vn.z * nz
+            if (align < 0.965) return null
+        }
+
+        fun backProject(p: Vec): Vec3? {
+            val rx = p.x / focal
+            val ry = p.y / focal
+            val denom = nx * rx + ny * ry + nz
+            if (denom <= 0.18) return null
+            val inv = 1.0 / denom
+            return Vec3(rx * inv, ry * inv, inv)
+        }
+
+        val p0 = backProject(a) ?: return null
+        val p1 = backProject(b) ?: return null
+        val p2 = backProject(c) ?: return null
+        val p3 = backProject(d) ?: return null
+
+        val topV = p1 - p0
+        val botV = p2 - p3
+        val leftV = p3 - p0
+        val rightV = p2 - p1
+
+        val wTop = topV.length()
+        val wBot = botV.length()
+        val hLeft = leftV.length()
+        val hRight = rightV.length()
+        if (min(min(wTop, wBot), min(hLeft, hRight)) < 1e-4) return null
+
+        // Verify the projected 3D quad is genuinely rectangular on the horizontal plane.
+        if (wTop / wBot !in 0.93..1.075 || hLeft / hRight !in 0.93..1.075) return null
+        val cos0 = abs(topV.dot(leftV)) / (wTop * hLeft)
+        val cos1 = abs(topV.dot(rightV)) / (wTop * hRight)
+        val cos2 = abs(botV.dot(rightV)) / (wBot * hRight)
+        val cos3 = abs(botV.dot(leftV)) / (wBot * hLeft)
+        val maxCos = max(max(cos0, cos1), max(cos2, cos3))
+        val meanCos = (cos0 + cos1 + cos2 + cos3) * 0.25
+        if (maxCos > 0.10 || meanCos > 0.07) return null
+
+        val ratio3D = sqrt((wTop * wBot) / (hLeft * hRight))
+        if (ratio3D !in 0.30..3.33) return null
+        val rel = ratio3D / fallback
+        if (rel !in 0.55..1.82) return null
+        return ratio3D
+    }
+
+    // Recover unit surface normal (facing away from camera, nz >= 0) from monocular homography
+    // only when perspective skew is strong and corner orthogonality is cleanly satisfied.
+    private fun visualNormal(a: Vec, b: Vec, c: Vec, d: Vec, focal: Double): Vec3? {
+        val bc = b - c
+        val dc = d - c
+        val delta = (a - b) - (d - c)
+        val det = bc.cross(dc)
+        if (abs(det) < 1e-6) return null
+        val g = delta.cross(dc) / det
+        val h = bc.cross(delta) / det
+        if (1 + g <= 0.05 || 1 + h <= 0.05 || 1 + g + h <= 0.05) return null
+        if (max(abs(g), abs(h)) < 0.035) return null
+        val u = b * (1 + g) - a
+        val v = d * (1 + h) - a
+        val f2 = focal * focal
+        val wLen = sqrt(u.dot(u) + f2 * g * g)
+        val hLen = sqrt(v.dot(v) + f2 * h * h)
+        if (wLen < 1e-3 || hLen < 1e-3) return null
+        val orthoErr = abs(u.dot(v) + f2 * g * h) / (wLen * hLen)
+        if (orthoErr > 0.055) return null
+        val ux = u.x; val uy = u.y; val uz = focal * g
+        val vx = v.x; val vy = v.y; val vz = focal * h
+        var nx = uy * vz - uz * vy
+        var ny = uz * vx - ux * vz
+        var nz = ux * vy - uy * vx
+        val nLen = sqrt(nx * nx + ny * ny + nz * nz)
+        if (nLen < 1e-6) return null
+        if (nz < 0.0) { nx = -nx; ny = -ny; nz = -nz }
+        return Vec3(nx / nLen, ny / nLen, nz / nLen)
     }
 
     // Solve the homography from the unit square to the four observed corners.

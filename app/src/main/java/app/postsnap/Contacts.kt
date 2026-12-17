@@ -34,7 +34,12 @@ private val labeledSocial = Regex("""(?i)^(instagram|ig|ins|twitter|x|youtube|yt
 private val phone = Regex("""(?<!\d)\+?\(?\d(?:[ \u00a0().-]*\d){6,14}(?![ ().-]*\d)""")
 private val date = Regex("""(?:\d{4}[-. ]\d{1,2}[-. ]\d{1,2}|\d{1,2}[-. ]\d{1,2}[-. ]\d{4})""")
 private val labeledName = Regex("""(?i)^(?:name|from|sender|姓名|寄件人|寄信人|差出人|이름|성명)\s*[:：]\s*(.{2,48})$""")
+private val labeledRole = Regex("""(?i)^(?:role|position|job(?:\s*title)?|title|职位|職位|职务|職務|职称|職稱|头衔|頭銜|役職|직책|직함)\s*[:：]\s*(.{2,56})$""")
+private val labeledDepartment = Regex("""(?i)^(?:dept\.?|department|division|team|部门|部門|事业部|事業部|科室|部署|부서)\s*[:：]\s*(.{2,56})$""")
 private val labeledCompany = Regex("""(?i)^(?:company|org(?:anization)?|studio|shop|gallery|museum|公司|机构|機構|单位|單位|工作室)\s*[:：]\s*(.{2,64})$""")
+private val roleTitleKeyword = Regex(
+    """(?i)(?:\b(?:ceo|cto|cfo|coo|cmo|vp|president|founder|co-founder|director|manager|engineer|designer|architect|consultant|partner|professor|curator|illustrator|photographer|artist|editor|producer|lead|head\s+of)\b|经理|經理|总监|總監|主管|主任|总裁|總裁|创始人|創始人|合伙人|合夥人|工程师|工程師|设计师|設計師|顾问|顧問|教授|院长|院長|部长|部長|处长|處長|策展人|插画师|插畫師|摄影师|攝影師|代表董事|代表取締役)"""
+)
 private val bilingualName = Regex("""^([\u3400-\u9fff]{2,4})\s+([A-Z][A-Za-z'-]+(?:\s+[A-Z][A-Za-z'-]+){1,3})$""")
 private val fixAt = Regex("""\s*@\s*""")
 private val fixDot = Regex("""\s*\.\s*(?=[A-Za-z])""")
@@ -230,7 +235,7 @@ private val shortLabelPrefix = Regex("""^(?:[A-Za-z]{2,12}|[\u3400-\u9fff]{2,5})
 private val inlineDelimiter = Regex("""(?:\s+/\s+|\s*[|·•、;；,，]\s*|\s{2,})""")
 private val inlineLeadingLabel = Regex("""^((?:[A-Za-z]{2,12}|[\u3400-\u9fff]{2,5})\s*[:：])\s*(.+)$""")
 private val pickKeywordPrefix = Regex(
-    """^(?i)(tel|phone|mob(?:ile)?|cell|fax|email|e-mail|mail|web(?:site)?|url|wechat|weixin|whatsapp|telegram|tg|instagram|ig|ins|twitter|youtube|yt|line|linkedin|github|threads|xiaohongshu|red|bilibili|douyin|qq|name|from|sender|address|company|studio|微信号|微信號|微信|微訊|电话|電話|手机|手機|邮箱|郵箱|网址|網址|地址|姓名|公司|工作室|小红书|小紅書|抖音|b站)(?:(?:\s*[:：]\s*)|\s+)(.+)$"""
+    """^(?i)(tel|phone|mob(?:ile)?|cell|fax|email|e-mail|mail|web(?:site)?|url|wechat|weixin|whatsapp|telegram|tg|instagram|ig|ins|twitter|youtube|yt|line|linkedin|github|threads|xiaohongshu|red|bilibili|douyin|qq|name|from|sender|role|position|title|dept\.?|department|address|company|studio|微信号|微信號|微信|微訊|电话|電話|手机|手機|邮箱|郵箱|网址|網址|地址|姓名|职位|職位|职务|職務|部门|部門|公司|工作室|小红书|小紅書|抖音|b站)(?:(?:\s*[:：]\s*)|\s+)(.+)$"""
 )
 private val atHandle = Regex("""(?<![A-Za-z0-9._%+-])@[A-Za-z0-9._-]{2,32}\b""")
 private val pickSplit = Regex("""(?:\s*[/|·•、;；,，]\s*|\s+)""")
@@ -357,6 +362,8 @@ fun textSegments(line: String): List<String> {
     val labeled = labeledField.matchEntire(normalized)?.groupValues?.get(2)?.trim()
         ?: labeledSocial.matchEntire(normalized)?.groupValues?.get(2)?.trim()
         ?: labeledName.matchEntire(normalized)?.groupValues?.get(1)?.trim()
+        ?: labeledRole.matchEntire(normalized)?.groupValues?.get(1)?.trim()
+        ?: labeledDepartment.matchEntire(normalized)?.groupValues?.get(1)?.trim()
         ?: labeledCompany.matchEntire(normalized)?.groupValues?.get(1)?.trim()
     if (!labeled.isNullOrBlank() && labeled != trimmed) result += labeled
     val source = labeled ?: trimmed
@@ -378,6 +385,22 @@ internal class ContactOptions(front: String, back: String) {
         }
     }.distinctBy { it.text }
     val names = lines.map { contactDraft(it.text).name.ifEmpty { it.text } }.distinct()
+    val roles = lines.mapNotNull { line ->
+        val normalized = Normalizer.normalize(line.text, Normalizer.Form.NFKC).trim()
+        labeledRole.matchEntire(normalized)?.groupValues?.get(1)?.trim()?.takeIf(String::isNotEmpty)
+            ?: normalized.takeIf {
+                line.methods.isEmpty() &&
+                    it.length in 2..48 &&
+                    labeledName.matchEntire(it) == null &&
+                    labeledDepartment.matchEntire(it) == null &&
+                    labeledCompany.matchEntire(it) == null &&
+                    roleTitleKeyword.containsMatchIn(it)
+            }
+    }.distinct()
+    val departments = lines.mapNotNull { line ->
+        val normalized = Normalizer.normalize(line.text, Normalizer.Form.NFKC).trim()
+        labeledDepartment.matchEntire(normalized)?.groupValues?.get(1)?.trim()?.takeIf(String::isNotEmpty)
+    }.distinct()
     val companies = lines.mapNotNull { line ->
         val normalized = Normalizer.normalize(line.text, Normalizer.Form.NFKC)
         labeledCompany.matchEntire(normalized)?.groupValues?.get(1)?.trim()

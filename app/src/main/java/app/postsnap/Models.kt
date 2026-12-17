@@ -30,14 +30,16 @@ data class Card(
     val tags: List<String> = emptyList(),
     val company: String = "",
     val notes: String = "",
-    val isNew: Boolean = false
+    val isNew: Boolean = false,
+    val role: String = "",
+    val department: String = ""
 ) {
     val contact get() = methods.joinToString("\n") { it.value }
     val autoLabel get() = front.text.lineSequence().firstOrNull { it.isNotBlank() }?.take(54) ?: "Postcard #$id"
     val label get() = title.ifBlank { autoLabel }
     val searchable by lazy {
         normalize(listOf(
-            label, title, name, company,
+            label, title, name, role, department, company,
             methods.joinToString("\n") { "${it.platform} ${it.value}" },
             notes, front.text, back?.text.orEmpty(), tags.joinToString(" ")
         ).joinToString("\n"))

@@ -162,9 +162,22 @@ private class FrameFeatures(
 
     // Refine each of the 4 sides via 1D perpendicular gradient peaks + sub-pixel parabolic fit + RANSAC line fit,
     // then re-intersect the 4 refined lines to lock corners to sub-pixel precision.
-    fun refineQuad(quad: Quad): Quad {
+    // For neural DocAligner quads, search a slightly wider narrow band (±11px at ≤768px) with stricter per-edge
+    // inlier requirements so clean edges snap to sub-pixel precision while occluded/low-contrast edges stay
+    // locked to the neural prediction.
+    fun refineQuad(quad: Quad, isNeural: Boolean = false): Quad {
         val baseScore = scoreQuad(quad)
         val pts = quad.points.map { PointF(it.x * w, it.y * h) }
+        val numSamples = if (isNeural) 28 else 24
+        val radius = if (isNeural) 11 else 7
+        val minPeak = if (isNeural) 8.0f else 6.5f
+        val minValidCount = if (isNeural) 10 else 8
+        val maxSlope = if (isNeural) 14f else 11f
+        val maxIntercept = if (isNeural) 10.5f else 6.5f
+        val minInlierFloor = if (isNeural) 9 else 7
+        val minInlierFrac = if (isNeural) 0.52f else 0.45f
+        val maxCornerShift = if (isNeural) 0.032f else 0.045f
+
         val lines = Array(4) { i ->
             val p0 = pts[i]
             val p1 = pts[(i + 1) % 4]
@@ -177,8 +190,6 @@ private class FrameFeatures(
             val ny = -ux
             val fallbackLine = Line2D((p0.x + p1.x) * 0.5f, (p0.y + p1.y) * 0.5f, ux, uy)
 
-            val numSamples = 24
-            val radius = 7
             val respBuf = FloatArray(radius * 2 + 1)
             val peaksT = FloatArray(numSamples)
             val peaksD = FloatArray(numSamples)
@@ -202,7 +213,7 @@ private class FrameFeatures(
                         bestIdx = k + radius
                     }
                 }
-                if (bestIdx < 0 || bestVal < 6.5f) continue
+                if (bestIdx < 0 || bestVal < minPeak) continue
                 var subOffset = (bestIdx - radius).toFloat()
                 if (bestIdx in 1 until (respBuf.size - 1)) {
                     val rPrev = respBuf[bestIdx - 1]
@@ -219,9 +230,9 @@ private class FrameFeatures(
                 count++
             }
 
-            if (count < 8) return@Array fallbackLine
+            if (count < minValidCount) return@Array fallbackLine
             val sortedR = peaksR.copyOf(count).also { it.sort() }
-            val threshold = max(6.5f, sortedR[count / 2] * 0.30f)
+            val threshold = max(minPeak, sortedR[count / 2] * 0.30f)
             val vt = FloatArray(count)
             val vd = FloatArray(count)
             var vc = 0
@@ -232,7 +243,7 @@ private class FrameFeatures(
                     vc++
                 }
             }
-            if (vc < 8) return@Array fallbackLine
+            if (vc < minValidCount) return@Array fallbackLine
 
             // Deterministic 1D RANSAC for d(t) = slope * t + intercept
             var bestInliers = 0
@@ -244,7 +255,7 @@ private class FrameFeatures(
                     val dt = vt[b] - vt[a]
                     if (abs(dt) < 0.22f) continue
                     val sl = (vd[b] - vd[a]) / dt
-                    if (abs(sl) > 12f) continue
+                    if (abs(sl) > maxSlope + 1f) continue
                     val ic = vd[a] - sl * vt[a]
                     var inliers = 0
                     for (k in 0 until vc) {
@@ -257,7 +268,7 @@ private class FrameFeatures(
                     }
                 }
             }
-            if (bestInliers < max(7, (vc * 0.45f).toInt())) return@Array fallbackLine
+            if (bestInliers < max(minInlierFloor, (vc * minInlierFrac).toInt())) return@Array fallbackLine
 
             // Least-squares refit over RANSAC inliers
             var sumT = 0f; var sumD = 0f; var sumTT = 0f; var sumTD = 0f; var nIn = 0
@@ -272,7 +283,7 @@ private class FrameFeatures(
             if (nIn < 6 || abs(denom) < 1e-5f) return@Array fallbackLine
             val slope = (nIn * sumTD - sumT * sumD) / denom
             val intercept = (sumD - slope * sumT) / nIn
-            if (abs(intercept) > 6.5f || abs(slope) > 11f) return@Array fallbackLine
+            if (abs(intercept) > maxIntercept || abs(slope) > maxSlope) return@Array fallbackLine
 
             val midX = (p0.x + p1.x) * 0.5f + nx * intercept
             val midY = (p0.y + p1.y) * 0.5f + ny * intercept
@@ -287,15 +298,21 @@ private class FrameFeatures(
         val c2 = lines[1].intersect(lines[2]) ?: return quad
         val c3 = lines[2].intersect(lines[3]) ?: return quad
         val refinedPx = listOf(c0, c1, c2, c3)
-        if (refinedPx.any { it.x < 1f || it.x > w - 1f || it.y < 1f || it.y > h - 1f }) return quad
+        val margin = if (isNeural) 0.5f else 1f
+        if (refinedPx.any { it.x < margin || it.x > w - margin || it.y < margin || it.y > h - margin }) return quad
 
         val refinedNorm = refinedPx.map { PointF(it.x / w, it.y / h) }
         if (!isValidConvexQuad(refinedNorm)) return quad
         for (i in 0..3) {
-            if (refinedNorm[i].distance(quad.points[i]) > 0.045f) return quad
+            if (refinedNorm[i].distance(quad.points[i]) > maxCornerShift) return quad
         }
         val refined = Quad(refinedNorm)
-        return if (scoreQuad(refined) >= baseScore * 0.88f) refined else quad
+        val newScore = scoreQuad(refined)
+        return if (isNeural) {
+            if (baseScore < 0.05f || newScore >= baseScore * 0.90f) refined else quad
+        } else {
+            if (newScore >= baseScore * 0.88f) refined else quad
+        }
     }
 }
 
@@ -465,10 +482,11 @@ object Vision {
         val (width, height) = CardGeometry.size(quad, source.cols(), source.rows(), maxSize, optics, forcedRatio)
         val w = width.toDouble()
         val h = height.toDouble()
+        val interp = if (maxSize > 256) Imgproc.INTER_CUBIC else Imgproc.INTER_LINEAR
         MatOfPoint2f(*p.toTypedArray()).using { src ->
             MatOfPoint2f(Point(), Point(w - 1, 0.0), Point(w - 1, h - 1), Point(0.0, h - 1)).using { dst ->
                 Imgproc.getPerspectiveTransform(src, dst).using {
-                    Imgproc.warpPerspective(source, output, it, Size(w, h))
+                    Imgproc.warpPerspective(source, output, it, Size(w, h), interp)
                 }
             }
         }
@@ -543,26 +561,79 @@ object Vision {
             it.crop
         }
 
+    private fun refineQuadOnUpright(upright: Mat, quad: Quad): Quad = Mat().using { small ->
+        val scale = min(1.0, 768.0 / max(upright.rows(), upright.cols()))
+        Imgproc.resize(upright, small, Size(), scale, scale, Imgproc.INTER_AREA)
+        Mat().using { rgb ->
+            Mat().using { lab ->
+                Imgproc.cvtColor(small, rgb, Imgproc.COLOR_RGBA2RGB)
+                Imgproc.cvtColor(rgb, lab, Imgproc.COLOR_RGB2Lab)
+                val channels = mutableListOf<Mat>()
+                Core.split(lab, channels)
+                try {
+                    val w = channels[0].cols()
+                    val h = channels[0].rows()
+                    val nPx = w * h
+                    val features = FrameFeatures(
+                        w,
+                        h,
+                        ByteArray(nPx).also { channels[0].get(0, 0, it) },
+                        ByteArray(nPx).also { channels[1].get(0, 0, it) },
+                        ByteArray(nPx).also { channels[2].get(0, 0, it) }
+                    )
+                    features.refineQuad(quad, isNeural = true)
+                } finally {
+                    channels.forEach { it.release() }
+                }
+            }
+        }
+    }
+
+    private fun rotateUprightMat(src: Mat, rotation: Int, dst: Mat) {
+        when (rotation) {
+            90 -> Core.rotate(src, dst, Core.ROTATE_90_CLOCKWISE)
+            180 -> Core.rotate(src, dst, Core.ROTATE_180)
+            270 -> Core.rotate(src, dst, Core.ROTATE_90_COUNTERCLOCKWISE)
+            else -> src.copyTo(dst)
+        }
+    }
+
     fun selectedCapture(raw: Mat, rotation: Int, target: Target, optics: CameraOptics? = null): CapturedCard? = Mat().using { scaled ->
+        val tStart = SystemClock.elapsedRealtime()
         val factor = min(1.0, 1440.0 / max(raw.cols(), raw.rows()))
         Imgproc.resize(raw, scaled, Size(), factor, factor, Imgproc.INTER_AREA)
         Mat().using { upright ->
-            when (rotation) {
-                90 -> Core.rotate(scaled, upright, Core.ROTATE_90_CLOCKWISE)
-                180 -> Core.rotate(scaled, upright, Core.ROTATE_180)
-                270 -> Core.rotate(scaled, upright, Core.ROTATE_90_COUNTERCLOCKWISE)
-                else -> scaled.copyTo(upright)
+            rotateUprightMat(scaled, rotation, upright)
+            val original = target.detection.quad
+            fun matchesTarget(q: Quad, sig: Signature, maxDist: Int = 26): Boolean =
+                q.overlaps(original) > .55f &&
+                    abs(q.cx - original.cx) < .10f && abs(q.cy - original.cy) < .10f &&
+                    (q.right - q.left) / (original.right - original.left).coerceAtLeast(1e-4f) in .74f..1.34f &&
+                    (q.bottom - q.top) / (original.bottom - original.top).coerceAtLeast(1e-4f) in .74f..1.34f &&
+                    target.signature.sameTrack(sig, maxDistance = maxDist)
+
+            fun quadSignature(q: Quad): Signature = Mat().using { patch ->
+                warp(upright, q, patch, 120)
+                signature(patch)
             }
-            val match = detect(upright).singleOrNull { candidate ->
-                val q = candidate.quad
-                val original = target.detection.quad
-                q.overlaps(original) > .60f &&
-                    abs(q.cx - original.cx) < .085f && abs(q.cy - original.cy) < .085f &&
-                    (q.right - q.left) / (original.right - original.left) in .78f..1.28f &&
-                    (q.bottom - q.top) / (original.bottom - original.top) in .78f..1.28f &&
-                    target.signature.sameTrack(candidate.signature)
-            } ?: return null
-            val points = match.quad.points.map { p ->
+
+            // Fast path 1: DocAligner + narrow-band Lab refinement (~45ms instead of ~115ms full classical sweep).
+            val fastNeural = DocAligner.detect(upright)?.let { n ->
+                val refined = refineQuadOnUpright(upright, n.quad)
+                refined.takeIf { matchesTarget(it, quadSignature(it)) }
+            }
+            // Fast path 2: direct Lab edge lock around tracked quad (~5ms; handles 2nd card in multi-card scenes).
+            val matchedQuad = fastNeural ?: run {
+                val refined = refineQuadOnUpright(upright, original)
+                refined.takeIf { target.signature.sameTrack(quadSignature(it), maxDistance = 26) }
+            } ?: detect(upright)
+                .filter { matchesTarget(it.quad, it.signature) }
+                .maxByOrNull { it.quad.overlaps(original) }
+                ?.quad
+                ?: return null
+
+            val tLocate = SystemClock.elapsedRealtime() - tStart
+            val points = matchedQuad.points.map { p ->
                 when (rotation) {
                     90 -> PointF(p.y, 1 - p.x)
                     180 -> PointF(1 - p.x, 1 - p.y)
@@ -570,11 +641,29 @@ object Vision {
                     else -> p
                 }
             }
-            val cropped = crop(raw, Quad(points), 3840, optics)
-            val source = Bitmap.createBitmap(upright.cols(), upright.rows(), Bitmap.Config.ARGB_8888).also {
-                Utils.matToBitmap(upright, it)
+            val rawOptics = optics?.let { o ->
+                o.gravity?.let { g -> o.copy(gravity = g.rotatedForRawBuffer(rotation)) } ?: o
             }
-            CapturedCard(cropped, source, match.quad)
+            val cropped = crop(raw, Quad(points), 4096, rawOptics)
+            // Keep high-resolution upright source (up to 3840px) so manual re-cropping in CropEditor keeps HD detail.
+            val source = Mat().using { srcScaled ->
+                val srcFactor = min(1.0, 3840.0 / max(raw.cols(), raw.rows()))
+                val base = if (srcFactor < 0.999) {
+                    Imgproc.resize(raw, srcScaled, Size(), srcFactor, srcFactor, Imgproc.INTER_AREA)
+                    srcScaled
+                } else raw
+                Mat().using { fullUpright ->
+                    rotateUprightMat(base, rotation, fullUpright)
+                    Bitmap.createBitmap(fullUpright.cols(), fullUpright.rows(), Bitmap.Config.ARGB_8888).also {
+                        Utils.matToBitmap(fullUpright, it)
+                    }
+                }
+            }
+            android.util.Log.i(
+                "PostSnapCamera",
+                "HD capture raw=${raw.cols()}x${raw.rows()} -> crop=${cropped.width}x${cropped.height} locate=${tLocate}ms total=${SystemClock.elapsedRealtime() - tStart}ms"
+            )
+            CapturedCard(cropped, source, matchedQuad)
         }
     }
 
@@ -626,13 +715,23 @@ object Vision {
                         }
                     }
 
-                    // 1. Generate diverse multi-channel + perspective line-intersection candidates.
+                    // 1. Primary neural corner localization (DocAligner LCNet100) + narrow-band Lab sub-pixel lock.
+                    val neural = DocAligner.detect(small)
+
+                    // 2. Diverse multi-channel + perspective line-intersection candidates (multi-card + fallback).
                     val rawCandidates = findCandidates(labL, labA, labB)
 
-                    // 2. Score every candidate by physical edge alignment & Lab inside/outside contrast.
-                    //    During NMS: same-scale duplicates compete strictly by quality score (killing halos),
-                    //    while a valid outer postcard enclosing an inner printed photo/stamp supersedes the inner box.
-                    data class ScoredQuad(val score: Float, val quad: Quad, val area: Float)
+                    // 3. Fuse neural primary detection with classical proposals:
+                    //    - Strong DocAligner quad leads immediately and snaps edges onto crisp Lab paper borders.
+                    //    - Classical proposals that don't overlap the neural card still survive for multi-card scenes.
+                    //    - Same-scale classical duplicates compete strictly by edge/color quality score.
+                    data class ScoredQuad(
+                        val score: Float,
+                        val quad: Quad,
+                        val area: Float,
+                        val refined: Boolean = false,
+                        val neuralMinConf: Float = 0f
+                    )
                     fun quadArea(q: Quad): Float {
                         var sum = 0f
                         for (i in 0..3) {
@@ -642,21 +741,43 @@ object Vision {
                         }
                         return abs(sum) * 0.5f
                     }
+
+                    val winners = mutableListOf<ScoredQuad>()
+                    if (neural != null) {
+                        val refinedNeural = features.refineQuad(neural.quad, isNeural = true)
+                        val physicalScore = features.scoreQuad(refinedNeural)
+                        val strongNeural = neural.minConfidence >= 0.34f && neural.meanConfidence >= 0.44f
+                        val corroboratedNeural = neural.minConfidence >= DocAligner.MIN_THRESHOLD && physicalScore >= 0.20f
+                        if (strongNeural || corroboratedNeural) {
+                            val fusedScore = max(physicalScore, 0.72f + neural.meanConfidence * 0.25f)
+                            winners += ScoredQuad(
+                                score = fusedScore,
+                                quad = refinedNeural,
+                                area = quadArea(refinedNeural),
+                                refined = true,
+                                neuralMinConf = neural.minConfidence
+                            )
+                        }
+                    }
+
                     val scored = rawCandidates
                         .map { q -> ScoredQuad(features.scoreQuad(q), q, quadArea(q)) }
                         .filter { it.score >= 0.24f }
                         .sortedByDescending { it.score }
-                    val winners = mutableListOf<ScoredQuad>()
                     for (cand in scored) {
-                        val overlapping = winners.filter { it.quad.overlaps(cand.quad) > 0.42f }
+                        val overlapping = winners.filter { wq ->
+                            val ov = max(wq.quad.overlaps(cand.quad), cand.quad.overlaps(wq.quad))
+                            ov > if (wq.neuralMinConf > 0f) 0.32f else 0.42f
+                        }
                         if (overlapping.isEmpty()) {
                             if (winners.size < 8) winners += cand
                         } else {
                             // If every overlapping winner is an inner graphic nested inside this valid outer card, replace them!
                             val enclosesAll = overlapping.all { inner ->
-                                cand.area > inner.area * 1.35f &&
-                                    inner.quad.overlaps(cand.quad) >= 0.78f &&
-                                    cand.score >= 0.38f &&
+                                if (inner.neuralMinConf >= 0.55f) false
+                                else cand.area > inner.area * 1.40f &&
+                                    inner.quad.overlaps(cand.quad) >= 0.80f &&
+                                    cand.score >= (if (inner.neuralMinConf > 0f) 0.56f else 0.38f) &&
                                     cand.score >= inner.score * 0.68f
                             }
                             if (enclosesAll) {
@@ -666,8 +787,10 @@ object Vision {
                         }
                     }
 
-                    // 3. Sub-pixel edge line refinement locks corners onto exact paper boundaries.
-                    val refined = winners.sortedByDescending { it.score }.map { features.refineQuad(it.quad) }
+                    // 4. Sub-pixel edge line refinement locks remaining classical winners onto exact paper boundaries.
+                    val refined = winners.sortedByDescending { it.score }.map { wq ->
+                        if (wq.refined) wq.quad else features.refineQuad(wq.quad, isNeural = false)
+                    }
 
                     fun describe(quad: Quad): Detection = Mat().using { patch ->
                         warp(small, quad, patch, 120)
@@ -694,7 +817,11 @@ class FrameAnalyzer(
     private val publish: (Frame) -> Unit,
     private val failed: () -> Unit
 ) : ImageAnalysis.Analyzer {
-    @Volatile var optics: CameraOptics? = null
+    @Volatile private var baseOptics: CameraOptics? = null
+    @Volatile var gravity: Gravity3D? = null
+    var optics: CameraOptics?
+        get() = baseOptics?.let { base -> gravity?.let { g -> base.copy(gravity = g) } ?: base }
+        set(value) { baseOptics = value }
     private val motion = Motion()
     private val lock = Any()
     private var current = Frame()

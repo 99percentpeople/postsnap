@@ -205,7 +205,13 @@ class Album(application: Application, val shelf: Shelf) : AndroidViewModel(appli
         catch (e: CancellationException) { throw e }
         catch (_: Exception) { message("Couldn't save. Please try again.") }
     }
-    fun open(id: Long, back: Boolean = false) { selected = id; showBack = back }
+    fun open(id: Long, back: Boolean = false) {
+        selected = id
+        showBack = back
+        if (shelf.cards.value.any { it.id == id && it.isNew }) {
+            viewModelScope.launch { runCatching { shelf.clearNewMark(id) } }
+        }
+    }
     fun delete(card: Card, removed: () -> Unit = {}) {
         viewModelScope.launch {
             try {
@@ -296,6 +302,11 @@ internal fun PostSnap(album: Album = viewModel()) {
     Surface(Modifier.fillMaxSize(), color = background) {
         Box(Modifier.fillMaxSize()) {
             SharedTransitionLayout {
+                val zCounter = remember { floatArrayOf(0f) }
+                val activeRouteZ = remember(screen) {
+                    zCounter[0] += 2f
+                    zCounter[0]
+                }
                 val screenTransition = updateTransition(targetState = screen, label = "routeTransition")
                 val current = screenTransition.currentState
                 val target = screenTransition.targetState
@@ -311,66 +322,68 @@ internal fun PostSnap(album: Album = viewModel()) {
                     transitionSpec = {
                         val easing = FastOutSlowInEasing
                         when {
-                            // Card -> Detail: shared hero postcard expands cleanly while Library holds steady and fades
+                            // Card -> Detail: shared hero postcard expands cleanly while Detail fades in on top
                             initialState is Screen.Library && targetState is Screen.Detail -> {
-                                fadeIn(tween(240, easing = easing))
-                                    .togetherWith(fadeOut(tween(200)))
-                                    .apply { targetContentZIndex = 1f }
-                            }
-                            // Detail -> Library: shared hero postcard lands pixel-perfect back into its exact grid/list slot
-                            initialState is Screen.Detail && targetState is Screen.Library -> {
                                 fadeIn(tween(220, easing = easing))
                                     .togetherWith(fadeOut(tween(160)))
-                                    .apply { targetContentZIndex = 0f }
+                                    .apply { targetContentZIndex = activeRouteZ }
+                            }
+                            // Detail -> Library: Library enters on top so scrolling/tapping works immediately at t=0ms
+                            // without exiting Detail intercepting gestures while the shared hero spring settles.
+                            initialState is Screen.Detail && targetState is Screen.Library -> {
+                                fadeIn(tween(200, easing = easing))
+                                    .togetherWith(fadeOut(tween(150)))
+                                    .apply { targetContentZIndex = activeRouteZ }
                             }
                             // Library -> Scanner ("Open Scan"): Scan FAB expands smoothly into full-screen Scanner
                             initialState is Screen.Library && targetState is Screen.Scanner -> {
-                                fadeIn(tween(240, easing = easing))
-                                    .togetherWith(fadeOut(tween(200)))
-                                    .apply { targetContentZIndex = 2f }
+                                fadeIn(tween(220, easing = easing))
+                                    .togetherWith(fadeOut(tween(180)))
+                                    .apply { targetContentZIndex = activeRouteZ }
                             }
                             // Scanner -> Library ("Open Album"): Album glides smoothly up while Scanner recedes gently
                             initialState is Screen.Scanner && targetState is Screen.Library -> {
-                                (fadeIn(tween(240, easing = easing)) +
-                                    slideInVertically(tween(280, easing = easing)) { it / 12 })
-                                    .togetherWith(
-                                        fadeOut(tween(220)) +
-                                            scaleOut(tween(260, easing = easing), targetScale = 0.95f)
-                                    )
-                                    .apply { targetContentZIndex = 2f }
-                            }
-                            // Detail -> Scanner (Retake / Scan back)
-                            targetState is Screen.Scanner -> {
-                                (fadeIn(tween(240, easing = easing)) +
-                                    scaleIn(tween(280, easing = easing), initialScale = 0.94f))
-                                    .togetherWith(fadeOut(tween(190)))
-                                    .apply { targetContentZIndex = 2f }
-                            }
-                            // Scanner -> Detail (Open saved card / finish retake)
-                            initialState is Screen.Scanner -> {
-                                (fadeIn(tween(240, easing = easing)) +
-                                    slideInVertically(tween(270, easing = easing)) { it / 14 })
+                                (fadeIn(tween(220, easing = easing)) +
+                                    slideInVertically(tween(260, easing = easing)) { it / 12 })
                                     .togetherWith(
                                         fadeOut(tween(200)) +
                                             scaleOut(tween(240, easing = easing), targetScale = 0.95f)
                                     )
-                                    .apply { targetContentZIndex = 2f }
+                                    .apply { targetContentZIndex = activeRouteZ }
+                            }
+                            // Detail -> Scanner (Retake / Scan back)
+                            targetState is Screen.Scanner -> {
+                                (fadeIn(tween(220, easing = easing)) +
+                                    scaleIn(tween(260, easing = easing), initialScale = 0.94f))
+                                    .togetherWith(fadeOut(tween(180)))
+                                    .apply { targetContentZIndex = activeRouteZ }
+                            }
+                            // Scanner -> Detail (Open saved card / finish retake)
+                            initialState is Screen.Scanner -> {
+                                (fadeIn(tween(220, easing = easing)) +
+                                    slideInVertically(tween(250, easing = easing)) { it / 14 })
+                                    .togetherWith(
+                                        fadeOut(tween(180)) +
+                                            scaleOut(tween(220, easing = easing), targetScale = 0.95f)
+                                    )
+                                    .apply { targetContentZIndex = activeRouteZ }
                             }
                             // Library -> Settings: clean horizontal slide-in
                             initialState is Screen.Library && targetState is Screen.Settings -> {
-                                (slideInHorizontally(tween(260, easing = easing)) { it / 5 } + fadeIn(tween(220)))
-                                    .togetherWith(fadeOut(tween(180)))
-                                    .apply { targetContentZIndex = 1f }
+                                (slideInHorizontally(tween(240, easing = easing)) { it / 5 } + fadeIn(tween(200)))
+                                    .togetherWith(fadeOut(tween(170)))
+                                    .apply { targetContentZIndex = activeRouteZ }
                             }
                             // Settings -> Library: clean horizontal slide-out back to Library
                             initialState is Screen.Settings && targetState is Screen.Library -> {
-                                fadeIn(tween(220))
+                                fadeIn(tween(200))
                                     .togetherWith(
-                                        slideOutHorizontally(tween(230, easing = easing)) { it / 5 } + fadeOut(tween(180))
+                                        slideOutHorizontally(tween(200, easing = easing)) { it / 5 } + fadeOut(tween(160))
                                     )
-                                    .apply { targetContentZIndex = 0f }
+                                    .apply { targetContentZIndex = activeRouteZ - 3f }
                             }
-                            else -> fadeIn(tween(200)) togetherWith fadeOut(tween(160))
+                            else -> (fadeIn(tween(200)) togetherWith fadeOut(tween(160)))
+                                .apply { targetContentZIndex = activeRouteZ }
                         }
                     }
                 ) { route ->
@@ -518,9 +531,9 @@ internal fun Library(album: Album, cards: List<Card>) {
     val scope = rememberCoroutineScope()
     val newCount = remember(cards) { cards.count { it.isNew } }
 
-    var titleHeightPx by remember { mutableIntStateOf(with(density) { 54.dp.roundToPx() }) }
-    var headerHeightPx by remember { mutableIntStateOf(with(density) { (if (tags.isNotEmpty()) 164.dp else 128.dp).roundToPx() }) }
-    var headerOffsetPx by remember { mutableFloatStateOf(0f) }
+    var titleHeightPx by rememberSaveable { mutableIntStateOf(with(density) { 54.dp.roundToPx() }) }
+    var headerHeightPx by rememberSaveable { mutableIntStateOf(with(density) { (if (tags.isNotEmpty()) 164.dp else 128.dp).roundToPx() }) }
+    var headerOffsetPx by rememberSaveable { mutableFloatStateOf(0f) }
     var snapJob by remember { mutableStateOf<Job?>(null) }
 
     fun animateHeaderTo(target: Float) {
@@ -743,6 +756,7 @@ internal fun Library(album: Album, cards: List<Card>) {
                 .fillMaxWidth()
                 .align(Alignment.TopCenter)
                 .zIndex(2f)
+                .libraryHeaderOverlay()
                 .clipToBounds()
                 .layout { measurable, constraints ->
                     val placeable = measurable.measure(constraints)
@@ -1073,21 +1087,14 @@ private fun Tile(
     onExport: () -> Unit,
     modifier: Modifier = Modifier
 ) {
-    val (backHit, snippet) = remember(query, card) {
-        if (query.isBlank()) return@remember false to null
+    val backHit = remember(query, card) {
+        if (query.isBlank()) return@remember false
         val needle = normalize(query)
-        val onBack = card.back != null && needle in normalize(card.back.text) &&
+        card.back != null && needle in normalize(card.back.text) &&
             needle !in normalize(card.front.text + card.label)
-        val hit = (if (onBack) card.back?.text else card.front.text)
-            ?.lineSequence()?.firstOrNull { needle in normalize(it) }
-            ?: listOf(card.name, card.company, card.notes).firstOrNull { it.isNotBlank() && needle in normalize(it) }
-            ?: card.methods.firstOrNull { needle in normalize(it.value) }?.value
-            ?: card.tags.firstOrNull { needle in normalize(it) }
-        onBack to hit
     }
-    val subtitle = remember(snippet, card.name, card.company, card.created) {
-        snippet ?: listOf(card.name, card.company).filter(String::isNotBlank).joinToString(" · ")
-            .ifBlank { DateFormat.getDateInstance().format(Date(card.created)) }
+    val subtitle = remember(card.created) {
+        DateFormat.getDateInstance().format(Date(card.created))
     }
     val thumbnail = album.shelf.file(card.front, true)
     val aspect = card.front.aspect

@@ -460,20 +460,23 @@ fun UpdateCheckIcon(modifier: Modifier = Modifier.size(20.dp)) {
     Canvas(modifier) {
         val w = size.width / 24f
         val stroke = Stroke(1.85f * w, cap = StrokeCap.Round, join = StrokeJoin.Round)
-        val rect = Rect(4.5f * w, 4.5f * w, 19.5f * w, 19.5f * w)
+        val rect = Rect(4f * w, 4f * w, 20f * w, 20f * w)
+        // Clockwise arc from +35° (lower-right) sweeping 290° to -35° (upper-right = (18.55, 7.41))
         drawPath(Path().apply {
-            arcTo(rect, startAngleDegrees = -140f, sweepAngleDegrees = 250f, forceMoveTo = false)
+            arcTo(rect, startAngleDegrees = 35f, sweepAngleDegrees = 290f, forceMoveTo = false)
         }, color, style = stroke)
+        // Arrowhead anchored precisely at the arc's upper-right tip (18.55, 7.41)
         drawPath(Path().apply {
-            moveTo(15.2f * w, 4.6f * w)
-            lineTo(18.6f * w, 5.2f * w)
-            lineTo(18.0f * w, 8.6f * w)
+            moveTo(18.55f * w, 4.1f * w)
+            lineTo(18.55f * w, 7.41f * w)
+            lineTo(15.25f * w, 7.41f * w)
         }, color, style = stroke)
-        drawLine(color, Offset(12f * w, 15.2f * w), Offset(12f * w, 9.2f * w), 1.85f * w, StrokeCap.Round)
+        // Centered upward update arrow
+        drawLine(color, Offset(12f * w, 15.6f * w), Offset(12f * w, 8.6f * w), 1.85f * w, StrokeCap.Round)
         drawPath(Path().apply {
-            moveTo(9.4f * w, 11.6f * w)
-            lineTo(12f * w, 9.0f * w)
-            lineTo(14.6f * w, 11.6f * w)
+            moveTo(9.3f * w, 11.3f * w)
+            lineTo(12f * w, 8.6f * w)
+            lineTo(14.7f * w, 11.3f * w)
         }, color, style = stroke)
     }
 }

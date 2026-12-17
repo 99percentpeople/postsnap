@@ -88,7 +88,7 @@ private fun applyExifOrientation(bitmap: Bitmap, orientation: Int): Bitmap {
     return Bitmap.createBitmap(bitmap, 0, 0, bitmap.width, bitmap.height, matrix, true)
 }
 
-internal fun decodeImportedBitmap(context: Context, uri: Uri, maxSide: Int = 2400): Bitmap? {
+internal fun decodeImportedBitmap(context: Context, uri: Uri, maxSide: Int = 3840): Bitmap? {
     // Prefer ImageDecoder on Android 9+ (handles HEIC/HEIF/AVIF/Ultra-HDR and EXIF orientation natively).
     if (Build.VERSION.SDK_INT >= 28) {
         val decoded = runCatching {
@@ -182,7 +182,7 @@ internal suspend fun prepareImportedBitmap(
 
                 for (detection in selected) {
                     coroutineContext.ensureActive()
-                    val croppedBmp = Vision.crop(mat, detection.quad, maxSize = 2400)
+                    val croppedBmp = Vision.crop(mat, detection.quad, maxSize = 3840)
                     var filteredBmp: Bitmap? = null
                     try {
                         val sig = Vision.savedSignature(croppedBmp)
@@ -259,6 +259,7 @@ internal suspend fun prepareImportedUris(
     allowMultiple: Boolean = true,
     filter: PhotoFilter = PhotoFilter.DEFAULT
 ): List<ImportedSource> = withContext(Dispatchers.Default) {
+    DocAligner.init(context)
     val sources = mutableListOf<ImportedSource>()
     try {
         for (uri in uris) {

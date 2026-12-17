@@ -34,6 +34,7 @@ import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.layout.layout
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontWeight
@@ -113,7 +114,7 @@ fun Detail(album: Album, card: Card, cards: List<Card>) {
     var savingInline by remember { mutableStateOf(false) }
     var pickRequest by remember { mutableStateOf<PickRequest?>(null) }
     var socialRequest by remember { mutableStateOf<SocialEditorRequest?>(null) }
-    var savedMenu by remember { mutableStateOf(false) }
+    var addPersonFieldMenu by remember { mutableStateOf(false) }
     var selectToFill by rememberSaveable { mutableStateOf(false) }
     var exporting by remember { mutableStateOf(false) }
     var cardMenuOpen by remember { mutableStateOf(false) }
@@ -123,17 +124,13 @@ fun Detail(album: Album, card: Card, cards: List<Card>) {
     val frontThumb = remember(card.front.file) {
         album.thumbnails.get(album.shelf.file(card.front, true))?.asImageBitmap()
     }
-    val frontImage = rememberPhoto(album.shelf.file(card.front), maxSide = 1600) ?: frontThumb
-    val backImage = card.back?.let { rememberPhoto(album.shelf.file(it), maxSide = 1600) }
+    val frontImage = rememberPhoto(album.shelf.file(card.front), maxSide = 2048) ?: frontThumb
+    val backImage = card.back?.let { rememberPhoto(album.shelf.file(it), maxSide = 2048) }
     val frontText = card.front.text
     val backText = card.back?.text.orEmpty()
     val hasCardText = frontText.isNotBlank() || backText.isNotBlank()
     val options = remember(frontText, backText) { ContactOptions(frontText, backText) }
     val suggestedName = remember(frontText, backText) { contactDraft(backText, frontText).name }
-    val previousPeople = remember(cards, card.id) {
-        cards.filter { it.id != card.id && (it.name.isNotBlank() || it.company.isNotBlank()) }
-            .distinctBy { Triple(it.name, it.company, it.methods) }
-    }
 
     val editingTarget = PickTarget.entries.firstOrNull { it.name == editingTargetName }
     fun startInline(target: PickTarget, initial: String, index: Int = -1) {
@@ -190,6 +187,26 @@ fun Detail(album: Album, card: Card, cards: List<Card>) {
                         album.shelf.edit(card.id, name = clean)
                         cancelInline()
                         if (notify) album.message("Saved to Name")
+                    } finally { savingInline = false }
+                }
+            }
+            PickTarget.ROLE -> {
+                savingInline = true
+                album.run {
+                    try {
+                        album.shelf.edit(card.id, role = clean)
+                        cancelInline()
+                        if (notify) album.message("Saved to Job title")
+                    } finally { savingInline = false }
+                }
+            }
+            PickTarget.DEPARTMENT -> {
+                savingInline = true
+                album.run {
+                    try {
+                        album.shelf.edit(card.id, department = clean)
+                        cancelInline()
+                        if (notify) album.message("Saved to Department")
                     } finally { savingInline = false }
                 }
             }
@@ -273,10 +290,10 @@ fun Detail(album: Album, card: Card, cards: List<Card>) {
 
         val collapsedTitleScale = 0.82f
         val collapsedTitleX = 52.dp + shrunkCardW + 10.dp
-        val titleLayoutWidth = minOf(
-            maxWidth - 32.dp,
-            ((maxWidth - collapsedTitleX - 102.dp) / collapsedTitleScale).coerceAtLeast(100.dp)
-        )
+        val expandedTitleMaxPx = with(density) { (maxWidth - 32.dp).coerceAtLeast(100.dp).toPx() }
+        val collapsedTitleMaxPx = with(density) {
+            ((maxWidth - collapsedTitleX - 100.dp) / collapsedTitleScale).coerceAtLeast(100.dp).toPx()
+        }
         val maxWidthPx = with(density) { maxWidth.toPx() }
         val minEdgeXPx = with(density) { 16.dp.toPx() }
         val collapsedXPx = with(density) { collapsedTitleX.toPx() }
@@ -395,17 +412,20 @@ fun Detail(album: Album, card: Card, cards: List<Card>) {
             )
         }
 
-        // 3. Single continuous Title: centered below postcard at rest, gliding smoothly beside mini-postcard in Top Bar
+        // 3. Single continuous Title: centered below postcard (up to full content width) at rest,
+        // gliding smoothly beside mini-postcard in Top Bar while adapting its max width cleanly.
         Row(
             Modifier
                 .align(Alignment.TopStart)
                 .zIndex(3f)
-                .widthIn(max = titleLayoutWidth)
                 .layout { measurable, constraints ->
-                    val placeable = measurable.measure(constraints)
+                    val p = (scrollState.value.toFloat() / collapseSpanPx).coerceIn(0f, 1f)
+                    val xT = p * p * (3f - 2f * p)
+                    val currentMaxW = (expandedTitleMaxPx + (collapsedTitleMaxPx - expandedTitleMaxPx) * xT)
+                        .roundToInt()
+                        .coerceAtLeast(1)
+                    val placeable = measurable.measure(constraints.copy(minWidth = 0, maxWidth = currentMaxW))
                     layout(placeable.width, placeable.height) {
-                        val p = (scrollState.value.toFloat() / collapseSpanPx).coerceIn(0f, 1f)
-                        val xT = p * p * (3f - 2f * p)
                         val expandedX = ((maxWidthPx - placeable.width) / 2f).coerceAtLeast(minEdgeXPx)
                         val expandedY = topBarPx + heroHeightPx + (titleSlotPx - placeable.height) / 2f
                         val collapsedY = (topBarPx - placeable.height) / 2f
@@ -435,18 +455,31 @@ fun Detail(album: Album, card: Card, cards: List<Card>) {
                 maxLines = 1,
                 overflow = TextOverflow.Ellipsis
             )
-            Spacer(Modifier.width(6.dp))
-            Icon(
-                Icons.Default.Edit,
-                null,
+            Row(
                 Modifier
-                    .size(16.dp)
+                    .layout { measurable, constraints ->
+                        val p = (scrollState.value.toFloat() / collapseSpanPx).coerceIn(0f, 1f)
+                        val vis = (1f - p * 2.4f).coerceIn(0f, 1f)
+                        val placeable = measurable.measure(constraints)
+                        val w = (placeable.width * vis).roundToInt()
+                        layout(w, placeable.height) {
+                            if (w > 0) placeable.placeRelative(0, 0)
+                        }
+                    }
                     .graphicsLayer {
                         val p = (scrollState.value.toFloat() / collapseSpanPx).coerceIn(0f, 1f)
                         alpha = (1f - p * 2.4f).coerceIn(0f, 1f)
                     },
-                tint = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.7f)
-            )
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Spacer(Modifier.width(6.dp))
+                Icon(
+                    Icons.Default.Edit,
+                    null,
+                    Modifier.size(16.dp),
+                    tint = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.7f)
+                )
+            }
         }
 
         // 4. Scrollable metadata cards clipped strictly below Top Bar
@@ -469,39 +502,38 @@ fun Detail(album: Album, card: Card, cards: List<Card>) {
                 verticalArrangement = Arrangement.spacedBy(12.dp)
             ) {
 
+            val detectedRole = options.roles.firstOrNull().orEmpty()
+            val detectedDepartment = options.departments.firstOrNull().orEmpty()
             val detectedCompany = options.companies.firstOrNull().orEmpty()
+            val showRole = card.role.isNotBlank() || detectedRole.isNotBlank() || editingTarget == PickTarget.ROLE
+            val showDepartment = card.department.isNotBlank() || detectedDepartment.isNotBlank() || editingTarget == PickTarget.DEPARTMENT
+            val showCompany = card.company.isNotBlank() || detectedCompany.isNotBlank() || editingTarget == PickTarget.COMPANY
+            val hiddenPersonTargets = buildList {
+                if (!showRole) add(PickTarget.ROLE)
+                if (!showDepartment) add(PickTarget.DEPARTMENT)
+                if (!showCompany) add(PickTarget.COMPANY)
+            }
 
-            // 1. Standalone Person section (Name + Organization)
+            // 1. Standalone Person section (Name always shown; Role / Department / Organization shown if filled, detected, or added via +)
             SectionCard(
                 title = "Person",
                 icon = { Icon(Icons.Default.Person, null, Modifier.size(18.dp), tint = MaterialTheme.colorScheme.primary) },
                 trailing = {
-                    if (previousPeople.isNotEmpty()) Box {
-                        TextButton({ savedMenu = true }, contentPadding = PaddingValues(horizontal = 8.dp)) {
-                            Text("Use saved")
+                    if (hiddenPersonTargets.isNotEmpty()) Box {
+                        IconButton(onClick = {
+                            if (hiddenPersonTargets.size == 1) startInline(hiddenPersonTargets.single(), "")
+                            else addPersonFieldMenu = true
+                        }) {
+                            Icon(Icons.Default.Add, "Add person field")
                         }
-                        DropdownMenu(savedMenu, { savedMenu = false }, Modifier.heightIn(max = 320.dp)) {
-                            previousPeople.forEach { other ->
+                        DropdownMenu(addPersonFieldMenu, { addPersonFieldMenu = false }) {
+                            hiddenPersonTargets.forEach { target ->
                                 DropdownMenuItem(
-                                    text = {
-                                        Column {
-                                            Text(other.name.ifBlank { other.company }, fontWeight = FontWeight.Medium)
-                                            if (other.name.isNotBlank() && other.company.isNotBlank()) {
-                                                Text(other.company, style = MaterialTheme.typography.bodySmall,
-                                                    color = MaterialTheme.colorScheme.onSurfaceVariant)
-                                            }
-                                        }
-                                    },
+                                    text = { Text(target.title) },
+                                    leadingIcon = { Icon(Icons.Default.Add, null, Modifier.size(18.dp)) },
                                     onClick = {
-                                        savedMenu = false
-                                        album.run {
-                                            album.shelf.edit(
-                                                card.id,
-                                                name = other.name,
-                                                company = other.company,
-                                                methods = other.methods
-                                            )
-                                        }
+                                        addPersonFieldMenu = false
+                                        startInline(target, "")
                                     }
                                 )
                             }
@@ -531,29 +563,81 @@ fun Detail(album: Album, card: Card, cards: List<Card>) {
                     },
                     onQuickUseSuggested = { applyValue(PickTarget.NAME, suggestedName) }
                 )
-                HorizontalDivider(Modifier.padding(vertical = 4.dp), color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.5f))
-                SingleInlineField(
-                    label = "Organization",
-                    value = card.company,
-                    placeholder = "Tap to add organization",
-                    isEditing = editingTarget == PickTarget.COMPANY,
-                    draft = inlineDraft,
-                    saving = savingInline,
-                    hasCardText = hasCardText,
-                    suggestedHint = if (card.company.isBlank() && detectedCompany.isNotBlank()) detectedCompany else null,
-                    onDraftChange = { inlineDraft = it },
-                    onStartEdit = { startInline(PickTarget.COMPANY, card.company) },
-                    onSave = { applyValue(PickTarget.COMPANY, inlineDraft) },
-                    onCancel = ::cancelInline,
-                    onCopy = { copyText(card.company, "Copied organization") },
-                    onPick = {
-                        pickRequest = PickRequest(
-                            target = PickTarget.COMPANY,
-                            initialValue = if (editingTarget == PickTarget.COMPANY) inlineDraft else card.company
-                        )
-                    },
-                    onQuickUseSuggested = { applyValue(PickTarget.COMPANY, detectedCompany) }
-                )
+                if (showRole) {
+                    HorizontalDivider(Modifier.padding(vertical = 4.dp), color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.5f))
+                    SingleInlineField(
+                        label = "Job title",
+                        value = card.role,
+                        placeholder = "Tap to add job title",
+                        isEditing = editingTarget == PickTarget.ROLE,
+                        draft = inlineDraft,
+                        saving = savingInline,
+                        hasCardText = hasCardText,
+                        suggestedHint = if (card.role.isBlank() && detectedRole.isNotBlank()) detectedRole else null,
+                        onDraftChange = { inlineDraft = it },
+                        onStartEdit = { startInline(PickTarget.ROLE, card.role) },
+                        onSave = { applyValue(PickTarget.ROLE, inlineDraft) },
+                        onCancel = ::cancelInline,
+                        onCopy = { copyText(card.role, "Copied job title") },
+                        onPick = {
+                            pickRequest = PickRequest(
+                                target = PickTarget.ROLE,
+                                initialValue = if (editingTarget == PickTarget.ROLE) inlineDraft else card.role
+                            )
+                        },
+                        onQuickUseSuggested = { applyValue(PickTarget.ROLE, detectedRole) }
+                    )
+                }
+                if (showDepartment) {
+                    HorizontalDivider(Modifier.padding(vertical = 4.dp), color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.5f))
+                    SingleInlineField(
+                        label = "Department",
+                        value = card.department,
+                        placeholder = "Tap to add department",
+                        isEditing = editingTarget == PickTarget.DEPARTMENT,
+                        draft = inlineDraft,
+                        saving = savingInline,
+                        hasCardText = hasCardText,
+                        suggestedHint = if (card.department.isBlank() && detectedDepartment.isNotBlank()) detectedDepartment else null,
+                        onDraftChange = { inlineDraft = it },
+                        onStartEdit = { startInline(PickTarget.DEPARTMENT, card.department) },
+                        onSave = { applyValue(PickTarget.DEPARTMENT, inlineDraft) },
+                        onCancel = ::cancelInline,
+                        onCopy = { copyText(card.department, "Copied department") },
+                        onPick = {
+                            pickRequest = PickRequest(
+                                target = PickTarget.DEPARTMENT,
+                                initialValue = if (editingTarget == PickTarget.DEPARTMENT) inlineDraft else card.department
+                            )
+                        },
+                        onQuickUseSuggested = { applyValue(PickTarget.DEPARTMENT, detectedDepartment) }
+                    )
+                }
+                if (showCompany) {
+                    HorizontalDivider(Modifier.padding(vertical = 4.dp), color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.5f))
+                    SingleInlineField(
+                        label = "Organization",
+                        value = card.company,
+                        placeholder = "Tap to add organization",
+                        isEditing = editingTarget == PickTarget.COMPANY,
+                        draft = inlineDraft,
+                        saving = savingInline,
+                        hasCardText = hasCardText,
+                        suggestedHint = if (card.company.isBlank() && detectedCompany.isNotBlank()) detectedCompany else null,
+                        onDraftChange = { inlineDraft = it },
+                        onStartEdit = { startInline(PickTarget.COMPANY, card.company) },
+                        onSave = { applyValue(PickTarget.COMPANY, inlineDraft) },
+                        onCancel = ::cancelInline,
+                        onCopy = { copyText(card.company, "Copied organization") },
+                        onPick = {
+                            pickRequest = PickRequest(
+                                target = PickTarget.COMPANY,
+                                initialValue = if (editingTarget == PickTarget.COMPANY) inlineDraft else card.company
+                            )
+                        },
+                        onQuickUseSuggested = { applyValue(PickTarget.COMPANY, detectedCompany) }
+                    )
+                }
             }
 
             // 2. Standalone Address section (supports multiple addresses + pick from text)
@@ -674,15 +758,17 @@ fun Detail(album: Album, card: Card, cards: List<Card>) {
             }
             SectionCard(
                 title = "Contact",
-                icon = { Icon(Icons.Default.Call, null, Modifier.size(18.dp), tint = MaterialTheme.colorScheme.primary) },
+                icon = {
+                    Icon(
+                        painter = painterResource(R.drawable.ic_contact_section),
+                        contentDescription = null,
+                        modifier = Modifier.size(18.dp),
+                        tint = MaterialTheme.colorScheme.primary
+                    )
+                },
                 trailing = {
-                    TextButton(
-                        onClick = { socialRequest = SocialEditorRequest() },
-                        contentPadding = PaddingValues(horizontal = 8.dp)
-                    ) {
-                        Icon(Icons.Default.Add, null, Modifier.size(16.dp))
-                        Spacer(Modifier.width(4.dp))
-                        Text("Social")
+                    IconButton(onClick = { socialRequest = SocialEditorRequest() }) {
+                        Icon(Icons.Default.Add, "Add social account")
                     }
                 }
             ) {
@@ -1411,6 +1497,8 @@ private fun assignedBadgeFor(token: String, card: Card): String? {
     if (clean.isEmpty()) return null
     val norm = normalize(clean)
     if (card.name.isNotBlank() && normalize(card.name) == norm) return "Name"
+    if (card.role.isNotBlank() && normalize(card.role) == norm) return "Role"
+    if (card.department.isNotBlank() && normalize(card.department) == norm) return "Dept"
     if (card.company.isNotBlank() && normalize(card.company) == norm) return "Org"
     if (card.title.isNotBlank() && normalize(card.title) == norm) return "Title"
     val matchedMethod = card.methods.firstOrNull { method ->
@@ -1501,7 +1589,9 @@ private fun QuickSelectTextAssigner(
                         } else {
                             val id = lineIdx to tokIdx
                             val isSelected = id in selectedIds
-                            val badge = remember(token.text, card.name, card.company, card.title, card.methods) {
+                            val badge = remember(
+                                token.text, card.name, card.role, card.department, card.company, card.title, card.methods
+                            ) {
                                 assignedBadgeFor(token.text, card)
                             }
                             val bg = when {
@@ -1530,7 +1620,6 @@ private fun QuickSelectTextAssigner(
                                 Text(
                                     token.text,
                                     style = MaterialTheme.typography.bodyMedium,
-                                    fontWeight = if (isSelected) FontWeight.Medium else FontWeight.Normal,
                                     color = if (isSelected) MaterialTheme.colorScheme.onPrimaryContainer
                                     else MaterialTheme.colorScheme.onSurface
                                 )
@@ -1594,8 +1683,9 @@ private fun QuickSelectTextAssigner(
                                 verticalArrangement = Arrangement.spacedBy(6.dp)
                             ) {
                                 val targets = listOf(
-                                    PickTarget.NAME, PickTarget.COMPANY, PickTarget.ADDRESS,
-                                    PickTarget.PHONE, PickTarget.EMAIL, PickTarget.TITLE, PickTarget.NOTES
+                                    PickTarget.NAME, PickTarget.ROLE, PickTarget.DEPARTMENT, PickTarget.COMPANY,
+                                    PickTarget.ADDRESS, PickTarget.PHONE, PickTarget.EMAIL, PickTarget.TITLE,
+                                    PickTarget.NOTES
                                 )
                                 for (target in targets) {
                                     Surface(

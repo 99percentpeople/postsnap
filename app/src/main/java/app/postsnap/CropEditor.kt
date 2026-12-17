@@ -194,7 +194,7 @@ internal suspend fun applyPerspectiveCrop(
         val isFull = forcedRatio == null && quad.points.zip(fullFrameQuad.points).all { (a, b) ->
             kotlin.math.abs(a.x - b.x) < 0.004f && kotlin.math.abs(a.y - b.y) < 0.004f
         }
-        if (isFull) oriented else Vision.cropBitmap(oriented, quad, maxSize = 2400, forcedRatio = forcedRatio)
+        if (isFull) oriented else Vision.cropBitmap(oriented, quad, maxSize = 3840, forcedRatio = forcedRatio)
     } finally {
         // Keep oriented alive if cropped === oriented; recycle below after staging.
     }

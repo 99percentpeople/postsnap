@@ -128,7 +128,7 @@ internal fun buildBackupCsv(cards: List<Card>, imagePaths: Map<String, String>):
     val fmt = SimpleDateFormat("yyyy-MM-dd HH:mm:ss", Locale.US)
     val sb = StringBuilder()
     sb.append('\uFEFF') // UTF-8 BOM so Excel/Numbers detects CJK cleanly
-    sb.append("Title,Name,Company,Phone,Email,Social,Address,Tags,Notes,Front Text,Back Text,Created,Front Image,Back Image\r\n")
+    sb.append("Title,Name,Job Title,Department,Company,Phone,Email,Social,Address,Tags,Notes,Front Text,Back Text,Created,Front Image,Back Image\r\n")
     for (card in cards) {
         val phones = card.methods.filter { it.type == ContactType.PHONE }.joinToString("; ") { it.value }
         val emails = card.methods.filter { it.type == ContactType.EMAIL }.joinToString("; ") { it.value }
@@ -140,6 +140,8 @@ internal fun buildBackupCsv(cards: List<Card>, imagePaths: Map<String, String>):
         val row = listOf(
             card.title.ifBlank { card.label },
             card.name,
+            card.role,
+            card.department,
             card.company,
             phones,
             emails,
@@ -185,6 +187,8 @@ internal fun buildBackupJson(
         append("      \"created\": ${card.created},\n")
         append("      \"title\": ${jsonString(card.title)},\n")
         append("      \"name\": ${jsonString(card.name)},\n")
+        append("      \"role\": ${jsonString(card.role)},\n")
+        append("      \"department\": ${jsonString(card.department)},\n")
         append("      \"company\": ${jsonString(card.company)},\n")
         append("      \"notes\": ${jsonString(card.notes)},\n")
         append("      \"tags\": [${card.tags.joinToString(", ", transform = ::jsonString)}],\n")
@@ -330,6 +334,8 @@ fun launchShareImages(
 internal fun hasStructuredShareText(card: Card): Boolean =
     card.title.isNotBlank() ||
         card.name.isNotBlank() ||
+        card.role.isNotBlank() ||
+        card.department.isNotBlank() ||
         card.company.isNotBlank() ||
         card.methods.isNotEmpty() ||
         card.tags.isNotEmpty() ||
@@ -340,7 +346,7 @@ internal fun formatCardShareText(card: Card): String {
     val blocks = mutableListOf<String>()
     val headerLines = buildList {
         card.title.trim().takeIf(String::isNotEmpty)?.let(::add)
-        val who = listOf(card.name.trim(), card.company.trim())
+        val who = listOf(card.name.trim(), card.role.trim(), card.department.trim(), card.company.trim())
             .filter(String::isNotEmpty)
             .joinToString(" · ")
         if (who.isNotEmpty()) add(who)
@@ -464,6 +470,8 @@ internal fun renderPostcardShowcase(shelf: Shelf, card: Card, includeBack: Boole
         val captionTitle = card.title.trim().ifBlank { card.name.trim() }
         val captionWho = buildList {
             if (card.title.isNotBlank() && card.name.isNotBlank()) add(card.name.trim())
+            if (card.role.isNotBlank()) add(card.role.trim())
+            if (card.department.isNotBlank()) add(card.department.trim())
             if (card.company.isNotBlank()) add(card.company.trim())
         }.joinToString("  ·  ")
         val allContactEntries = buildList {
@@ -850,6 +858,8 @@ suspend fun importZipFromStream(
             val created = obj.optLong("created", 0L)
             val title = obj.optString("title", "")
             val name = obj.optString("name", "")
+            val role = obj.optString("role", "")
+            val department = obj.optString("department", "")
             val company = obj.optString("company", "")
             val notes = obj.optString("notes", "")
             val frontRaw = frontObj.optString("raw", "")
@@ -914,7 +924,9 @@ suspend fun importZipFromStream(
                         methods = methods,
                         tags = tags,
                         front = frontSide,
-                        back = backSide
+                        back = backSide,
+                        role = role,
+                        department = department
                     )
                 )
             }.onSuccess { restored++ }.onFailure { failed++ }

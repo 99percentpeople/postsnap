@@ -35,11 +35,11 @@ internal val LocalAnimatedVisibilityScope = compositionLocalOf<AnimatedVisibilit
 internal val LocalRouteTransitionKind = compositionLocalOf { RouteTransitionKind.NONE }
 
 private val heroBoundsTransform = BoundsTransform { _, _ ->
-    spring(dampingRatio = 0.86f, stiffness = 380f)
+    spring(dampingRatio = 0.88f, stiffness = 480f)
 }
 
 private val containerBoundsTransform = BoundsTransform { _, _ ->
-    spring(dampingRatio = 0.88f, stiffness = 360f)
+    spring(dampingRatio = 0.88f, stiffness = 420f)
 }
 
 /**
@@ -86,6 +86,32 @@ internal fun Modifier.sharedScannerLaunch(
             resizeMode = SharedTransitionScope.ResizeMode.RemeasureToBounds,
             clipInOverlayDuringTransition = OverlayClip(RoundedCornerShape(cornerRadius))
         )
+    }
+}
+
+/**
+ * Keeps the Library collapsible header above the flying shared postcard hero during Card ↔ Detail
+ * transitions so the card glides cleanly underneath the header instead of painting over it.
+ */
+@Composable
+internal fun Modifier.libraryHeaderOverlay(): Modifier {
+    val shared = LocalSharedTransitionScope.current ?: return this
+    val animated = LocalAnimatedVisibilityScope.current ?: return this
+    val kind = LocalRouteTransitionKind.current
+    val keepAboveHero = kind == RouteTransitionKind.CARD_TO_DETAIL ||
+        kind == RouteTransitionKind.DETAIL_TO_LIBRARY
+    return with(shared) {
+        with(animated) {
+            this@libraryHeaderOverlay
+                .renderInSharedTransitionScopeOverlay(
+                    zIndexInOverlay = 1f,
+                    renderInOverlay = { isTransitionActive && keepAboveHero }
+                )
+                .animateEnterExit(
+                    enter = if (keepAboveHero) fadeIn(tween(190, easing = FastOutSlowInEasing)) else EnterTransition.None,
+                    exit = if (keepAboveHero) fadeOut(tween(110)) else ExitTransition.None
+                )
+        }
     }
 }
 

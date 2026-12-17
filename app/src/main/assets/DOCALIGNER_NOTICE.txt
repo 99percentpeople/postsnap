@@ -1,0 +1,6 @@
+DocAligner LCNet100 corner detection weights
+Upstream: https://github.com/DocsaidLab/DocAligner
+Model: lcnet100_h_e_bifpn_256 (Apache-2.0 License)
+Graph modification: BiFPN constant weighted-sum Einsum subgraphs folded into
+standard Mul/Add nodes and SE ReduceMean replaced by GlobalAveragePool for
+native OpenCV DNN execution (max float32 numerical delta < 1e-6).

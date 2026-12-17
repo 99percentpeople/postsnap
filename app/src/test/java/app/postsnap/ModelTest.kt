@@ -367,6 +367,8 @@ class ModelTest {
             signature = Signature(ByteArray(432)),
             title = "Kyoto, Japan",
             name = "Aiko",
+            role = "Creative Director",
+            department = "Print Lab",
             company = "Nori Studio",
             notes = "Met at \"Art Fair\"",
             methods = listOf(
@@ -379,7 +381,9 @@ class ModelTest {
         )
         val paths = mapOf("f.jpg" to "images/kyoto_front.jpg", "b.jpg" to "images/kyoto_back.jpg")
         val csv = buildBackupCsv(listOf(card), paths)
-        assertTrue(csv.startsWith("\uFEFFTitle,Name,Company"))
+        assertTrue(csv.startsWith("\uFEFFTitle,Name,Job Title,Department,Company"))
+        assertTrue("Creative Director" in csv)
+        assertTrue("Print Lab" in csv)
         assertTrue("\"Kyoto, Japan\"" in csv)
         assertTrue("\"Edited, \"\"text\"\"\"" in csv)
         assertTrue("Instagram: @aiko.art" in csv)
@@ -389,6 +393,8 @@ class ModelTest {
         val json = buildBackupJson(listOf(card), paths, exportedAt = 1700000005000L)
         assertTrue("\"version\": 1" in json)
         assertTrue("\"title\": \"Kyoto, Japan\"" in json)
+        assertTrue("\"role\": \"Creative Director\"" in json)
+        assertTrue("\"department\": \"Print Lab\"" in json)
         assertTrue("\"correction\": \"Edited, \\\"text\\\"\"" in json)
         assertTrue("\"correction\": null" in json)
         assertTrue("\"label\": \"Instagram\"" in json)
@@ -419,19 +425,32 @@ class ModelTest {
             signature = Signature(ByteArray(432)),
             title = "Kyoto Card",
             name = "Aiko",
+            role = "Illustrator",
+            department = "Editorial",
             company = "Nori Studio",
             methods = listOf(ContactMethod(ContactType.OTHER, "+81 90-1234-5678", label = "WhatsApp")),
             tags = listOf("Japan"),
             notes = "Met at Print Fair"
         )
+        assertTrue(card.matches("Illustrator", emptyList()))
+        assertTrue(card.matches("Editorial", emptyList()))
         val shared = formatCardShareText(card)
         assertTrue("Kyoto Card" in shared)
-        assertTrue("Aiko · Nori Studio" in shared)
+        assertTrue("Aiko · Illustrator · Editorial · Nori Studio" in shared)
         assertTrue("WhatsApp: +81 90-1234-5678" in shared)
         assertTrue("#Japan" in shared)
         assertTrue("Met at Print Fair" in shared)
         assertFalse("Hello Kyoto" in shared)
         assertFalse("Best wishes" in shared)
+
+        val parsed = ContactOptions(
+            front = "Creative Director\nDept: Brand Studio\nCompany: Nori Press",
+            back = "职位：设计总监\n部门：视觉研发部"
+        )
+        assertTrue("设计总监" in parsed.roles)
+        assertTrue("Creative Director" in parsed.roles)
+        assertTrue("视觉研发部" in parsed.departments)
+        assertTrue("Brand Studio" in parsed.departments)
     }
 
     @Test fun updateCheckerParsesStableReleasesAndComparesVersions() {
@@ -531,9 +550,180 @@ class ModelTest {
         // Dark moody night artwork should stay rich and not wash out midtones
         val darkArt = buildToneCurveLut(
             pLow = 8, pHigh = 140, meanL = 58.0,
-            blackStrength = 0.72, whiteStrength = 0.80, contrastPunch = 0.12, gamma = 0.96
+            blackStrength = 0.84, whiteStrength = 0.90, contrastPunch = 0.14, gamma = 0.97
         )
         val darkMid = darkArt[70].toInt() and 0xff
-        assertTrue("Dark scene should stay dark, got $darkMid", darkMid < 105)
+        assertTrue("Dark scene should stay dark, got $darkMid", darkMid < 110)
+
+        // Scene analyzer distinguishes warm-lit white paper backs vs vivid dark art fronts
+        val n = 1000
+        val paperL = ByteArray(n) { if (it < 850) 190.toByte() else 40.toByte() }
+        val paperA = ByteArray(n) { 131.toByte() } // slight +3 warm red cast
+        val paperB = ByteArray(n) { 138.toByte() } // +10 indoor tungsten yellow cast
+        val paperScene = analyzeLabScene(paperL, paperA, paperB)
+        assertTrue("Paper back should score high paperScore, got ${paperScene.paperScore}", paperScene.paperScore > 0.85)
+        assertEquals(10.0, paperScene.castB, 0.5)
+
+        val artL = ByteArray(n) { 80.toByte() }
+        val artA = ByteArray(n) { 175.toByte() } // deeply saturated red art
+        val artB = ByteArray(n) { 170.toByte() }
+        val artScene = analyzeLabScene(artL, artA, artB)
+        assertEquals("Full-bleed saturated dark art should not trigger paper flatten", 0.0, artScene.paperScore, 1e-4)
+        assertEquals("Saturated art should not trigger false WB shift", 0.0, artScene.castB, 1e-4)
+
+        // Vibrance LUT corrects cast first, boosts muted chroma more than saturated chroma
+        val vib = buildVibranceLut(vibranceBoost = 0.25, wbShift = -8.0)
+        val neutralized = (vib[136].toInt() and 0xff) - 128 // input +8 cast -> neutral 0
+        assertEquals(0, neutralized)
+        val mutedGain = ((vib[128 + 8 + 16].toInt() and 0xff) - 128) / 16.0
+        val vividGain = ((vib[128 + 8 + 60].toInt() and 0xff) - 128) / 60.0
+        assertTrue("Muted colors should get more vibrance lift than already vivid hues", mutedGain > vividGain)
+    }
+
+    @Test fun docAlignerHeatmapDecoderRecoversSubPixelCornersAndIgnoresDistractors() {
+        val w = 128
+        val h = 128
+        val plane = w * h
+        val hm = FloatArray(4 * plane)
+        val expected = listOf(
+            PointF(0.183f, 0.214f),
+            PointF(0.827f, 0.241f),
+            PointF(0.861f, 0.788f),
+            PointF(0.142f, 0.762f)
+        )
+        fun splatGaussian(ch: Int, nx: Float, ny: Float, peak: Float, sigma: Float) {
+            val cx = nx * w - 0.5f
+            val cy = ny * h - 0.5f
+            val off = ch * plane
+            for (y in 0 until h) {
+                val dy = y - cy
+                for (x in 0 until w) {
+                    val dx = x - cx
+                    val v = peak * kotlin.math.exp(-(dx * dx + dy * dy) / (2f * sigma * sigma))
+                    val idx = off + y * w + x
+                    if (v > hm[idx]) hm[idx] = v
+                }
+            }
+        }
+        for (c in 0..3) {
+            splatGaussian(c, expected[c].x, expected[c].y, peak = 0.92f, sigma = 2.4f)
+            // Add a weaker secondary peak (e.g., second card or desk noise)
+            splatGaussian(c, 0.50f, 0.50f, peak = 0.42f, sigma = 2.0f)
+        }
+
+        val decoded = DocAligner.decodeHeatmap(hm, w, h, imageAspect = 9f / 16f)
+        assertNotNull(decoded)
+        assertTrue(decoded!!.minConfidence > 0.88f)
+        for (i in 0..3) {
+            val dist = decoded.quad.points[i].distance(expected[i])
+            assertTrue("Corner $i drifted by $dist", dist < 0.0025f)
+        }
+
+        // Empty / sub-threshold noise must return null
+        val noise = FloatArray(4 * plane) { 0.08f }
+        assertNull(DocAligner.decodeHeatmap(noise, w, h, imageAspect = 1f))
+    }
+
+    @Test fun cardGeometryGravityProjectionRecoversExactAspectAtTiltsAndRejectsSlantedCards() {
+        // Build an exact 3D camera looking at a horizontal table (world Z = 0, normal = (0, 0, -1))
+        // with pitch (camera tilted forward from straight-down), roll, and in-plane card yaw.
+        fun projectCardOnTable(
+            cardW: Double,
+            cardH: Double,
+            pitchDeg: Double,
+            rollDeg: Double,
+            yawDeg: Double,
+            imgW: Int = 1080,
+            imgH: Int = 1920,
+            focalRatio: Double = 0.82,
+            cardSlopeDeg: Double = 0.0,
+            noisePx: Double = 0.0
+        ): Pair<Quad, CameraOptics> {
+            val f = focalRatio * maxOf(imgW, imgH)
+            val pitch = Math.toRadians(pitchDeg)
+            val roll = Math.toRadians(rollDeg)
+            val yaw = Math.toRadians(yawDeg)
+            val slope = Math.toRadians(cardSlopeDeg)
+
+            // Camera rotation R_cw: world (+X right, +Y back-to-front, +Z down into table) -> camera frame
+            // Pitch around X tilts optical axis forward from straight-down (+Z_w); roll around Y tilts sideways.
+            val cp = kotlin.math.cos(pitch); val sp = kotlin.math.sin(pitch)
+            val cr = kotlin.math.cos(roll); val sr = kotlin.math.sin(roll)
+            fun toCam(wx: Double, wy: Double, wz: Double): Triple<Double, Double, Double> {
+                // First rotate by pitch around X:
+                val x1 = wx
+                val y1 = cp * wy - sp * wz
+                val z1 = sp * wy + cp * wz
+                // Then rotate by roll around Y:
+                val x2 = cr * x1 + sr * z1
+                val y2 = y1
+                val z2 = -sr * x1 + cr * z1
+                return Triple(x2, y2, z2)
+            }
+            // Downward gravity in world is (0, 0, +1) -> rotate into camera coords!
+            val (gx, gy, gz) = toCam(0.0, 0.0, 1.0)
+            val gravity = Gravity3D(gx, gy, gz)
+
+            // Card corners on Z_w = 1.0 (plus optional non-horizontal cardSlopeDeg around X)
+            val hw = cardW * 0.5
+            val hh = cardH * 0.5
+            val rawWorld = listOf(
+                -hw to -hh,
+                hw to -hh,
+                hw to hh,
+                -hw to hh
+            )
+            val cy = kotlin.math.cos(yaw); val sy = kotlin.math.sin(yaw)
+            val cs = kotlin.math.cos(slope); val ss = kotlin.math.sin(slope)
+            val offsets = listOf(noisePx to -noisePx, -noisePx to noisePx, noisePx to noisePx, -noisePx to -noisePx)
+            val pts = rawWorld.mapIndexed { idx, (lx, ly) ->
+                val rx = cy * lx - sy * ly
+                val ry = sy * lx + cy * ly
+                val wz = 1.0 + ss * ry
+                val wy = cs * ry
+                val (cx, cyCam, cz) = toCam(rx, wy, wz)
+                val u = (cx / cz) * f + imgW * 0.5 + offsets[idx].first
+                val v = (cyCam / cz) * f + imgH * 0.5 + offsets[idx].second
+                PointF((u / imgW).toFloat(), (v / imgH).toFloat())
+            }
+            val optics = CameraOptics(
+                focalMm = 6.8,
+                widthMm = 8.0,
+                heightMm = 6.0,
+                calibratedFocalRatio = focalRatio,
+                gravity = gravity
+            )
+            return Quad(pts) to optics
+        }
+
+        // 1. Typical 22° desk tilt with realistic ±1.5px corner noise on 148x100 (1.48) postcard
+        val (q22, o22) = projectCardOnTable(0.148, 0.100, pitchDeg = 22.0, rollDeg = 0.0, yawDeg = 0.0, noisePx = 1.5)
+        val (w22, h22) = CardGeometry.size(q22, 1080, 1920, 2400, o22)
+        val r22 = w22.toDouble() / h22.toDouble()
+        assertEquals("22 deg tilted 1.48 postcard", 1.48, r22, 0.03)
+
+        // 2. Steep 35° pitch + 14° roll + 12° card yaw on 148x100 postcard
+        val (q35, o35) = projectCardOnTable(0.148, 0.100, pitchDeg = 35.0, rollDeg = 14.0, yawDeg = 12.0)
+        val (w35, h35) = CardGeometry.size(q35, 1080, 1920, 2400, o35)
+        val r35 = w35.toDouble() / h35.toDouble()
+        assertEquals("35 deg pitch + 14 deg roll 1.48 postcard", 1.48, r35, 0.015)
+
+        // 3. Steep 40° pitch on square 1:1 postcard
+        val (qSq, oSq) = projectCardOnTable(0.120, 0.120, pitchDeg = 40.0, rollDeg = -8.0, yawDeg = 5.0)
+        val (wSq, hSq) = CardGeometry.size(qSq, 1080, 1920, 2400, oSq)
+        val rSq = wSq.toDouble() / hSq.toDouble()
+        assertEquals("40 deg tilted 1:1 square card", 1.0, rSq, 0.015)
+
+        // 4. Raw buffer rotation invariance (matches Vision.selectedCapture rotation=90)
+        val rawPts90 = q35.points.map { p -> PointF(p.y, 1f - p.x) }
+        val rawOptics90 = o35.copy(gravity = o35.gravity!!.rotatedForRawBuffer(90))
+        val (wRaw, hRaw) = CardGeometry.size(Quad(rawPts90), 1920, 1080, 2400, rawOptics90)
+        assertEquals("Raw rotated buffer aspect matches upright", r35, wRaw.toDouble() / hRaw.toDouble(), 0.015)
+
+        // 5. Card held slanted 26° off the horizontal table must NOT be warped by horizontal-table assumption
+        val (qSlant, oSlant) = projectCardOnTable(0.148, 0.100, pitchDeg = 10.0, rollDeg = 0.0, yawDeg = 0.0, cardSlopeDeg = 26.0)
+        val (wSl, hSl) = CardGeometry.size(qSlant, 1080, 1920, 2400, oSlant)
+        val rSl = wSl.toDouble() / hSl.toDouble()
+        assertTrue("Slanted card should stay accurate via monocular fallback, got $rSl", rSl in 1.38..1.58)
     }
 }

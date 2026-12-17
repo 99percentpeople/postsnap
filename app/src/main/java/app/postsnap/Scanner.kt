@@ -323,7 +323,6 @@ internal fun ScanSurface(
     var pinchingZoom by remember { mutableStateOf(false) }
     var zoomHudTick by remember { mutableIntStateOf(0) }
     var zoomHudActive by remember { mutableStateOf(false) }
-    var filterBarOpen by remember { mutableStateOf(false) }
     LaunchedEffect(focusId) { delay(1600); focusAt = null }
     LaunchedEffect(pinchingZoom, zoomHudTick) {
         if (pinchingZoom) {
@@ -865,10 +864,13 @@ internal fun ScanSurface(
         val startRect = quadRectInRoot(shot.target.quad)
         album.run {
             try {
-                val stagedFile = album.shelf.stage(shot.image)
-                val sourceStaged = if (shot.source != null && shot.source !== shot.image && !shot.source.isRecycled) {
-                    runCatching { album.shelf.stage(shot.source).file }.getOrNull()
-                } else null
+                val (stagedFile, sourceStaged) = coroutineScope {
+                    val imgJob = async { album.shelf.stage(shot.image) }
+                    val srcJob = if (shot.source != null && shot.source !== shot.image && !shot.source.isRecycled) {
+                        async { runCatching { album.shelf.stage(shot.source).file }.getOrNull() }
+                    } else null
+                    imgJob.await() to srcJob?.await()
+                }
                 val item = StagedCard(
                     id = nextTrayId++,
                     trackId = id,
@@ -1334,7 +1336,8 @@ internal fun ScanSurface(
                 return
             }
         }
-        // Immediate tactile shutter flash on the tapped quad
+        // Immediate tactile + visual shutter flash on the tapped quad
+        haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
         quadFlashes += QuadFlash(nextEffectId++, target.quad, mint)
         val candidate = if (selectedExisting != null || armed != null) null else activeMatch(target.id)
         val confirmExisting = selectedExisting != null && (targets.size > 1 || activeMatch(target.id) != null)
@@ -1712,94 +1715,6 @@ internal fun ScanSurface(
                         )
                     )
                 )
-            }
-        }
-
-        // Top-right quick capture filter pill & dropdown strip (defaults to Enhance)
-        if (reference == null && activeDrag == null) {
-            val activeFilter = album.scanFilter
-            val isEnhanced = activeFilter != PhotoFilter.ORIGINAL
-            Column(
-                Modifier
-                    .align(Alignment.TopEnd)
-                    .safeDrawingPadding()
-                    .padding(top = 12.dp, start = 14.dp, end = 12.dp),
-                horizontalAlignment = Alignment.End,
-                verticalArrangement = Arrangement.spacedBy(8.dp)
-            ) {
-                Surface(
-                    onClick = {
-                        filterBarOpen = !filterBarOpen
-                        haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
-                    },
-                    shape = CircleShape,
-                    color = if (filterBarOpen) mint else ink,
-                    border = BorderStroke(
-                        1.dp,
-                        if (filterBarOpen || isEnhanced) mint.copy(alpha = 0.7f) else Color.White.copy(alpha = 0.22f)
-                    ),
-                    modifier = Modifier.semantics { contentDescription = "Scan filter ${activeFilter.label}" }
-                ) {
-                    Row(
-                        Modifier.padding(horizontal = 11.dp, vertical = 7.dp),
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(5.dp)
-                    ) {
-                        val fg = when {
-                            filterBarOpen -> Color(0xff062620)
-                            isEnhanced -> mint
-                            else -> Color.White.copy(alpha = 0.9f)
-                        }
-                        CompositionLocalProvider(LocalContentColor provides fg) {
-                            FilterMagicIcon(Modifier.size(15.dp))
-                        }
-                        Text(
-                            activeFilter.label,
-                            color = fg,
-                            fontSize = 12.sp,
-                            fontWeight = FontWeight.Medium
-                        )
-                    }
-                }
-                AnimatedVisibility(
-                    visible = filterBarOpen,
-                    enter = fadeIn(tween(150)) + slideInVertically(tween(170)) { -it / 3 },
-                    exit = fadeOut(tween(120)) + slideOutVertically(tween(130)) { -it / 3 }
-                ) {
-                    Surface(
-                        shape = RoundedCornerShape(18.dp),
-                        color = ink,
-                        border = BorderStroke(1.dp, Color.White.copy(alpha = 0.16f))
-                    ) {
-                        LazyRow(
-                            contentPadding = PaddingValues(horizontal = 8.dp, vertical = 6.dp),
-                            horizontalArrangement = Arrangement.spacedBy(6.dp)
-                        ) {
-                            items(PhotoFilter.entries.size, key = { PhotoFilter.entries[it].name }) { idx ->
-                                val f = PhotoFilter.entries[idx]
-                                val selected = album.scanFilter == f
-                                Surface(
-                                    onClick = {
-                                        album.updateScanFilter(f)
-                                        filterBarOpen = false
-                                        haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
-                                        showToast("Filter · ${f.label}")
-                                    },
-                                    shape = CircleShape,
-                                    color = if (selected) mint else Color.White.copy(alpha = 0.10f)
-                                ) {
-                                    Text(
-                                        f.label,
-                                        Modifier.padding(horizontal = 11.dp, vertical = 5.dp),
-                                        color = if (selected) Color(0xff062620) else Color.White.copy(alpha = 0.9f),
-                                        fontSize = 12.sp,
-                                        fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Medium
-                                    )
-                                }
-                            }
-                        }
-                    }
-                }
             }
         }
 
