@@ -40,6 +40,8 @@ import androidx.compose.foundation.gestures.awaitFirstDown
 import androidx.compose.foundation.gestures.calculateZoom
 import androidx.compose.foundation.isSystemInDarkTheme
 import androidx.compose.foundation.layout.*
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.staggeredgrid.LazyVerticalStaggeredGrid
@@ -482,15 +484,41 @@ internal fun Library(album: Album, cards: List<Card>) {
     val haptic = LocalHapticFeedback.current
     var query by rememberSaveable { mutableStateOf("") }
     var filters by rememberSaveable { mutableStateOf(listOf<String>()) }
+    var encodedCardFilters by rememberSaveable { mutableStateOf(listOf<String>()) }
+    var showFilterSheet by remember { mutableStateOf(false) }
     var menu by remember { mutableStateOf(false) }
     var selectionMode by rememberSaveable { mutableStateOf(false) }
     var selectedIds by rememberSaveable { mutableStateOf(listOf<Long>()) }
     var exportTargets by remember { mutableStateOf<List<Card>?>(null) }
     var confirmBatchDelete by remember { mutableStateOf(false) }
 
+    val cardFilters = remember(encodedCardFilters) {
+        encodedCardFilters.mapNotNull(CardFilter::decode).distinctBy { it.key }
+    }
+    fun updateCardFilters(next: List<CardFilter>) {
+        encodedCardFilters = next.distinctBy { it.key }.map { it.encode() }
+    }
+    fun addCardFilter(filter: CardFilter) {
+        val clean = filter.cleanValue
+        if (clean.isEmpty()) return
+        val normalized = filter.copy(value = clean)
+        if (cardFilters.none { it.key == normalized.key }) {
+            updateCardFilters(cardFilters + normalized)
+        }
+    }
+    fun removeCardFilter(filter: CardFilter) {
+        updateCardFilters(cardFilters.filterNot { it.key == filter.key })
+    }
+    fun toggleCardFilter(filter: CardFilter) {
+        if (cardFilters.any { it.key == filter.key }) removeCardFilter(filter)
+        else addCardFilter(filter)
+    }
+
     val tags = remember(cards) { cards.flatMap { it.tags }.distinct().sortedBy(::tagKey) }
     LaunchedEffect(tags) { filters = filters.filter { it in tags } }
-    val results = remember(cards, filters, query) { cards.filter { it.matches(query, filters) } }
+    val results = remember(cards, filters, cardFilters, query) {
+        cards.filter { it.matches(query, filters, cardFilters) }
+    }
     val selectedSet = remember(selectedIds) { selectedIds.toSet() }
     val selectedCards = remember(cards, selectedSet) { cards.filter { it.id in selectedSet } }
     val allResultsSelected = results.isNotEmpty() && results.all { it.id in selectedSet }
@@ -532,7 +560,9 @@ internal fun Library(album: Album, cards: List<Card>) {
     val newCount = remember(cards) { cards.count { it.isNew } }
 
     var titleHeightPx by rememberSaveable { mutableIntStateOf(with(density) { 54.dp.roundToPx() }) }
-    var headerHeightPx by rememberSaveable { mutableIntStateOf(with(density) { (if (tags.isNotEmpty()) 164.dp else 128.dp).roundToPx() }) }
+    var headerHeightPx by rememberSaveable {
+        mutableIntStateOf(with(density) { (if (tags.isNotEmpty() || cardFilters.isNotEmpty()) 164.dp else 128.dp).roundToPx() })
+    }
     var headerOffsetPx by rememberSaveable { mutableFloatStateOf(0f) }
     var snapJob by remember { mutableStateOf<Job?>(null) }
 
@@ -663,7 +693,11 @@ internal fun Library(album: Album, cards: List<Card>) {
                     )
                 } else {
                     Text("No postcards found", style = MaterialTheme.typography.titleLarge)
-                    TextButton({ query = ""; filters = emptyList() }) { Text("Clear filters") }
+                    TextButton({
+                        query = ""
+                        filters = emptyList()
+                        encodedCardFilters = emptyList()
+                    }) { Text("Clear filters") }
                 }
             }
         } else {
@@ -874,32 +908,86 @@ internal fun Library(album: Album, cards: List<Card>) {
                         }
                     }
                 }
-                TextField(
-                    query,
-                    { query = it; resetScroll() },
-                    Modifier.fillMaxWidth().padding(start = 14.dp, end = 14.dp, top = 6.dp),
-                    singleLine = true,
-                    shape = RoundedCornerShape(32.dp),
-                    placeholder = { Text("Search postcards") },
-                    leadingIcon = { Icon(Icons.Default.Search, null) },
-                    trailingIcon = {
-                        if (query.isNotEmpty()) IconButton({ query = ""; resetScroll() }) {
-                            Icon(Icons.Default.Close, "Clear search")
-                        }
-                    },
-                    keyboardOptions = KeyboardOptions(imeAction = ImeAction.Search),
-                    keyboardActions = KeyboardActions(onSearch = { focus.clearFocus() }),
-                    colors = TextFieldDefaults.colors(
-                        focusedContainerColor = MaterialTheme.colorScheme.surfaceContainer,
-                        unfocusedContainerColor = MaterialTheme.colorScheme.surfaceContainer,
-                        focusedIndicatorColor = Color.Transparent,
-                        unfocusedIndicatorColor = Color.Transparent
+                Row(
+                    Modifier
+                        .fillMaxWidth()
+                        .padding(start = 14.dp, end = 14.dp, top = 6.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    TextField(
+                        query,
+                        { query = it; resetScroll() },
+                        Modifier.weight(1f),
+                        singleLine = true,
+                        shape = RoundedCornerShape(32.dp),
+                        placeholder = { Text("Search postcards") },
+                        leadingIcon = { Icon(Icons.Default.Search, null) },
+                        trailingIcon = {
+                            if (query.isNotEmpty()) IconButton({ query = ""; resetScroll() }) {
+                                Icon(Icons.Default.Close, "Clear search")
+                            }
+                        },
+                        keyboardOptions = KeyboardOptions(imeAction = ImeAction.Search),
+                        keyboardActions = KeyboardActions(onSearch = { focus.clearFocus() }),
+                        colors = TextFieldDefaults.colors(
+                            focusedContainerColor = MaterialTheme.colorScheme.surfaceContainer,
+                            unfocusedContainerColor = MaterialTheme.colorScheme.surfaceContainer,
+                            focusedIndicatorColor = Color.Transparent,
+                            unfocusedIndicatorColor = Color.Transparent
+                        )
                     )
-                )
-                if (tags.isNotEmpty()) {
+                    val hasFieldFilters = cardFilters.isNotEmpty()
+                    Box(contentAlignment = Alignment.Center) {
+                        FilledTonalIconButton(
+                            onClick = {
+                                focus.clearFocus()
+                                haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                                showFilterSheet = true
+                            },
+                            modifier = Modifier.size(52.dp).semantics { contentDescription = "Filter postcards" },
+                            shape = CircleShape,
+                            colors = IconButtonDefaults.filledTonalIconButtonColors(
+                                containerColor = if (hasFieldFilters) MaterialTheme.colorScheme.primaryContainer
+                                else MaterialTheme.colorScheme.surfaceContainer,
+                                contentColor = if (hasFieldFilters) MaterialTheme.colorScheme.onPrimaryContainer
+                                else MaterialTheme.colorScheme.onSurfaceVariant
+                            )
+                        ) {
+                            FilterListIcon(Modifier.size(21.dp))
+                        }
+                        if (hasFieldFilters) {
+                            Badge(
+                                modifier = Modifier.align(Alignment.TopEnd).offset(x = (-1).dp, y = 1.dp),
+                                containerColor = MaterialTheme.colorScheme.primary,
+                                contentColor = MaterialTheme.colorScheme.onPrimary
+                            ) {
+                                Text(cardFilters.size.toString(), fontSize = 10.sp)
+                            }
+                        }
+                    }
+                }
+                if (tags.isNotEmpty() || cardFilters.isNotEmpty()) {
                     LazyRow(contentPadding = PaddingValues(horizontal = 12.dp)) {
-                        item(key = "__all__") { TagBadge("All", filters.isEmpty()) { filters = emptyList(); resetScroll() } }
-                        items(tags, key = { it }) { tag ->
+                        item(key = "__all__") {
+                            TagBadge("All", filters.isEmpty() && cardFilters.isEmpty()) {
+                                filters = emptyList()
+                                encodedCardFilters = emptyList()
+                                resetScroll()
+                            }
+                        }
+                        items(cardFilters, key = { "filter:${it.key}" }) { filter ->
+                            RemovableFilterBadge(
+                                text = filter.chipLabel,
+                                modifier = Modifier.animateItem(),
+                                onRemove = {
+                                    haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                                    removeCardFilter(filter)
+                                    resetScroll()
+                                }
+                            )
+                        }
+                        items(tags, key = { "tag:$it" }) { tag ->
                             TagBadge(if (tag == "All") "#All" else tag, tag in filters) {
                                 filters = if (tag in filters) filters - tag else filters + tag
                                 resetScroll()
@@ -925,7 +1013,7 @@ internal fun Library(album: Album, cards: List<Card>) {
             ExtendedFloatingActionButton(
                 onClick = {
                     focus.clearFocus()
-                    query = ""; filters = emptyList()
+                    query = ""; filters = emptyList(); encodedCardFilters = emptyList()
                     resetScroll()
                     album.scanning = true
                 },
@@ -981,6 +1069,32 @@ internal fun Library(album: Album, cards: List<Card>) {
                 }
             }
         }
+    }
+
+    if (showFilterSheet) {
+        LibraryFilterSheet(
+            cards = cards,
+            query = query,
+            tagFilters = filters,
+            activeFilters = cardFilters,
+            onToggleFilter = { filter ->
+                toggleCardFilter(filter)
+                resetScroll()
+            },
+            onAddFilter = { filter ->
+                addCardFilter(filter)
+                resetScroll()
+            },
+            onRemoveFilter = { filter ->
+                removeCardFilter(filter)
+                resetScroll()
+            },
+            onClearAll = {
+                encodedCardFilters = emptyList()
+                resetScroll()
+            },
+            onDismiss = { showFilterSheet = false }
+        )
     }
 
     exportTargets?.let { targets ->
@@ -1073,6 +1187,351 @@ private fun TagBadge(text: String, selected: Boolean, click: () -> Unit) {
     }
 }
 
+@Composable
+private fun RemovableFilterBadge(
+    text: String,
+    modifier: Modifier = Modifier,
+    onRemove: () -> Unit
+) {
+    val colors = MaterialTheme.colorScheme
+    Box(
+        modifier
+            .heightIn(min = 48.dp)
+            .clickable(onClick = onRemove)
+            .padding(horizontal = 3.dp)
+            .semantics { contentDescription = "Remove filter $text" },
+        contentAlignment = Alignment.Center
+    ) {
+        Row(
+            Modifier
+                .clip(RoundedCornerShape(16.dp))
+                .background(colors.primaryContainer)
+                .border(1.dp, colors.primary.copy(alpha = 0.45f), RoundedCornerShape(16.dp))
+                .heightIn(min = 26.dp)
+                .padding(start = 10.dp, end = 6.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(4.dp)
+        ) {
+            Text(
+                text,
+                fontSize = 12.sp,
+                fontWeight = FontWeight.Medium,
+                color = colors.onPrimaryContainer,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+                modifier = Modifier.widthIn(max = 180.dp)
+            )
+            Icon(
+                Icons.Default.Close,
+                contentDescription = "Remove filter",
+                modifier = Modifier.size(14.dp),
+                tint = colors.onPrimaryContainer
+            )
+        }
+    }
+}
+
+@OptIn(ExperimentalMaterial3Api::class, ExperimentalLayoutApi::class)
+@Composable
+private fun LibraryFilterSheet(
+    cards: List<Card>,
+    query: String,
+    tagFilters: List<String>,
+    activeFilters: List<CardFilter>,
+    onToggleFilter: (CardFilter) -> Unit,
+    onAddFilter: (CardFilter) -> Unit,
+    onRemoveFilter: (CardFilter) -> Unit,
+    onClearAll: () -> Unit,
+    onDismiss: () -> Unit
+) {
+    val haptic = LocalHapticFeedback.current
+    val optionsByField = remember(cards) {
+        FilterField.entries.associateWith { filterOptionsFor(cards, it) }
+    }
+    var selectedField by remember { mutableStateOf(FilterField.COMPANY) }
+    var draft by remember(selectedField) { mutableStateOf("") }
+    val activeKeys = remember(activeFilters) { activeFilters.mapTo(HashSet()) { it.key } }
+    val allOptions = optionsByField[selectedField].orEmpty()
+    val filteredOptions = remember(allOptions, draft) {
+        if (draft.isBlank()) allOptions
+        else allOptions.filter { substringMatches(it.value, draft) }
+    }
+    val pendingDraftFilter = remember(selectedField, draft) {
+        draft.trim().takeIf(String::isNotEmpty)?.let { CardFilter(selectedField, it) }
+    }
+    val pendingMatchCount = remember(cards, pendingDraftFilter) {
+        if (pendingDraftFilter == null) 0 else cards.count { pendingDraftFilter.matches(it) }
+    }
+    val effectiveFilters = remember(activeFilters, pendingDraftFilter) {
+        if (pendingDraftFilter == null || pendingDraftFilter.key in activeKeys) activeFilters
+        else activeFilters + pendingDraftFilter
+    }
+    val previewMatchCount = remember(cards, query, tagFilters, effectiveFilters) {
+        cards.count { it.matches(query, tagFilters, effectiveFilters) }
+    }
+
+    fun submitDraft() {
+        val pending = pendingDraftFilter ?: return
+        haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+        onAddFilter(pending)
+        draft = ""
+    }
+
+    ModalBottomSheet(
+        onDismissRequest = onDismiss,
+        sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
+    ) {
+        Column(
+            Modifier
+                .fillMaxWidth()
+                .imePadding()
+                .navigationBarsPadding()
+                .padding(horizontal = 18.dp),
+            verticalArrangement = Arrangement.spacedBy(12.dp)
+        ) {
+            Row(
+                Modifier.fillMaxWidth(),
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Text(
+                    if (activeFilters.isEmpty()) "Filter postcards" else "Filter postcards (${activeFilters.size})",
+                    Modifier.weight(1f),
+                    style = MaterialTheme.typography.titleLarge,
+                    fontWeight = FontWeight.Medium
+                )
+                if (activeFilters.isNotEmpty()) {
+                    TextButton(onClick = {
+                        haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                        onClearAll()
+                    }) {
+                        Text("Clear all")
+                    }
+                }
+                IconButton(onDismiss) {
+                    Icon(Icons.Default.Close, "Close filters")
+                }
+            }
+
+            if (activeFilters.isNotEmpty()) {
+                FlowRow(
+                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                    verticalArrangement = Arrangement.spacedBy(6.dp)
+                ) {
+                    for (filter in activeFilters) {
+                        Surface(
+                            onClick = {
+                                haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                                onRemoveFilter(filter)
+                            },
+                            shape = RoundedCornerShape(14.dp),
+                            color = MaterialTheme.colorScheme.primaryContainer,
+                            border = BorderStroke(1.dp, MaterialTheme.colorScheme.primary.copy(alpha = 0.45f))
+                        ) {
+                            Row(
+                                Modifier.padding(start = 10.dp, end = 6.dp, top = 5.dp, bottom = 5.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(4.dp)
+                            ) {
+                                Text(
+                                    filter.chipLabel,
+                                    style = MaterialTheme.typography.labelMedium,
+                                    color = MaterialTheme.colorScheme.onPrimaryContainer,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis,
+                                    modifier = Modifier.widthIn(max = 220.dp)
+                                )
+                                Icon(
+                                    Icons.Default.Close,
+                                    contentDescription = "Remove ${filter.chipLabel}",
+                                    modifier = Modifier.size(14.dp),
+                                    tint = MaterialTheme.colorScheme.onPrimaryContainer
+                                )
+                            }
+                        }
+                    }
+                }
+            }
+
+            // Field selector strip (Company / Department / Job title / Name / Contact / Address)
+            LazyRow(
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                items(FilterField.entries, key = { it.name }) { field ->
+                    val selected = selectedField == field
+                    val activeInField = activeFilters.count { it.field == field }
+                    val label = if (activeInField > 0) "${field.label} ($activeInField)" else field.label
+                    FilterChip(
+                        selected = selected,
+                        onClick = {
+                            haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                            selectedField = field
+                        },
+                        label = { Text(label) }
+                    )
+                }
+            }
+
+            // Quick search / custom value add bar
+            Row(
+                Modifier.fillMaxWidth(),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
+                OutlinedTextField(
+                    value = draft,
+                    onValueChange = { draft = it },
+                    modifier = Modifier.weight(1f),
+                    placeholder = {
+                        Text(
+                            selectedField.placeholder,
+                            maxLines = 1,
+                            softWrap = false,
+                            overflow = TextOverflow.Ellipsis
+                        )
+                    },
+                    singleLine = true,
+                    maxLines = 1,
+                    keyboardOptions = KeyboardOptions(imeAction = ImeAction.Done),
+                    keyboardActions = KeyboardActions(onDone = { submitDraft() }),
+                    trailingIcon = {
+                        if (draft.isNotEmpty()) {
+                            IconButton({ draft = "" }) {
+                                Icon(Icons.Default.Close, "Clear filter input")
+                            }
+                        }
+                    }
+                )
+                Button(
+                    onClick = ::submitDraft,
+                    enabled = draft.isNotBlank(),
+                    contentPadding = PaddingValues(horizontal = 16.dp, vertical = 14.dp)
+                ) {
+                    Text("Add")
+                }
+            }
+
+            // Pickable substring action + existing values for the chosen field
+            Column(
+                Modifier
+                    .weight(1f, fill = false)
+                    .heightIn(max = 260.dp)
+                    .verticalScroll(rememberScrollState()),
+                verticalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
+                if (pendingDraftFilter != null && pendingDraftFilter.key !in activeKeys) {
+                    Surface(
+                        onClick = ::submitDraft,
+                        shape = RoundedCornerShape(12.dp),
+                        color = MaterialTheme.colorScheme.secondaryContainer,
+                        border = BorderStroke(1.dp, MaterialTheme.colorScheme.primary.copy(alpha = 0.45f))
+                    ) {
+                        Row(
+                            Modifier.padding(horizontal = 12.dp, vertical = 9.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(6.dp)
+                        ) {
+                            Icon(
+                                Icons.Default.Add,
+                                contentDescription = null,
+                                modifier = Modifier.size(16.dp),
+                                tint = MaterialTheme.colorScheme.onSecondaryContainer
+                            )
+                            Text(
+                                "Contains \"${pendingDraftFilter.cleanValue}\"",
+                                style = MaterialTheme.typography.bodyMedium,
+                                fontWeight = FontWeight.Medium,
+                                color = MaterialTheme.colorScheme.onSecondaryContainer,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                                modifier = Modifier.weight(1f, fill = false)
+                            )
+                            Text(
+                                "· $pendingMatchCount",
+                                style = MaterialTheme.typography.labelMedium,
+                                color = MaterialTheme.colorScheme.onSecondaryContainer.copy(alpha = 0.78f)
+                            )
+                        }
+                    }
+                }
+                if (filteredOptions.isEmpty()) {
+                    if (pendingDraftFilter == null) {
+                        Text(
+                            "No saved ${selectedField.label.lowercase()} values yet — type any keyword above to match.",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            modifier = Modifier.padding(vertical = 8.dp)
+                        )
+                    }
+                } else {
+                    FlowRow(
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        verticalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        for (option in filteredOptions) {
+                            val candidate = CardFilter(selectedField, option.value)
+                            val isSelected = candidate.key in activeKeys
+                            Surface(
+                                onClick = {
+                                    haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                                    onToggleFilter(candidate)
+                                },
+                                shape = RoundedCornerShape(12.dp),
+                                color = if (isSelected) MaterialTheme.colorScheme.primaryContainer
+                                else MaterialTheme.colorScheme.surfaceContainerHigh,
+                                border = if (isSelected) BorderStroke(1.5.dp, MaterialTheme.colorScheme.primary) else null
+                            ) {
+                                Row(
+                                    Modifier.padding(horizontal = 12.dp, vertical = 8.dp),
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.spacedBy(6.dp)
+                                ) {
+                                    Text(
+                                        option.value,
+                                        style = MaterialTheme.typography.bodyMedium,
+                                        fontWeight = if (isSelected) FontWeight.SemiBold else FontWeight.Normal,
+                                        color = if (isSelected) MaterialTheme.colorScheme.onPrimaryContainer
+                                        else MaterialTheme.colorScheme.onSurface,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis,
+                                        modifier = Modifier.widthIn(max = 220.dp)
+                                    )
+                                    if (option.count > 1) {
+                                        Text(
+                                            option.count.toString(),
+                                            style = MaterialTheme.typography.labelSmall,
+                                            color = if (isSelected) MaterialTheme.colorScheme.onPrimaryContainer.copy(alpha = 0.78f)
+                                            else MaterialTheme.colorScheme.onSurfaceVariant
+                                        )
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
+            Button(
+                onClick = {
+                    if (pendingDraftFilter != null && pendingDraftFilter.key !in activeKeys) {
+                        onAddFilter(pendingDraftFilter)
+                    }
+                    onDismiss()
+                },
+                modifier = Modifier.fillMaxWidth().padding(top = 4.dp, bottom = 14.dp),
+                contentPadding = PaddingValues(vertical = 13.dp)
+            ) {
+                val countLabel = if (previewMatchCount == 1) "1 postcard" else "$previewMatchCount postcards"
+                Text(
+                    if (pendingDraftFilter != null && pendingDraftFilter.key !in activeKeys) "Apply & show $countLabel"
+                    else "Show $countLabel",
+                    fontWeight = FontWeight.Medium
+                )
+            }
+        }
+    }
+}
+
 @OptIn(ExperimentalFoundationApi::class)
 @Composable
 private fun Tile(
@@ -1157,17 +1616,29 @@ private fun Tile(
                         .height(minOf(maxWidth / aspect, maxHeight))
                     Photo(thumbnail, card.label, frame.clip(RoundedCornerShape(photoCorner)), album.thumbnails)
                 }
+                val heading = card.displayTitle
                 when {
                     columns <= 2 -> {
                         Column(Modifier.fillMaxWidth().padding(start = 9.dp, end = 4.dp, top = 6.dp, bottom = 7.dp)) {
                             Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
-                                Text(
-                                    card.label,
-                                    Modifier.weight(1f),
-                                    maxLines = 1,
-                                    overflow = TextOverflow.Ellipsis,
-                                    fontWeight = FontWeight.Medium
-                                )
+                                if (heading.isNotEmpty()) {
+                                    Text(
+                                        heading,
+                                        Modifier.weight(1f),
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis,
+                                        fontWeight = FontWeight.Medium
+                                    )
+                                } else {
+                                    Text(
+                                        subtitle,
+                                        Modifier.weight(1f),
+                                        style = MaterialTheme.typography.bodySmall,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis,
+                                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                                    )
+                                }
                                 if (!selectionMode) {
                                     Box(
                                         Modifier
@@ -1186,14 +1657,16 @@ private fun Tile(
                                     }
                                 }
                             }
-                            Text(
-                                subtitle,
-                                Modifier.padding(end = 5.dp),
-                                style = MaterialTheme.typography.bodySmall,
-                                maxLines = 1,
-                                overflow = TextOverflow.Ellipsis,
-                                color = MaterialTheme.colorScheme.onSurfaceVariant
-                            )
+                            if (heading.isNotEmpty()) {
+                                Text(
+                                    subtitle,
+                                    Modifier.padding(end = 5.dp),
+                                    style = MaterialTheme.typography.bodySmall,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                                )
+                            }
                             if (card.tags.isNotEmpty()) Text(
                                 card.tags.first() + if (card.tags.size > 1) "  +" + (card.tags.size - 1) else "",
                                 Modifier.padding(top = 4.dp, end = 5.dp),
@@ -1205,14 +1678,16 @@ private fun Tile(
                         }
                     }
                     columns == 3 -> {
-                        Text(
-                            card.label,
-                            Modifier.fillMaxWidth().padding(horizontal = 7.dp, vertical = 5.dp),
-                            style = MaterialTheme.typography.labelMedium,
-                            fontWeight = FontWeight.Medium,
-                            maxLines = 1,
-                            overflow = TextOverflow.Ellipsis
-                        )
+                        if (heading.isNotEmpty()) {
+                            Text(
+                                heading,
+                                Modifier.fillMaxWidth().padding(horizontal = 7.dp, vertical = 5.dp),
+                                style = MaterialTheme.typography.labelMedium,
+                                fontWeight = FontWeight.Medium,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis
+                            )
+                        }
                     }
                 }
             }
@@ -1276,7 +1751,8 @@ private fun Tile(
     }
     if (options && !selectionMode) {
         val sheetSubtitle = buildList {
-            if (card.name.isNotBlank()) add(card.name)
+            if (card.title.isNotBlank() && card.name.isNotBlank()) add(card.name)
+            else if (card.title.isBlank() && card.name.isNotBlank() && card.company.isNotBlank()) add(card.company)
             add(if (card.back != null) "Both sides" else "Front only")
         }.joinToString(" · ")
         CardOptionsSheet(

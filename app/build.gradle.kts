@@ -7,8 +7,8 @@ plugins {
 android {
     namespace = "app.postsnap"
     compileSdk = 35
-    val customVersionName = (findProperty("versionName") as String?)?.takeIf { it.isNotBlank() } ?: "0.1.1"
-    val customVersionCode = (findProperty("versionCode") as String?)?.toIntOrNull() ?: 101
+    val customVersionName = (findProperty("versionName") as String?)?.takeIf { it.isNotBlank() } ?: "0.1.2"
+    val customVersionCode = (findProperty("versionCode") as String?)?.toIntOrNull() ?: 102
     defaultConfig {
         applicationId = "app.postsnap"
         minSdk = 26

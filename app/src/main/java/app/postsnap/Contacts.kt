@@ -242,6 +242,27 @@ private val pickSplit = Regex("""(?:\s*[/|·•、;；,，]\s*|\s+)""")
 
 data class InlineToken(val text: String, val selectable: Boolean = true)
 
+// Join user-picked word chips strictly in the exact order tapped:
+// - Never inserts extra spaces/newlines for CJK text, punctuation, or URL fragments.
+// - Inserts a single space only between adjacent ASCII words/punctuation boundaries (e.g. "Creative" + "Director").
+internal fun joinPickedTokens(tokens: List<String>): String {
+    val clean = tokens.map(String::trim).filter(String::isNotEmpty)
+    if (clean.isEmpty()) return ""
+    val sb = StringBuilder(clean[0])
+    for (i in 1 until clean.size) {
+        val prev = clean[i - 1]
+        val next = clean[i]
+        val a = prev.last()
+        val b = next.first()
+        val needsSpace = a.code < 128 && b.code < 128 &&
+            (a.isLetterOrDigit() || a in ",.;:!?") &&
+            b.isLetterOrDigit()
+        if (needsSpace) sb.append(' ')
+        sb.append(next)
+    }
+    return sb.toString()
+}
+
 internal fun extractHandles(vararg sides: String): List<String> = buildList {
     for (side in sides) {
         for (line in side.lineSequence()) {

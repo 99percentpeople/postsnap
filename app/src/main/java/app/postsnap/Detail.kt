@@ -3,14 +3,20 @@ package app.postsnap
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.animateContentSize
 import androidx.compose.animation.core.Spring
+import androidx.compose.animation.core.animate
+import androidx.compose.animation.core.calculateTargetValue
 import androidx.compose.animation.core.spring
 import androidx.compose.animation.core.tween
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
+import androidx.compose.animation.rememberSplineBasedDecay
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.gestures.FlingBehavior
+import androidx.compose.foundation.gestures.ScrollScope
+import androidx.compose.foundation.gestures.ScrollableDefaults
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
@@ -31,9 +37,13 @@ import androidx.compose.ui.draw.clipToBounds
 import androidx.compose.ui.graphics.TransformOrigin
 import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.graphics.graphicsLayer
+import androidx.compose.ui.hapticfeedback.HapticFeedbackType
+import androidx.compose.ui.layout.LayoutCoordinates
 import androidx.compose.ui.layout.layout
+import androidx.compose.ui.layout.onGloballyPositioned
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
@@ -272,6 +282,47 @@ fun Detail(album: Album, card: Card, cards: List<Card>) {
         val heroHeight = minOf(396.dp, maxOf(heroWidth / frontAspect, heroWidth / backAspect))
         val heroHeightPx = with(density) { heroHeight.toPx() }
         val collapseSpanPx = (heroHeightPx + titleSlotPx).coerceAtLeast(1f)
+        val defaultFling = ScrollableDefaults.flingBehavior()
+        val flingDecay = rememberSplineBasedDecay<Float>()
+        val latestCollapseSpan by rememberUpdatedState(collapseSpanPx)
+        // Magnetic snap FlingBehavior: carries user velocity straight into either expanded (0)
+        // or fully docked Top Bar (collapseSpanPx) whenever a scroll or fling would rest in between.
+        val heroSnapFling = remember(scrollState, defaultFling, flingDecay) {
+            object : FlingBehavior {
+                override suspend fun ScrollScope.performFling(initialVelocity: Float): Float {
+                    val maxScroll = scrollState.maxValue.toFloat()
+                    val endTarget = minOf(latestCollapseSpan, maxScroll)
+                    if (endTarget < 24f) {
+                        return with(defaultFling) { performFling(initialVelocity) }
+                    }
+                    val cur = scrollState.value.toFloat()
+                    val predicted = flingDecay.calculateTargetValue(cur, initialVelocity)
+                    val restsInTransition = predicted > 0.5f && predicted < endTarget - 0.5f
+                    if (!restsInTransition) {
+                        return with(defaultFling) { performFling(initialVelocity) }
+                    }
+                    val snapTarget = when {
+                        initialVelocity > 260f -> endTarget
+                        initialVelocity < -260f -> 0f
+                        else -> if (predicted >= endTarget * 0.45f) endTarget else 0f
+                    }
+                    var prev = cur
+                    animate(
+                        initialValue = cur,
+                        targetValue = snapTarget,
+                        initialVelocity = initialVelocity.coerceIn(-2400f, 2400f),
+                        animationSpec = spring(dampingRatio = 0.88f, stiffness = 420f)
+                    ) { value, _ ->
+                        val delta = value - prev
+                        if (delta != 0f) {
+                            scrollBy(delta)
+                            prev = value
+                        }
+                    }
+                    return 0f
+                }
+            }
+        }
         val cardCollapsed by remember(collapseSpanPx) {
             derivedStateOf { scrollState.value > collapseSpanPx * 0.72f }
         }
@@ -414,6 +465,7 @@ fun Detail(album: Album, card: Card, cards: List<Card>) {
 
         // 3. Single continuous Title: centered below postcard (up to full content width) at rest,
         // gliding smoothly beside mini-postcard in Top Bar while adapting its max width cleanly.
+        val displayHeading = card.displayTitle
         Row(
             Modifier
                 .align(Alignment.TopStart)
@@ -440,6 +492,9 @@ fun Detail(album: Album, card: Card, cards: List<Card>) {
                     val s = 1f - (1f - collapsedTitleScale) * p
                     scaleX = s
                     scaleY = s
+                    if (displayHeading.isEmpty()) {
+                        alpha = (1f - p * 2.2f).coerceIn(0f, 1f)
+                    }
                     transformOrigin = TransformOrigin(0f, 0.5f)
                 }
                 .clip(RoundedCornerShape(8.dp))
@@ -448,10 +503,12 @@ fun Detail(album: Album, card: Card, cards: List<Card>) {
             verticalAlignment = Alignment.CenterVertically
         ) {
             Text(
-                card.label,
+                displayHeading.ifEmpty { "Add title" },
                 Modifier.weight(1f, fill = false),
                 style = MaterialTheme.typography.headlineSmall,
-                fontWeight = FontWeight.SemiBold,
+                fontWeight = if (displayHeading.isNotEmpty()) FontWeight.SemiBold else FontWeight.Normal,
+                color = if (displayHeading.isNotEmpty()) MaterialTheme.colorScheme.onSurface
+                else MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.62f),
                 maxLines = 1,
                 overflow = TextOverflow.Ellipsis
             )
@@ -488,7 +545,7 @@ fun Detail(album: Album, card: Card, cards: List<Card>) {
                 .fillMaxSize()
                 .padding(top = topBarHeight)
                 .clipToBounds()
-                .verticalScroll(scrollState)
+                .verticalScroll(scrollState, flingBehavior = heroSnapFling)
                 .imePadding()
                 .padding(horizontal = 16.dp)
         ) {
@@ -1519,201 +1576,205 @@ private fun QuickSelectTextAssigner(
     onAssignSocial: (String) -> Unit,
     onCopy: (String) -> Unit
 ) {
-    val lines = remember(text) {
-        text.lineSequence().map(String::trim).filter(String::isNotEmpty).map { it to tokenizeLine(it) }.toList()
-    }
-    var selectedIds by remember(text) { mutableStateOf(emptySet<Pair<Int, Int>>()) }
-    var trimming by remember(text) { mutableStateOf(false) }
-
-    val selectedBase = remember(lines, selectedIds) {
-        if (selectedIds.isEmpty()) return@remember ""
-        selectedIds
-            .groupBy { it.first }
-            .toSortedMap()
-            .entries
-            .joinToString("\n") { (lineIdx, pairs) ->
-                val rawLine = lines.getOrNull(lineIdx)?.first.orEmpty()
-                val tokens = lines.getOrNull(lineIdx)?.second.orEmpty()
-                val sortedTokens = pairs.map { it.second }.sorted().mapNotNull { tokens.getOrNull(it)?.text }
-                if (sortedTokens.size == 1) sortedTokens.first()
-                else {
-                    // Preserve original intervening separators when selecting multiple chunks on the same line.
-                    val firstStart = rawLine.indexOf(sortedTokens.first())
-                    val lastToken = sortedTokens.last()
-                    val lastStart = rawLine.lastIndexOf(lastToken)
-                    if (firstStart >= 0 && lastStart > firstStart) {
-                        rawLine.substring(firstStart, lastStart + lastToken.length).trim()
-                    } else sortedTokens.joinToString(" ")
+    val haptic = LocalHapticFeedback.current
+    val chips = remember(text) {
+        buildList {
+            text.lineSequence()
+                .map(String::trim)
+                .filter(String::isNotEmpty)
+                .forEachIndexed { lineIdx, line ->
+                    tokenizeForPick(line).forEachIndexed { tokIdx, token ->
+                        if (token.selectable && token.text.isNotBlank()) {
+                            add((lineIdx to tokIdx) to token.text)
+                        }
+                    }
                 }
-            }
+        }
+    }
+    val chipTextById = remember(chips) { chips.toMap() }
+    var selectedIds by remember(text) { mutableStateOf(emptyList<Pair<Int, Int>>()) }
+    var trimming by remember(text) { mutableStateOf(false) }
+    var flowCoords by remember(text) { mutableStateOf<LayoutCoordinates?>(null) }
+    val chipCoords = remember(text) { HashMap<Pair<Int, Int>, LayoutCoordinates>() }
+
+    val selectedBase = remember(chipTextById, selectedIds) {
+        joinPickedTokens(selectedIds.mapNotNull { chipTextById[it] })
     }
     var trimText by remember(selectedBase, trimming) { mutableStateOf(selectedBase) }
     val activeSelection = remember(selectedBase, trimming, trimText) {
         if (!trimming) selectedBase else trimText.trim()
     }
-    val anchorLine = selectedIds.maxOfOrNull { it.first } ?: -1
 
     fun clearSelection() {
-        selectedIds = emptySet()
+        selectedIds = emptyList()
         trimming = false
     }
 
+    val selectedSet = remember(selectedIds) { selectedIds.toSet() }
     Column(
         Modifier.fillMaxWidth().padding(top = 4.dp).animateContentSize(),
         verticalArrangement = Arrangement.spacedBy(8.dp)
     ) {
         Text(
-            "Tap text to fill fields · tap multiple to combine",
+            "Tap or hold & slide words in order to combine",
             style = MaterialTheme.typography.bodySmall,
             color = MaterialTheme.colorScheme.onSurfaceVariant
         )
-        lines.forEachIndexed { lineIdx, (_, tokens) ->
-            Column(Modifier.fillMaxWidth(), verticalArrangement = Arrangement.spacedBy(6.dp)) {
-                FlowRow(
-                    modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.spacedBy(6.dp),
-                    verticalArrangement = Arrangement.spacedBy(6.dp)
-                ) {
-                    tokens.forEachIndexed { tokIdx, token ->
-                        if (!token.selectable) {
-                            Box(
-                                Modifier.heightIn(min = 32.dp),
-                                contentAlignment = Alignment.CenterStart
-                            ) {
-                                Text(
-                                    token.text,
-                                    style = MaterialTheme.typography.bodySmall,
-                                    color = MaterialTheme.colorScheme.onSurfaceVariant
-                                )
-                            }
-                        } else {
-                            val id = lineIdx to tokIdx
-                            val isSelected = id in selectedIds
-                            val badge = remember(
-                                token.text, card.name, card.role, card.department, card.company, card.title, card.methods
-                            ) {
-                                assignedBadgeFor(token.text, card)
-                            }
-                            val bg = when {
-                                isSelected -> MaterialTheme.colorScheme.primaryContainer
-                                badge != null -> MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.42f)
-                                else -> MaterialTheme.colorScheme.surfaceContainerHigh
-                            }
-                            val shape = RoundedCornerShape(10.dp)
-                            val borderMod = if (isSelected) {
-                                Modifier.border(BorderStroke(1.5.dp, MaterialTheme.colorScheme.primary), shape)
-                            } else Modifier
-                            Row(
-                                modifier = Modifier
-                                    .clip(shape)
-                                    .background(bg)
-                                    .then(borderMod)
-                                    .clickable {
-                                        selectedIds = if (isSelected) selectedIds - id else selectedIds + id
-                                        trimming = false
-                                    }
-                                    .heightIn(min = 32.dp)
-                                    .padding(horizontal = 10.dp, vertical = 5.dp),
-                                verticalAlignment = Alignment.CenterVertically,
-                                horizontalArrangement = Arrangement.spacedBy(6.dp)
-                            ) {
-                                Text(
-                                    token.text,
-                                    style = MaterialTheme.typography.bodyMedium,
-                                    color = if (isSelected) MaterialTheme.colorScheme.onPrimaryContainer
-                                    else MaterialTheme.colorScheme.onSurface
-                                )
-                                if (badge != null) {
-                                    Text(
-                                        badge,
-                                        style = MaterialTheme.typography.labelSmall,
-                                        color = MaterialTheme.colorScheme.primary
-                                    )
-                                }
-                            }
+        FlowRow(
+            modifier = Modifier
+                .fillMaxWidth()
+                .onGloballyPositioned { flowCoords = it }
+                .wordDragSelect(
+                    key = text,
+                    hitTest = { pos ->
+                        val root = flowCoords?.takeIf { it.isAttached } ?: return@wordDragSelect null
+                        chipCoords.entries.firstOrNull { (_, c) ->
+                            c.isAttached && root.localBoundingBoxOf(c, clipBounds = false).contains(pos)
+                        }?.key
+                    },
+                    isPicked = { it in selectedSet },
+                    onToggle = { id ->
+                        haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                        selectedIds = if (id in selectedIds) selectedIds.filterNot { it == id } else selectedIds + id
+                        trimming = false
+                    },
+                    onSetPicked = { id, adding, withTick ->
+                        val currentlyIn = id in selectedIds
+                        if (adding != currentlyIn) {
+                            if (withTick) haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                            selectedIds = if (adding) selectedIds + id else selectedIds.filterNot { it == id }
+                            trimming = false
                         }
+                    },
+                    onHaptic = { haptic.performHapticFeedback(it) }
+                ),
+            horizontalArrangement = Arrangement.spacedBy(6.dp),
+            verticalArrangement = Arrangement.spacedBy(6.dp)
+        ) {
+            for ((id, word) in chips) {
+                val isSelected = id in selectedSet
+                val badge = remember(
+                    word, card.name, card.role, card.department, card.company, card.title, card.methods
+                ) {
+                    assignedBadgeFor(word, card)
+                }
+                val bg = when {
+                    isSelected -> MaterialTheme.colorScheme.primaryContainer
+                    badge != null -> MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.42f)
+                    else -> MaterialTheme.colorScheme.surfaceContainerHigh
+                }
+                val shape = RoundedCornerShape(10.dp)
+                val borderMod = if (isSelected) {
+                    Modifier.border(BorderStroke(1.5.dp, MaterialTheme.colorScheme.primary), shape)
+                } else Modifier
+                Row(
+                    modifier = Modifier
+                        .onGloballyPositioned { coords -> chipCoords[id] = coords }
+                        .clip(shape)
+                        .background(bg)
+                        .then(borderMod)
+                        .heightIn(min = 32.dp)
+                        .padding(horizontal = 10.dp, vertical = 5.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(6.dp)
+                ) {
+                    Text(
+                        word,
+                        style = MaterialTheme.typography.bodyMedium,
+                        color = if (isSelected) MaterialTheme.colorScheme.onPrimaryContainer
+                        else MaterialTheme.colorScheme.onSurface
+                    )
+                    if (badge != null) {
+                        Text(
+                            badge,
+                            style = MaterialTheme.typography.labelSmall,
+                            color = MaterialTheme.colorScheme.primary
+                        )
                     }
                 }
+            }
+        }
 
-                // Inline assignment bar opens right beneath the tapped line (zero separation from text).
-                AnimatedVisibility(visible = lineIdx == anchorLine && activeSelection.isNotEmpty()) {
-                    Surface(
-                        shape = RoundedCornerShape(14.dp),
-                        color = MaterialTheme.colorScheme.surfaceContainerHigh,
-                        border = BorderStroke(1.dp, MaterialTheme.colorScheme.primary.copy(alpha = 0.35f)),
-                        modifier = Modifier.fillMaxWidth()
+        // Inline assignment bar opens directly below the unified word flow, showing the exact assembled preview.
+        AnimatedVisibility(visible = activeSelection.isNotEmpty()) {
+            Surface(
+                shape = RoundedCornerShape(14.dp),
+                color = MaterialTheme.colorScheme.surfaceContainerHigh,
+                border = BorderStroke(1.dp, MaterialTheme.colorScheme.primary.copy(alpha = 0.35f)),
+                modifier = Modifier.fillMaxWidth()
+            ) {
+                Column(Modifier.padding(10.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Row(
+                        Modifier.fillMaxWidth(),
+                        verticalAlignment = Alignment.CenterVertically
                     ) {
-                        Column(Modifier.padding(10.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                            Row(
-                                Modifier.fillMaxWidth(),
-                                verticalAlignment = Alignment.CenterVertically
+                        Text(
+                            if (trimming) "Edit selected text" else activeSelection,
+                            Modifier.weight(1f),
+                            style = MaterialTheme.typography.bodyMedium,
+                            fontWeight = FontWeight.Medium,
+                            color = MaterialTheme.colorScheme.onSurface,
+                            maxLines = 2,
+                            overflow = TextOverflow.Ellipsis
+                        )
+                        TextButton(
+                            onClick = { trimming = !trimming },
+                            contentPadding = PaddingValues(horizontal = 8.dp, vertical = 0.dp)
+                        ) {
+                            Text(if (trimming) "Reset" else "Edit")
+                        }
+                        TextButton(
+                            onClick = { onCopy(activeSelection); clearSelection() },
+                            contentPadding = PaddingValues(horizontal = 8.dp, vertical = 0.dp)
+                        ) {
+                            Text("Copy")
+                        }
+                        IconButton(::clearSelection, Modifier.size(30.dp)) {
+                            Icon(Icons.Default.Close, "Clear selection", Modifier.size(16.dp))
+                        }
+                    }
+                    if (trimming) {
+                        OutlinedTextField(
+                            value = trimText,
+                            onValueChange = { trimText = it },
+                            modifier = Modifier.fillMaxWidth(),
+                            maxLines = 4
+                        )
+                    }
+                    FlowRow(
+                        horizontalArrangement = Arrangement.spacedBy(6.dp),
+                        verticalArrangement = Arrangement.spacedBy(6.dp)
+                    ) {
+                        val targets = listOf(
+                            PickTarget.NAME, PickTarget.ROLE, PickTarget.DEPARTMENT, PickTarget.COMPANY,
+                            PickTarget.ADDRESS, PickTarget.PHONE, PickTarget.EMAIL, PickTarget.TITLE,
+                            PickTarget.NOTES
+                        )
+                        for (target in targets) {
+                            Surface(
+                                onClick = { onAssign(target, activeSelection); clearSelection() },
+                                shape = RoundedCornerShape(10.dp),
+                                color = MaterialTheme.colorScheme.primaryContainer
                             ) {
                                 Text(
-                                    if (trimming) "Edit selected text" else "Fill into field",
-                                    Modifier.weight(1f),
-                                    style = MaterialTheme.typography.labelMedium,
-                                    color = MaterialTheme.colorScheme.primary
-                                )
-                                TextButton(
-                                    onClick = { trimming = !trimming },
-                                    contentPadding = PaddingValues(horizontal = 8.dp, vertical = 0.dp)
-                                ) {
-                                    Text(if (trimming) "Reset" else "Edit")
-                                }
-                                TextButton(
-                                    onClick = { onCopy(activeSelection); clearSelection() },
-                                    contentPadding = PaddingValues(horizontal = 8.dp, vertical = 0.dp)
-                                ) {
-                                    Text("Copy")
-                                }
-                                IconButton(::clearSelection, Modifier.size(30.dp)) {
-                                    Icon(Icons.Default.Close, "Clear selection", Modifier.size(16.dp))
-                                }
-                            }
-                            if (trimming) {
-                                OutlinedTextField(
-                                    value = trimText,
-                                    onValueChange = { trimText = it },
-                                    modifier = Modifier.fillMaxWidth(),
-                                    maxLines = 4
+                                    target.title,
+                                    Modifier.padding(horizontal = 11.dp, vertical = 6.dp),
+                                    style = MaterialTheme.typography.labelLarge,
+                                    color = MaterialTheme.colorScheme.onPrimaryContainer
                                 )
                             }
-                            FlowRow(
-                                horizontalArrangement = Arrangement.spacedBy(6.dp),
-                                verticalArrangement = Arrangement.spacedBy(6.dp)
-                            ) {
-                                val targets = listOf(
-                                    PickTarget.NAME, PickTarget.ROLE, PickTarget.DEPARTMENT, PickTarget.COMPANY,
-                                    PickTarget.ADDRESS, PickTarget.PHONE, PickTarget.EMAIL, PickTarget.TITLE,
-                                    PickTarget.NOTES
-                                )
-                                for (target in targets) {
-                                    Surface(
-                                        onClick = { onAssign(target, activeSelection); clearSelection() },
-                                        shape = RoundedCornerShape(10.dp),
-                                        color = MaterialTheme.colorScheme.primaryContainer
-                                    ) {
-                                        Text(
-                                            target.title,
-                                            Modifier.padding(horizontal = 11.dp, vertical = 6.dp),
-                                            style = MaterialTheme.typography.labelLarge,
-                                            color = MaterialTheme.colorScheme.onPrimaryContainer
-                                        )
-                                    }
-                                }
-                                Surface(
-                                    onClick = { onAssignSocial(activeSelection); clearSelection() },
-                                    shape = RoundedCornerShape(10.dp),
-                                    color = MaterialTheme.colorScheme.primaryContainer
-                                ) {
-                                    Text(
-                                        "Social…",
-                                        Modifier.padding(horizontal = 11.dp, vertical = 6.dp),
-                                        style = MaterialTheme.typography.labelLarge,
-                                        color = MaterialTheme.colorScheme.onPrimaryContainer
-                                    )
-                                }
-                            }
+                        }
+                        Surface(
+                            onClick = { onAssignSocial(activeSelection); clearSelection() },
+                            shape = RoundedCornerShape(10.dp),
+                            color = MaterialTheme.colorScheme.primaryContainer
+                        ) {
+                            Text(
+                                "Social…",
+                                Modifier.padding(horizontal = 11.dp, vertical = 6.dp),
+                                style = MaterialTheme.typography.labelLarge,
+                                color = MaterialTheme.colorScheme.onPrimaryContainer
+                            )
                         }
                     }
                 }
@@ -1799,11 +1860,23 @@ private fun EditSheet(
                     TextButton({ text = side.raw; original = true }) { Text("Restore recognized text") }
                 }
                 else -> {
+                    val titleFallback = card.name.trim().ifBlank { card.company.trim() }
                     OutlinedTextField(
                         text, { text = it.take(80) }, Modifier.fillMaxWidth(),
                         singleLine = true,
-                        label = { Text("Postcard title") },
-                        placeholder = { Text(card.autoLabel) },
+                        label = { Text("Title (optional)") },
+                        placeholder = {
+                            Text(
+                                if (titleFallback.isNotEmpty()) "Leave blank to use \"$titleFallback\""
+                                else "Leave blank for no title",
+                                maxLines = 1,
+                                softWrap = false,
+                                overflow = TextOverflow.Ellipsis
+                            )
+                        },
+                        supportingText = if (titleFallback.isNotEmpty() && text.isBlank()) {
+                            { Text("Blank title will show \"$titleFallback\"") }
+                        } else null,
                         trailingIcon = {
                             if (text.isNotEmpty()) {
                                 IconButton({ text = "" }) { Icon(Icons.Default.Close, "Clear title") }

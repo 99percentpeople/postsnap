@@ -493,3 +493,15 @@ fun FilterMagicIcon(modifier: Modifier = Modifier.size(20.dp)) {
         drawCircle(color, 4.6f * w, Offset(15.4f * w, 14.4f * w), style = stroke)
     }
 }
+
+@Composable
+fun FilterListIcon(modifier: Modifier = Modifier.size(20.dp)) {
+    val color = LocalContentColor.current
+    Canvas(modifier) {
+        val w = size.width / 24f
+        val stroke = 1.9f * w
+        drawLine(color, Offset(4f * w, 7f * w), Offset(20f * w, 7f * w), stroke, StrokeCap.Round)
+        drawLine(color, Offset(7f * w, 12f * w), Offset(17f * w, 12f * w), stroke, StrokeCap.Round)
+        drawLine(color, Offset(10f * w, 17f * w), Offset(14f * w, 17f * w), stroke, StrokeCap.Round)
+    }
+}

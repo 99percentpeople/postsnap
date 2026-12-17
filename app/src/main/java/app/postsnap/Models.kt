@@ -36,7 +36,8 @@ data class Card(
 ) {
     val contact get() = methods.joinToString("\n") { it.value }
     val autoLabel get() = front.text.lineSequence().firstOrNull { it.isNotBlank() }?.take(54) ?: "Postcard #$id"
-    val label get() = title.ifBlank { autoLabel }
+    val displayTitle get() = title.trim().ifBlank { name.trim() }.ifBlank { company.trim() }
+    val label get() = displayTitle.ifBlank { "Postcard #$id" }
     val searchable by lazy {
         normalize(listOf(
             label, title, name, role, department, company,
@@ -44,8 +45,115 @@ data class Card(
             notes, front.text, back?.text.orEmpty(), tags.joinToString(" ")
         ).joinToString("\n"))
     }
-    fun matches(query: String, filters: Collection<String>): Boolean =
-        tags.containsAll(filters) && normalize(query) in searchable
+    fun matches(
+        query: String,
+        filters: Collection<String>,
+        fieldFilters: Collection<CardFilter> = emptyList()
+    ): Boolean {
+        if (!tags.containsAll(filters)) return false
+        if (!substringMatchesNormalized(searchable, query)) return false
+        if (fieldFilters.isEmpty()) return true
+        return fieldFilters.groupBy { it.field }.all { (_, group) ->
+            group.any { it.matches(this) }
+        }
+    }
+}
+
+internal fun substringMatchesNormalized(normTarget: String, pattern: String): Boolean {
+    val cleanPattern = pattern.trim()
+    if (cleanPattern.isEmpty()) return true
+    if (normTarget.isEmpty()) return false
+    val fullNeedle = normalize(cleanPattern)
+    if (fullNeedle.isEmpty()) return true
+    if (fullNeedle in normTarget) return true
+    val parts = cleanPattern.split(Regex("\\s+")).map(::normalize).filter(String::isNotEmpty)
+    return parts.size > 1 && parts.all { it in normTarget }
+}
+
+internal fun substringMatches(target: String, pattern: String): Boolean =
+    substringMatchesNormalized(normalize(target), pattern)
+
+enum class FilterField(val label: String, val shortLabel: String, val placeholder: String) {
+    COMPANY("Company", "Org", "Contains keyword, e.g. Studio"),
+    DEPARTMENT("Department", "Dept", "Contains keyword, e.g. Design"),
+    ROLE("Job title", "Role", "Contains keyword, e.g. Manager"),
+    NAME("Name", "Name", "Contains keyword, e.g. Alice"),
+    PLATFORM("Contact", "Contact", "Platform, phone, email, or handle"),
+    ADDRESS("Address", "Addr", "Contains city, street, or area"),
+    TITLE("Title", "Title", "Contains title keyword"),
+    NOTES("Notes", "Notes", "Contains notes keyword");
+}
+
+data class CardFilter(
+    val field: FilterField,
+    val value: String
+) {
+    val cleanValue: String get() = value.trim()
+    val key: String get() = "${this.field.name}|${normalize(cleanValue)}"
+    val chipLabel: String get() = "${this.field.shortLabel}: $cleanValue"
+
+    fun matches(card: Card): Boolean {
+        if (cleanValue.isEmpty()) return true
+        return when (field) {
+            FilterField.COMPANY -> substringMatches(card.company, cleanValue)
+            FilterField.DEPARTMENT -> substringMatches(card.department, cleanValue)
+            FilterField.ROLE -> substringMatches(card.role, cleanValue)
+            FilterField.NAME -> substringMatches(card.name, cleanValue)
+            FilterField.PLATFORM -> card.methods.any { method ->
+                method.type != ContactType.ADDRESS && (
+                    substringMatches(method.platform, cleanValue) ||
+                        substringMatches(method.value, cleanValue)
+                )
+            }
+            FilterField.ADDRESS -> card.methods.any { method ->
+                method.type == ContactType.ADDRESS && substringMatches(method.value, cleanValue)
+            }
+            FilterField.TITLE -> substringMatches(card.title, cleanValue)
+            FilterField.NOTES -> substringMatches(card.notes, cleanValue)
+        }
+    }
+
+    fun encode(): String = "${field.name}|$cleanValue"
+
+    companion object {
+        fun decode(raw: String): CardFilter? {
+            val idx = raw.indexOf('|')
+            if (idx <= 0 || idx >= raw.lastIndex) return null
+            val field = FilterField.entries.firstOrNull { it.name == raw.substring(0, idx) } ?: return null
+            val value = raw.substring(idx + 1).trim()
+            return if (value.isNotEmpty()) CardFilter(field, value) else null
+        }
+    }
+}
+
+internal data class FilterOption(val value: String, val count: Int)
+
+internal fun filterOptionsFor(cards: List<Card>, field: FilterField): List<FilterOption> {
+    val counts = LinkedHashMap<String, Pair<String, Int>>()
+    for (card in cards) {
+        val rawValues: List<String> = when (field) {
+            FilterField.COMPANY -> listOf(card.company)
+            FilterField.DEPARTMENT -> listOf(card.department)
+            FilterField.ROLE -> listOf(card.role)
+            FilterField.NAME -> listOf(card.name)
+            FilterField.PLATFORM -> card.methods.filter { it.type != ContactType.ADDRESS }.map { it.platform }
+            FilterField.ADDRESS -> card.methods.filter { it.type == ContactType.ADDRESS }.map { it.value }
+            FilterField.TITLE -> listOf(card.title)
+            FilterField.NOTES -> listOf(card.notes)
+        }
+        val seenInCard = HashSet<String>()
+        for (raw in rawValues) {
+            val cleaned = raw.trim()
+            if (cleaned.isEmpty()) continue
+            val k = tagKey(cleaned)
+            if (!seenInCard.add(k)) continue
+            val prev = counts[k]
+            counts[k] = if (prev == null) cleaned to 1 else prev.first to (prev.second + 1)
+        }
+    }
+    return counts.values
+        .map { FilterOption(it.first, it.second) }
+        .sortedWith(compareByDescending<FilterOption> { it.count }.thenBy { tagKey(it.value) })
 }
 
 private val punctuation = Regex("""[\s()＋+\-‐‑]+""")

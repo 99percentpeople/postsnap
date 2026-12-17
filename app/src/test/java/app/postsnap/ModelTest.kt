@@ -381,23 +381,129 @@ class ModelTest {
         )
         val paths = mapOf("f.jpg" to "images/kyoto_front.jpg", "b.jpg" to "images/kyoto_back.jpg")
         val csv = buildBackupCsv(listOf(card), paths)
-        assertTrue(csv.startsWith("\uFEFFTitle,Name,Job Title,Department,Company"))
+        assertTrue(csv.startsWith("\uFEFFTitle,Name,Job Title,Department,Company,Phone,Email,Social,Address,Tags,Notes,Created,Front Image,Back Image\r\n"))
         assertTrue("Creative Director" in csv)
         assertTrue("Print Lab" in csv)
         assertTrue("\"Kyoto, Japan\"" in csv)
-        assertTrue("\"Edited, \"\"text\"\"\"" in csv)
         assertTrue("Instagram: @aiko.art" in csv)
         assertTrue("images/kyoto_front.jpg" in csv)
         assertTrue("images/kyoto_back.jpg" in csv)
+        // Auto-recognized OCR text must NOT be exported to CSV
+        assertFalse("Front Text" in csv)
+        assertFalse("Back Text" in csv)
+        assertFalse("Line 1" in csv)
+        assertFalse("Edited" in csv)
+        assertFalse("Back note" in csv)
 
         val json = buildBackupJson(listOf(card), paths, exportedAt = 1700000005000L)
         assertTrue("\"version\": 1" in json)
         assertTrue("\"title\": \"Kyoto, Japan\"" in json)
         assertTrue("\"role\": \"Creative Director\"" in json)
         assertTrue("\"department\": \"Print Lab\"" in json)
-        assertTrue("\"correction\": \"Edited, \\\"text\\\"\"" in json)
-        assertTrue("\"correction\": null" in json)
         assertTrue("\"label\": \"Instagram\"" in json)
+        assertTrue("\"file\": \"images/kyoto_front.jpg\"" in json)
+        assertTrue("\"file\": \"images/kyoto_back.jpg\"" in json)
+        // Auto-recognized OCR fields must NOT be exported to JSON
+        assertFalse("\"raw\"" in json)
+        assertFalse("\"correction\"" in json)
+        assertFalse("\"state\"" in json)
+        assertFalse("Back note" in json)
+
+        // Duplicate detection matches key fields even when local card has OCR raw text
+        assertTrue(
+            isDuplicateOfExisting(
+                existing = listOf(card),
+                created = 1700000000000L,
+                title = "Kyoto, Japan",
+                name = "Aiko",
+                role = "Creative Director",
+                department = "Print Lab",
+                company = "Nori Studio",
+                notes = "Met at \"Art Fair\"",
+                hasBack = true
+            )
+        )
+        assertFalse(
+            isDuplicateOfExisting(
+                existing = listOf(card),
+                created = 1700000000000L,
+                title = "Kyoto, Japan",
+                name = "Aiko",
+                role = "Creative Director",
+                department = "Print Lab",
+                company = "Other Studio",
+                notes = "Met at \"Art Fair\"",
+                hasBack = true
+            )
+        )
+    }
+
+    @Test fun cardFieldFiltersSupportMultiFieldAndWithinFieldOrAndSerialization() {
+        val c1 = Card(
+            id = 1L, created = 1L, front = Side("1.jpg"), back = null, signature = sig,
+            name = "Aiko", role = "Designer", department = "Brand", company = "Nori Studio",
+            methods = listOf(
+                ContactMethod(ContactType.OTHER, "+81 90-1", label = "WhatsApp"),
+                ContactMethod(ContactType.OTHER, "@aiko", label = "X"),
+                ContactMethod(ContactType.ADDRESS, "Shibuya, Tokyo")
+            ),
+            tags = listOf("Japan")
+        )
+        val c2 = Card(
+            id = 2L, created = 2L, front = Side("2.jpg"), back = null, signature = sig,
+            name = "Lin", role = "Engineer", department = "Core", company = "Acme Labs",
+            methods = listOf(
+                ContactMethod(ContactType.OTHER, "lin_red", label = "Xiaohongshu"),
+                ContactMethod(ContactType.ADDRESS, "Haidian, Beijing")
+            ),
+            tags = listOf("China")
+        )
+        val c3 = Card(
+            id = 3L, created = 3L, front = Side("3.jpg"), back = null, signature = sig,
+            name = "Ken", role = "Designer", department = "Print", company = "Nori Studio",
+            methods = listOf(ContactMethod(ContactType.EMAIL, "ken@nori.art")),
+            tags = listOf("Japan")
+        )
+        val all = listOf(c1, c2, c3)
+
+        // Filter by Company (Org) using partial substring ("Nori") & multi-keyword substring ("No Stu")
+        val orgSub = CardFilter(FilterField.COMPANY, "nori")
+        assertEquals(listOf(1L, 3L), all.filter { it.matches("", emptyList(), listOf(orgSub)) }.map { it.id })
+        val orgMulti = CardFilter(FilterField.COMPANY, "Nori Stu")
+        assertEquals(listOf(1L, 3L), all.filter { it.matches("", emptyList(), listOf(orgMulti)) }.map { it.id })
+
+        // Multiple values in the SAME field use OR (Nori OR Acme -> all 3)
+        val orgAcme = CardFilter(FilterField.COMPANY, "Acme")
+        assertEquals(listOf(1L, 2L, 3L), all.filter { it.matches("", emptyList(), listOf(orgSub, orgAcme)) }.map { it.id })
+
+        // Filters across DIFFERENT fields use AND (Company contains Nori AND Department contains Bra -> only c1)
+        val deptBrand = CardFilter(FilterField.DEPARTMENT, "Bra")
+        assertEquals(listOf(1L), all.filter { it.matches("", emptyList(), listOf(orgSub, deptBrand)) }.map { it.id })
+
+        // Contact filter matches both platform and value by substring (including short substrings like "wh" / "81" / "nori")
+        assertEquals(listOf(1L), all.filter { it.matches("", emptyList(), listOf(CardFilter(FilterField.PLATFORM, "wh"))) }.map { it.id })
+        assertEquals(listOf(1L), all.filter { it.matches("", emptyList(), listOf(CardFilter(FilterField.PLATFORM, "81 90"))) }.map { it.id })
+        assertEquals(listOf(3L), all.filter { it.matches("", emptyList(), listOf(CardFilter(FilterField.PLATFORM, "nori.art"))) }.map { it.id })
+
+        // Address partial filter + tag combination
+        val addrTokyo = CardFilter(FilterField.ADDRESS, "Tokyo")
+        assertEquals(listOf(1L), all.filter { it.matches("", listOf("Japan"), listOf(addrTokyo)) }.map { it.id })
+
+        // Optional Title: empty title falls back to Name, then Company, never raw OCR noise
+        val nameOnly = Card(id = 9L, created = 9L, front = Side("9.jpg", raw = "OCR NOISE 123"), back = null, signature = sig, name = "Aiko")
+        assertEquals("Aiko", nameOnly.displayTitle)
+        assertEquals("Aiko", nameOnly.label)
+        val blankAll = Card(id = 10L, created = 10L, front = Side("10.jpg", raw = "OCR NOISE 123"), back = null, signature = sig)
+        assertEquals("", blankAll.displayTitle)
+        assertEquals("Postcard #10", blankAll.label)
+
+        // Options sorted by count desc then alphabetically
+        val companyOptions = filterOptionsFor(all, FilterField.COMPANY)
+        assertEquals(listOf(FilterOption("Nori Studio", 2), FilterOption("Acme Labs", 1)), companyOptions)
+
+        // Encode/decode round-trip for rememberSaveable
+        val decoded = CardFilter.decode(orgSub.encode())
+        assertEquals(orgSub, decoded)
     }
 
     @Test fun tokenizeForPickPreservesAtomicContactsAndFormatsShareText() {
@@ -414,6 +520,12 @@ class ModelTest {
 
         val prose = tokenizeForPick("Lee Sam Art Studio").filter { it.selectable }.map { it.text }
         assertEquals(listOf("Lee", "Sam", "Art", "Studio"), prose)
+
+        // Exact user tap order preserved; CJK/mixed joins without extra spaces; ASCII words join with single space
+        assertEquals("Studio Art", joinPickedTokens(listOf("Studio", "Art")))
+        assertEquals("北京市朝阳区建国路88号", joinPickedTokens(listOf("北京市", "朝阳区", "建国路88号")))
+        assertEquals("望京SOHO T1", joinPickedTokens(listOf("望京", "SOHO", "T1")))
+        assertEquals("12 River St, Kyoto", joinPickedTokens(listOf("12", "River", "St,", "Kyoto")))
 
         assertEquals(listOf("@nori.art"), extractHandles("Contact @nori.art or lee@example.org"))
 
@@ -725,5 +837,37 @@ class ModelTest {
         val (wSl, hSl) = CardGeometry.size(qSlant, 1080, 1920, 2400, oSlant)
         val rSl = wSl.toDouble() / hSl.toDouble()
         assertTrue("Slanted card should stay accurate via monocular fallback, got $rSl", rSl in 1.38..1.58)
+    }
+
+    @Test fun autoAspectRatioSnapsCommonSizesWhilePreservingOrientationAndCustomRatios() {
+        // Slightly noisy standard landscape postcard (~1.465) locks cleanly to 148x100 (1.48)
+        val std = CardGeometry.snapToCommonPreset(1.465)
+        assertEquals(AspectPreset.POSTCARD_STD, std.matchedPreset)
+        assertEquals(148.0 / 100.0, std.ratio, 1e-6)
+
+        // Portrait A6 (~105/148 = 0.7095 with noise -> 0.702) snaps to A6 while staying portrait
+        val portraitA6 = CardGeometry.snapToCommonPreset(0.702)
+        assertEquals(AspectPreset.POSTCARD_A6, portraitA6.matchedPreset)
+        assertEquals(105.0 / 148.0, portraitA6.ratio, 1e-6)
+
+        // Mildly skewed square postcard (~1.05 or ~0.95) locks to exact 1:1
+        val sqLand = CardGeometry.snapToCommonPreset(1.05)
+        assertEquals(AspectPreset.SQUARE, sqLand.matchedPreset)
+        assertEquals(1.0, sqLand.ratio, 1e-6)
+        val sqPort = CardGeometry.snapToCommonPreset(0.955)
+        assertEquals(AspectPreset.SQUARE, sqPort.matchedPreset)
+        assertEquals(1.0, sqPort.ratio, 1e-6)
+
+        // Business card (~1.63) and panoramic postcard (~1.96) snap to 90x54 and 2:1
+        assertEquals(AspectPreset.NAME_CARD, CardGeometry.snapToCommonPreset(1.63).matchedPreset)
+        assertEquals(AspectPreset.PANORAMA, CardGeometry.snapToCommonPreset(1.96).matchedPreset)
+
+        // Genuinely non-standard sizes (e.g. 1.16 custom print, 2.35 long ticket) stay exact
+        val odd1 = CardGeometry.snapToCommonPreset(1.16)
+        assertNull(odd1.matchedPreset)
+        assertEquals(1.16, odd1.ratio, 1e-6)
+        val odd2 = CardGeometry.snapToCommonPreset(2.35)
+        assertNull(odd2.matchedPreset)
+        assertEquals(2.35, odd2.ratio, 1e-6)
     }
 }

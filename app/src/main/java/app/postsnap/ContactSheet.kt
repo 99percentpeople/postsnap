@@ -9,6 +9,8 @@ import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.gestures.awaitEachGesture
+import androidx.compose.foundation.gestures.awaitFirstDown
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.lazy.itemsIndexed
@@ -30,9 +32,14 @@ import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.composed
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.hapticfeedback.HapticFeedbackType
+import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.layout.LayoutCoordinates
+import androidx.compose.ui.layout.onGloballyPositioned
 import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.semantics.contentDescription
@@ -46,6 +53,8 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import java.util.Locale
+import kotlin.math.abs
+import kotlin.math.hypot
 
 internal data class SocialPreset(
     val label: String,
@@ -477,57 +486,113 @@ internal enum class PickTarget(val title: String, val contactType: ContactType? 
     }
 }
 
-private enum class PickSideFilter { ALL, BACK, FRONT }
+private data class PickWordChip(
+    val id: String,
+    val text: String
+)
 
-private data class PickLineEntry(
+private data class PickSideCard(
     val side: String,
-    val raw: String,
-    val tokens: List<InlineToken>
-) {
-    val cleanLine: String
-        get() {
-            val selectable = tokens.filter { it.selectable }
-            if (selectable.isEmpty()) return raw
-            if (selectable.size == 1) return selectable.first().text
-            val first = raw.indexOf(selectable.first().text)
-            val last = raw.lastIndexOf(selectable.last().text)
-            return if (first >= 0 && last >= first) {
-                raw.substring(first, last + selectable.last().text.length).trim()
-            } else selectable.joinToString(" ") { it.text }
-        }
-}
+    val chips: List<PickWordChip>
+)
 
-private fun assemblePickedTokens(
-    lines: List<PickLineEntry>,
-    selected: Set<Pair<Int, Int>>,
-    multiLine: Boolean
-): String {
-    if (selected.isEmpty()) return ""
-    val lineJoiner = if (multiLine) "\n" else " "
-    return selected
-        .groupBy { it.first }
-        .toSortedMap()
-        .entries
-        .mapNotNull { (lineIdx, pairs) ->
-            val entry = lines.getOrNull(lineIdx) ?: return@mapNotNull null
-            val chosen = pairs.map { it.second }.sorted().mapNotNull { entry.tokens.getOrNull(it)?.text }
-            if (chosen.isEmpty()) return@mapNotNull null
-            if (chosen.size == 1) return@mapNotNull chosen.first()
-            // If selected tokens are contiguous selectable tokens on the same line, preserve exact source separators.
-            val indices = pairs.map { it.second }.sorted()
-            val selectableBetween = (indices.first()..indices.last()).filter { idx ->
-                entry.tokens.getOrNull(idx)?.selectable == true
-            }
-            if (selectableBetween == indices) {
-                val startPos = entry.raw.indexOf(chosen.first())
-                val endPos = entry.raw.lastIndexOf(chosen.last())
-                if (startPos >= 0 && endPos >= startPos) {
-                    return@mapNotNull entry.raw.substring(startPos, endPos + chosen.last().length).trim()
+private fun buildPickSideCards(frontText: String, backText: String): List<PickSideCard> {
+    fun chipsFor(side: String, raw: String): PickSideCard? {
+        if (raw.isBlank()) return null
+        val chips = mutableListOf<PickWordChip>()
+        raw.lineSequence()
+            .map(String::trim)
+            .filter(String::isNotEmpty)
+            .forEachIndexed { lineIdx, line ->
+                tokenizeForPick(line).forEachIndexed { tokIdx, token ->
+                    if (token.selectable && token.text.isNotBlank()) {
+                        chips += PickWordChip(id = "$side:$lineIdx:$tokIdx", text = token.text)
+                    }
                 }
             }
-            chosen.joinToString(" ")
+        return if (chips.isEmpty()) null else PickSideCard(side, chips)
+    }
+    return listOfNotNull(chipsFor("Front", frontText), chipsFor("Back", backText))
+}
+
+/**
+ * Supports single-tap toggle, vertical scrolling when swiping normally, and continuous
+ * press-and-drag (180ms hold or horizontal sweep) selection across multiple word chips in exact order.
+ */
+internal fun <K> Modifier.wordDragSelect(
+    key: Any?,
+    hitTest: (Offset) -> K?,
+    isPicked: (K) -> Boolean,
+    onToggle: (K) -> Unit,
+    onSetPicked: (K, Boolean, Boolean) -> Unit,
+    onHaptic: (HapticFeedbackType) -> Unit
+): Modifier = composed {
+    val latestHitTest by rememberUpdatedState(hitTest)
+    val latestIsPicked by rememberUpdatedState(isPicked)
+    val latestOnToggle by rememberUpdatedState(onToggle)
+    val latestOnSetPicked by rememberUpdatedState(onSetPicked)
+    val latestOnHaptic by rememberUpdatedState(onHaptic)
+    pointerInput(key) {
+        awaitEachGesture {
+            val down = awaitFirstDown(requireUnconsumed = false)
+            val startId = latestHitTest(down.position) ?: return@awaitEachGesture
+            val slop = viewConfiguration.touchSlop
+            var pointerPos = down.position
+
+            val phase1 = withTimeoutOrNull(180L) {
+                while (true) {
+                    val event = awaitPointerEvent()
+                    val change = event.changes.firstOrNull { it.id == down.id }
+                        ?: return@withTimeoutOrNull "cancel"
+                    if (!change.pressed) {
+                        return@withTimeoutOrNull if (change.isConsumed) "cancel" else "tap"
+                    }
+                    pointerPos = change.position
+                    val dx = pointerPos.x - down.position.x
+                    val dy = pointerPos.y - down.position.y
+                    if (hypot(dx, dy) > slop) {
+                        if (abs(dx) > abs(dy) * 1.35f) {
+                            change.consume()
+                            return@withTimeoutOrNull "drag"
+                        } else {
+                            return@withTimeoutOrNull "scroll"
+                        }
+                    }
+                }
+            }
+
+            when (phase1) {
+                "tap" -> {
+                    latestOnToggle(startId)
+                    return@awaitEachGesture
+                }
+                "scroll", "cancel" -> return@awaitEachGesture
+                else -> Unit
+            }
+
+            val adding = !latestIsPicked(startId)
+            val visited = HashSet<K>()
+            fun visit(id: K, isStart: Boolean) {
+                if (visited.add(id)) {
+                    latestOnSetPicked(id, adding, !isStart)
+                }
+            }
+            latestOnHaptic(if (phase1 == null) HapticFeedbackType.LongPress else HapticFeedbackType.TextHandleMove)
+            visit(startId, isStart = true)
+            latestHitTest(pointerPos)?.let { visit(it, isStart = false) }
+
+            while (true) {
+                val event = awaitPointerEvent()
+                val change = event.changes.firstOrNull { it.id == down.id } ?: break
+                if (!change.pressed) {
+                    change.consume()
+                    break
+                }
+                change.consume()
+                latestHitTest(change.position)?.let { visit(it, isStart = false) }
+            }
         }
-        .joinToString(lineJoiner)
+    }
 }
 
 @OptIn(ExperimentalMaterial3Api::class, ExperimentalLayoutApi::class)
@@ -549,58 +614,20 @@ internal fun QuickTextPickerSheet(
     val suggestedName = remember(frontText, backText) { contactDraft(backText, frontText).name }
     val extractedHandles = remember(frontText, backText) { extractHandles(backText, frontText) }
 
-    var draft by remember(target, initialValue) { mutableStateOf(initialValue) }
-    var pickedTokens by remember(target, initialValue) { mutableStateOf(emptySet<Pair<Int, Int>>()) }
-    var freeSelectMode by remember(target) { mutableStateOf(false) }
-
-    val hasFront = frontText.isNotBlank()
-    val hasBack = backText.isNotBlank()
-    var sideFilter by remember(target, hasFront, hasBack) {
-        mutableStateOf(
-            when {
-                hasFront && hasBack -> PickSideFilter.ALL
-                hasBack -> PickSideFilter.BACK
-                else -> PickSideFilter.FRONT
-            }
-        )
+    val initialSingleLine = remember(initialValue) {
+        initialValue.replace(Regex("[\r\n]+"), " ")
     }
-    var freeSelectBack by remember(target, hasFront, hasBack) {
-        mutableStateOf(if (target == PickTarget.TITLE) !hasFront && hasBack else hasBack)
+    var draft by remember(target, initialSingleLine) {
+        mutableStateOf(TextFieldValue(initialSingleLine, TextRange(initialSingleLine.length)))
     }
-    val freeSelectText = if (freeSelectBack) backText else frontText
-    var selectableField by remember(freeSelectText) { mutableStateOf(TextFieldValue(freeSelectText)) }
-    val freeSelection = remember(selectableField) {
-        val min = selectableField.selection.min.coerceIn(0, selectableField.text.length)
-        val max = selectableField.selection.max.coerceIn(0, selectableField.text.length)
-        if (max > min) selectableField.text.substring(min, max).trim() else ""
-    }
-    var lastSyncedFreeSelection by remember(freeSelectText) { mutableStateOf("") }
-    LaunchedEffect(freeSelectMode, freeSelection) {
-        if (freeSelectMode && freeSelection.isNotEmpty() && freeSelection != lastSyncedFreeSelection) {
-            lastSyncedFreeSelection = freeSelection
-            pickedTokens = emptySet()
-            draft = freeSelection
-        }
-    }
-
-    fun appendToDraft(snippet: String) {
-        val clean = snippet.trim()
-        if (clean.isEmpty()) return
-        val sep = if (target.multiLine) "\n" else " "
-        pickedTokens = emptySet()
-        draft = if (draft.isBlank()) clean else draft.trimEnd() + sep + clean
-    }
+    // Ordered list preserving exact user tap/drag sequence so preview and saved text always match 1:1.
+    var pickedIds by remember(target, initialSingleLine) { mutableStateOf(emptyList<String>()) }
 
     fun submitDraft() {
-        val clean = draft.trim()
+        val clean = draft.text.trim()
         if (clean.isNotEmpty() || initialValue.isNotEmpty()) {
             onApply(clean)
-            if (multiToggle != null && initialValue.isEmpty()) {
-                draft = ""
-                pickedTokens = emptySet()
-            } else {
-                onDismiss()
-            }
+            onDismiss()
         }
     }
 
@@ -634,50 +661,31 @@ internal fun QuickTextPickerSheet(
         }
     }
 
-    val suggestedLower = remember(suggestedItems) {
-        suggestedItems.map { it.method.value.trim().lowercase(Locale.ROOT) }.toSet()
+    val sideCards = remember(frontText, backText) { buildPickSideCards(frontText, backText) }
+    val chipTextById = remember(sideCards) {
+        sideCards.flatMap { it.chips }.associate { it.id to it.text }
+    }
+    var cardsRootCoords by remember(sideCards) { mutableStateOf<LayoutCoordinates?>(null) }
+    val chipCoords = remember(sideCards) { HashMap<String, LayoutCoordinates>() }
+
+    fun updatePicked(next: List<String>) {
+        pickedIds = next
+        val joined = joinPickedTokens(next.mapNotNull { chipTextById[it] })
+        draft = TextFieldValue(joined, TextRange(joined.length))
     }
 
-    val allLineEntries: List<PickLineEntry> = remember(target, frontText, backText, suggestedLower) {
-        val ordered = if (target == PickTarget.TITLE) listOf("Front" to frontText, "Back" to backText)
-        else listOf("Back" to backText, "Front" to frontText)
-        ordered.flatMap { (side, raw) ->
-            raw.lineSequence().map(String::trim).filter(String::isNotEmpty).map { line ->
-                PickLineEntry(side, line, tokenizeForPick(line))
-            }
-        }.distinctBy { it.raw }.filter { entry ->
-            entry.cleanLine.lowercase(Locale.ROOT) !in suggestedLower &&
-                entry.raw.lowercase(Locale.ROOT) !in suggestedLower
-        }
-    }
-
-    val visibleLineIndices = remember(allLineEntries, sideFilter) {
-        allLineEntries.indices.filter { idx ->
-            when (sideFilter) {
-                PickSideFilter.ALL -> true
-                PickSideFilter.BACK -> allLineEntries[idx].side == "Back"
-                PickSideFilter.FRONT -> allLineEntries[idx].side == "Front"
-            }
-        }
-    }
-
-    fun toggleToken(lineIdx: Int, tokIdx: Int) {
+    fun toggleChip(chipId: String) {
         haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
-        val id = lineIdx to tokIdx
-        val next = if (id in pickedTokens) pickedTokens - id else pickedTokens + id
-        pickedTokens = next
-        draft = assemblePickedTokens(allLineEntries, next, target.multiLine)
+        val next = if (chipId in pickedIds) pickedIds.filterNot { it == chipId } else pickedIds + chipId
+        updatePicked(next)
     }
 
-    fun toggleWholeLine(lineIdx: Int) {
-        val entry = allLineEntries.getOrNull(lineIdx) ?: return
-        val selectableIds = entry.tokens.indices.filter { entry.tokens[it].selectable }.map { lineIdx to it }.toSet()
-        if (selectableIds.isEmpty()) return
-        haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
-        val allPicked = selectableIds.all { it in pickedTokens }
-        val next = if (allPicked) pickedTokens - selectableIds else pickedTokens + selectableIds
-        pickedTokens = next
-        draft = assemblePickedTokens(allLineEntries, next, target.multiLine)
+    fun setChipPicked(chipId: String, adding: Boolean, withTick: Boolean) {
+        val currentlyIn = chipId in pickedIds
+        if (adding == currentlyIn) return
+        if (withTick) haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+        val next = if (adding) pickedIds + chipId else pickedIds.filterNot { it == chipId }
+        updatePicked(next)
     }
 
     ModalBottomSheet(
@@ -709,31 +717,47 @@ internal fun QuickTextPickerSheet(
                 }
             }
 
-            // Live editable result bar — tapping words below toggles & combines right here!
+            // Live editable result bar — strictly single-line so cards below never jump while selecting.
             Row(
-                Modifier.fillMaxWidth().padding(bottom = 10.dp),
+                Modifier.fillMaxWidth().padding(bottom = 12.dp),
                 verticalAlignment = Alignment.CenterVertically,
                 horizontalArrangement = Arrangement.spacedBy(8.dp)
             ) {
                 OutlinedTextField(
                     value = draft,
-                    onValueChange = {
-                        draft = it
-                        pickedTokens = emptySet()
+                    onValueChange = { next ->
+                        val sanitized = if ('\n' in next.text || '\r' in next.text) {
+                            val clean = next.text.replace(Regex("[\r\n]+"), " ")
+                            next.copy(
+                                text = clean,
+                                selection = TextRange(
+                                    next.selection.start.coerceAtMost(clean.length),
+                                    next.selection.end.coerceAtMost(clean.length)
+                                )
+                            )
+                        } else next
+                        if (sanitized.text != draft.text) pickedIds = emptyList()
+                        draft = sanitized
                     },
-                    modifier = Modifier.weight(1f),
-                    label = { Text(displayTitle) },
-                    placeholder = { Text("Tap words below or type") },
-                    singleLine = !target.multiLine,
-                    maxLines = if (target.multiLine) 4 else 1,
+                    modifier = Modifier.weight(1f).semantics { contentDescription = displayTitle },
+                    placeholder = {
+                        Text(
+                            "Tap or slide words below",
+                            maxLines = 1,
+                            softWrap = false,
+                            overflow = TextOverflow.Ellipsis
+                        )
+                    },
+                    singleLine = true,
+                    maxLines = 1,
                     keyboardOptions = KeyboardOptions(
                         keyboardType = target.keyboardType,
-                        imeAction = if (target.multiLine) ImeAction.Default else ImeAction.Done
+                        imeAction = ImeAction.Done
                     ),
                     keyboardActions = KeyboardActions(onDone = { submitDraft() }),
                     trailingIcon = {
-                        if (draft.isNotEmpty()) {
-                            IconButton({ draft = ""; pickedTokens = emptySet() }) {
+                        if (draft.text.isNotEmpty()) {
+                            IconButton({ draft = TextFieldValue(""); pickedIds = emptyList() }) {
                                 Icon(Icons.Default.Close, "Clear ${target.title}")
                             }
                         }
@@ -741,49 +765,10 @@ internal fun QuickTextPickerSheet(
                 )
                 Button(
                     onClick = ::submitDraft,
-                    enabled = draft.isNotBlank() || initialValue.isNotEmpty(),
+                    enabled = draft.text.isNotBlank() || initialValue.isNotEmpty(),
                     contentPadding = PaddingValues(horizontal = 16.dp, vertical = 14.dp)
                 ) {
                     Text(if (multiToggle != null && initialValue.isEmpty()) "Add" else "Save")
-                }
-            }
-
-            // Compact filter row: All / Back / Front + Free select (character handles)
-            if (hasFront || hasBack) {
-                Row(
-                    Modifier.fillMaxWidth().padding(bottom = 8.dp),
-                    horizontalArrangement = Arrangement.spacedBy(6.dp),
-                    verticalAlignment = Alignment.CenterVertically
-                ) {
-                    if (hasFront && hasBack) {
-                        FilterChip(
-                            selected = !freeSelectMode && sideFilter == PickSideFilter.ALL,
-                            onClick = { freeSelectMode = false; sideFilter = PickSideFilter.ALL },
-                            label = { Text("All") }
-                        )
-                        FilterChip(
-                            selected = !freeSelectMode && sideFilter == PickSideFilter.BACK,
-                            onClick = { freeSelectMode = false; sideFilter = PickSideFilter.BACK },
-                            label = { Text("Back") }
-                        )
-                        FilterChip(
-                            selected = !freeSelectMode && sideFilter == PickSideFilter.FRONT,
-                            onClick = { freeSelectMode = false; sideFilter = PickSideFilter.FRONT },
-                            label = { Text("Front") }
-                        )
-                    } else {
-                        FilterChip(
-                            selected = !freeSelectMode,
-                            onClick = { freeSelectMode = false },
-                            label = { Text("Tap words") }
-                        )
-                    }
-                    Spacer(Modifier.weight(1f))
-                    FilterChip(
-                        selected = freeSelectMode,
-                        onClick = { freeSelectMode = !freeSelectMode },
-                        label = { Text("Chars") }
-                    )
                 }
             }
 
@@ -794,207 +779,144 @@ internal fun QuickTextPickerSheet(
                     .padding(bottom = 22.dp),
                 verticalArrangement = Arrangement.spacedBy(12.dp)
             ) {
-                if (freeSelectMode && (hasFront || hasBack)) {
-                    Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                        if (hasFront && hasBack) {
-                            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                                FilterChip(
-                                    selected = freeSelectBack,
-                                    onClick = { freeSelectBack = true },
-                                    label = { Text("Back text") }
-                                )
-                                FilterChip(
-                                    selected = !freeSelectBack,
-                                    onClick = { freeSelectBack = false },
-                                    label = { Text("Front text") }
-                                )
-                            }
-                        }
+                // 1. Auto-detected smart suggestions
+                if (suggestedItems.isNotEmpty()) {
+                    Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
                         Text(
-                            "Long-press & drag to select exact characters — synced live to the box above.",
-                            style = MaterialTheme.typography.bodySmall,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                            "Suggested",
+                            style = MaterialTheme.typography.labelLarge,
+                            color = MaterialTheme.colorScheme.primary
                         )
-                        OutlinedTextField(
-                            value = selectableField,
-                            onValueChange = { updated ->
-                                selectableField = updated.copy(text = freeSelectText)
-                            },
-                            readOnly = true,
-                            modifier = Modifier.fillMaxWidth(),
-                            minLines = 4,
-                            maxLines = 10
-                        )
-                        if (freeSelection.isNotEmpty() && freeSelection != draft) {
-                            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                                FilledTonalButton(
+                        FlowRow(
+                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                            verticalArrangement = Arrangement.spacedBy(6.dp)
+                        ) {
+                            for (item in suggestedItems) {
+                                val type = target.contactType
+                                val isSelected = type != null && item.method.key in selectedKeys
+                                val isInDraft = draft.text.trim() == item.method.value
+                                val highlighted = isSelected || isInDraft
+                                val shape = RoundedCornerShape(12.dp)
+                                Surface(
                                     onClick = {
-                                        appendToDraft(freeSelection)
-                                        selectableField = selectableField.copy(selection = TextRange(0))
-                                    },
-                                    contentPadding = PaddingValues(horizontal = 12.dp, vertical = 6.dp)
-                                ) {
-                                    Text("+ Append \"$freeSelection\"", maxLines = 1, overflow = TextOverflow.Ellipsis)
-                                }
-                            }
-                        }
-                    }
-                } else {
-                    // 1. Auto-detected smart suggestions (1-tap toggle in multiToggle, 1-tap fill/use in single mode)
-                    if (suggestedItems.isNotEmpty()) {
-                        Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
-                            Text(
-                                "Suggested",
-                                style = MaterialTheme.typography.labelLarge,
-                                color = MaterialTheme.colorScheme.primary
-                            )
-                            FlowRow(
-                                horizontalArrangement = Arrangement.spacedBy(8.dp),
-                                verticalArrangement = Arrangement.spacedBy(6.dp)
-                            ) {
-                                for (item in suggestedItems) {
-                                    val type = target.contactType
-                                    val isSelected = type != null && item.method.key in selectedKeys
-                                    val isInDraft = draft.trim() == item.method.value
-                                    val highlighted = isSelected || isInDraft
-                                    val shape = RoundedCornerShape(12.dp)
-                                    Surface(
-                                        onClick = {
-                                            haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
-                                            if (multiToggle != null && type != null) {
-                                                multiToggle(item.method.copy(type = type))
-                                            } else if (isInDraft) {
-                                                submitDraft()
-                                            } else {
-                                                pickedTokens = emptySet()
-                                                draft = item.method.value
-                                            }
-                                        },
-                                        shape = shape,
-                                        color = if (highlighted) MaterialTheme.colorScheme.primaryContainer
-                                        else MaterialTheme.colorScheme.surfaceContainerHigh,
-                                        border = if (highlighted) BorderStroke(1.5.dp, MaterialTheme.colorScheme.primary) else null
-                                    ) {
-                                        Row(
-                                            Modifier.padding(horizontal = 12.dp, vertical = 9.dp),
-                                            verticalAlignment = Alignment.CenterVertically
-                                        ) {
-                                            Text(
+                                        haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                                        if (multiToggle != null && type != null) {
+                                            multiToggle(item.method.copy(type = type))
+                                        } else if (isInDraft) {
+                                            submitDraft()
+                                        } else {
+                                            pickedIds = emptyList()
+                                            draft = TextFieldValue(
                                                 item.method.value,
-                                                style = MaterialTheme.typography.bodyMedium,
-                                                fontWeight = FontWeight.Medium,
-                                                color = if (highlighted) MaterialTheme.colorScheme.onPrimaryContainer
-                                                else MaterialTheme.colorScheme.onSurface
+                                                TextRange(item.method.value.length)
                                             )
                                         }
+                                    },
+                                    shape = shape,
+                                    color = if (highlighted) MaterialTheme.colorScheme.primaryContainer
+                                    else MaterialTheme.colorScheme.surfaceContainerHigh,
+                                    border = if (highlighted) BorderStroke(1.5.dp, MaterialTheme.colorScheme.primary) else null
+                                ) {
+                                    Row(
+                                        Modifier.padding(horizontal = 12.dp, vertical = 9.dp),
+                                        verticalAlignment = Alignment.CenterVertically
+                                    ) {
+                                        Text(
+                                            item.method.value,
+                                            style = MaterialTheme.typography.bodyMedium,
+                                            fontWeight = FontWeight.Medium,
+                                            color = if (highlighted) MaterialTheme.colorScheme.onPrimaryContainer
+                                            else MaterialTheme.colorScheme.onSurface
+                                        )
                                     }
                                 }
                             }
                         }
                     }
+                }
 
-                    // 2. Tap-to-combine word pills (atomic phones/emails/URLs/handles stay whole)
-                    if (visibleLineIndices.isNotEmpty()) {
-                        Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                            Row(
-                                Modifier.fillMaxWidth(),
-                                verticalAlignment = Alignment.CenterVertically
+                // 2. Unified Front & Back cards with tap + hold-and-slide continuous word selection
+                if (sideCards.isNotEmpty()) {
+                    val pickedSet = remember(pickedIds) { pickedIds.toSet() }
+                    Column(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .onGloballyPositioned { cardsRootCoords = it }
+                            .wordDragSelect(
+                                key = sideCards,
+                                hitTest = { pos ->
+                                    val root = cardsRootCoords?.takeIf { it.isAttached } ?: return@wordDragSelect null
+                                    chipCoords.entries.firstOrNull { (_, c) ->
+                                        c.isAttached && root.localBoundingBoxOf(c, clipBounds = false).contains(pos)
+                                    }?.key
+                                },
+                                isPicked = { it in pickedSet },
+                                onToggle = ::toggleChip,
+                                onSetPicked = ::setChipPicked,
+                                onHaptic = { haptic.performHapticFeedback(it) }
+                            ),
+                        verticalArrangement = Arrangement.spacedBy(12.dp)
+                    ) {
+                        for (card in sideCards) {
+                            Surface(
+                                shape = RoundedCornerShape(16.dp),
+                                color = MaterialTheme.colorScheme.surfaceContainerHigh,
+                                modifier = Modifier.fillMaxWidth()
                             ) {
-                                Text(
-                                    "Tap words to build",
-                                    Modifier.weight(1f),
-                                    style = MaterialTheme.typography.labelLarge,
-                                    color = MaterialTheme.colorScheme.primary
-                                )
-                                if (pickedTokens.isNotEmpty()) {
-                                    Text(
-                                        "${pickedTokens.size} picked",
-                                        style = MaterialTheme.typography.labelSmall,
-                                        color = MaterialTheme.colorScheme.primary
-                                    )
-                                }
-                            }
-                            for (lineIdx in visibleLineIndices) {
-                                val entry = allLineEntries[lineIdx]
-                                val selectableCount = entry.tokens.count { it.selectable }
-                                val allLinePicked = selectableCount > 0 && entry.tokens.indices
-                                    .filter { entry.tokens[it].selectable }
-                                    .all { (lineIdx to it) in pickedTokens }
-                                Row(
-                                    Modifier
-                                        .fillMaxWidth()
-                                        .clip(RoundedCornerShape(12.dp))
-                                        .background(MaterialTheme.colorScheme.surfaceContainerHigh)
-                                        .padding(start = 10.dp, end = 4.dp, top = 7.dp, bottom = 7.dp),
-                                    verticalAlignment = Alignment.CenterVertically
+                                Column(
+                                    Modifier.fillMaxWidth().padding(12.dp),
+                                    verticalArrangement = Arrangement.spacedBy(8.dp)
                                 ) {
-                                    Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(4.dp)) {
-                                        FlowRow(
-                                            horizontalArrangement = Arrangement.spacedBy(5.dp),
-                                            verticalArrangement = Arrangement.spacedBy(5.dp)
-                                        ) {
-                                            entry.tokens.forEachIndexed { tokIdx, token ->
-                                                if (!token.selectable) {
-                                                    Box(
-                                                        Modifier.heightIn(min = 30.dp),
-                                                        contentAlignment = Alignment.CenterStart
-                                                    ) {
-                                                        Text(
-                                                            token.text,
-                                                            style = MaterialTheme.typography.bodySmall,
-                                                            color = MaterialTheme.colorScheme.onSurfaceVariant
-                                                        )
-                                                    }
-                                                } else {
-                                                    val isPicked = (lineIdx to tokIdx) in pickedTokens
-                                                    val shape = RoundedCornerShape(8.dp)
-                                                    Row(
-                                                        Modifier
-                                                            .clip(shape)
-                                                            .background(
-                                                                if (isPicked) MaterialTheme.colorScheme.primaryContainer
-                                                                else MaterialTheme.colorScheme.surface
-                                                            )
-                                                            .then(
-                                                                if (isPicked) Modifier.border(
-                                                                    1.5.dp,
-                                                                    MaterialTheme.colorScheme.primary,
-                                                                    shape
-                                                                ) else Modifier
-                                                            )
-                                                            .clickable { toggleToken(lineIdx, tokIdx) }
-                                                            .heightIn(min = 32.dp)
-                                                            .padding(horizontal = 9.dp, vertical = 4.dp),
-                                                        verticalAlignment = Alignment.CenterVertically
-                                                    ) {
-                                                        Text(
-                                                            token.text,
-                                                            style = MaterialTheme.typography.bodyMedium,
-                                                            color = if (isPicked) MaterialTheme.colorScheme.onPrimaryContainer
-                                                            else MaterialTheme.colorScheme.onSurface
-                                                        )
-                                                    }
-                                                }
-                                            }
-                                        }
-                                        if (hasFront && hasBack && sideFilter == PickSideFilter.ALL) {
-                                            Text(
-                                                entry.side,
-                                                style = MaterialTheme.typography.labelSmall,
-                                                color = MaterialTheme.colorScheme.onSurfaceVariant
-                                            )
-                                        }
+                                    Row(
+                                        Modifier.fillMaxWidth(),
+                                        verticalAlignment = Alignment.CenterVertically
+                                    ) {
+                                        Text(
+                                            card.side,
+                                            Modifier.weight(1f),
+                                            style = MaterialTheme.typography.labelLarge,
+                                            color = MaterialTheme.colorScheme.primary
+                                        )
+                                        Text(
+                                            "Tap or hold & slide",
+                                            style = MaterialTheme.typography.labelSmall,
+                                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                                        )
                                     }
-                                    if (selectableCount > 1) {
-                                        TextButton(
-                                            onClick = { toggleWholeLine(lineIdx) },
-                                            contentPadding = PaddingValues(horizontal = 8.dp, vertical = 0.dp),
-                                            modifier = Modifier.heightIn(min = 32.dp)
-                                        ) {
-                                            Text(
-                                                if (allLinePicked) "Undo" else "All",
-                                                style = MaterialTheme.typography.labelMedium
-                                            )
+                                    FlowRow(
+                                        modifier = Modifier.fillMaxWidth(),
+                                        horizontalArrangement = Arrangement.spacedBy(6.dp),
+                                        verticalArrangement = Arrangement.spacedBy(6.dp)
+                                    ) {
+                                        for (chip in card.chips) {
+                                            val isPicked = chip.id in pickedSet
+                                            val shape = RoundedCornerShape(8.dp)
+                                            Row(
+                                                Modifier
+                                                    .onGloballyPositioned { coords -> chipCoords[chip.id] = coords }
+                                                    .clip(shape)
+                                                    .background(
+                                                        if (isPicked) MaterialTheme.colorScheme.primaryContainer
+                                                        else MaterialTheme.colorScheme.surface
+                                                    )
+                                                    .then(
+                                                        if (isPicked) Modifier.border(
+                                                            1.5.dp,
+                                                            MaterialTheme.colorScheme.primary,
+                                                            shape
+                                                        ) else Modifier
+                                                    )
+                                                    .heightIn(min = 32.dp)
+                                                    .padding(horizontal = 9.dp, vertical = 4.dp),
+                                                verticalAlignment = Alignment.CenterVertically
+                                            ) {
+                                                Text(
+                                                    chip.text,
+                                                    style = MaterialTheme.typography.bodyMedium,
+                                                    color = if (isPicked) MaterialTheme.colorScheme.onPrimaryContainer
+                                                    else MaterialTheme.colorScheme.onSurface
+                                                )
+                                            }
                                         }
                                     }
                                 }

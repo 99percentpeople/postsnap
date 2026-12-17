@@ -36,6 +36,28 @@ data class CameraOptics(
     }
 }
 
+internal enum class AspectPreset(val label: String, val detail: String, val ratio: Double?) {
+    AUTO("Auto", "Detected", null),
+    POSTCARD_STD("Postcard", "148×100", 148.0 / 100.0),
+    POSTCARD_A6("A6", "148×105", 148.0 / 105.0),
+    PHOTO_4_6("4×6\"", "3:2", 1.5),
+    CARD_5_7("5×7\"", "178×127", 7.0 / 5.0),
+    NAME_CARD("Card", "90×54", 90.0 / 54.0),
+    FOUR_THREE("4:3", "Classic", 4.0 / 3.0),
+    SQUARE("1:1", "Square", 1.0),
+    PANORAMA("2:1", "Panorama", 2.0),
+    CUSTOM("Custom", "W×H", null);
+
+    companion object {
+        val standardSizes: List<AspectPreset> = entries.filter { it.ratio != null }
+    }
+}
+
+internal data class ResolvedRatio(
+    val ratio: Double,
+    val matchedPreset: AspectPreset? = null
+)
+
 internal object CardGeometry {
     private data class Vec(val x: Double, val y: Double) {
         operator fun minus(b: Vec) = Vec(x - b.x, y - b.y)
@@ -49,6 +71,72 @@ internal object CardGeometry {
         operator fun minus(b: Vec3) = Vec3(x - b.x, y - b.y, z - b.z)
         fun dot(b: Vec3) = x * b.x + y * b.y + z * b.z
         fun length() = sqrt(x * x + y * y + z * z)
+    }
+
+    fun resolve(
+        quad: Quad,
+        width: Int,
+        height: Int,
+        optics: CameraOptics?,
+        forcedRatio: Double? = null
+    ): ResolvedRatio {
+        val (a, b, c, d) = quad.points.map { Vec((it.x - .5) * width, (it.y - .5) * height) }
+        val top = (b - a).length()
+        val bottom = (c - d).length()
+        val left = (d - a).length()
+        val right = (c - b).length()
+        val fallback = sqrt((top * bottom) / (left * right).coerceAtLeast(1e-6))
+        return resolveInternal(a, b, c, d, width, height, fallback, optics, forcedRatio)
+    }
+
+    internal fun snapToCommonPreset(rawRatio: Double, maxLogDiff: Double = 0.055): ResolvedRatio {
+        if (!rawRatio.isFinite() || rawRatio <= 0.05) return ResolvedRatio(rawRatio, null)
+        val isLandscape = rawRatio >= 1.0
+        val canonical = if (isLandscape) rawRatio else 1.0 / rawRatio
+        var bestPreset: AspectPreset? = null
+        var bestDiff = Double.POSITIVE_INFINITY
+        for (preset in AspectPreset.standardSizes) {
+            val target = preset.ratio ?: continue
+            val diff = abs(ln(canonical / target))
+            if (diff < bestDiff) {
+                bestDiff = diff
+                bestPreset = preset
+            }
+        }
+        if (bestPreset != null && bestDiff <= maxLogDiff) {
+            val snappedCanonical = bestPreset.ratio!!
+            val snapped = if (isLandscape) snappedCanonical else 1.0 / snappedCanonical
+            return ResolvedRatio(snapped, bestPreset)
+        }
+        return ResolvedRatio(rawRatio, null)
+    }
+
+    private fun resolveInternal(
+        a: Vec,
+        b: Vec,
+        c: Vec,
+        d: Vec,
+        width: Int,
+        height: Int,
+        fallback: Double,
+        optics: CameraOptics?,
+        forcedRatio: Double?
+    ): ResolvedRatio {
+        if (forcedRatio != null && forcedRatio > 0.1) {
+            val oriented = if (fallback >= 1.0) max(forcedRatio, 1.0 / forcedRatio)
+            else min(forcedRatio, 1.0 / forcedRatio)
+            return ResolvedRatio(oriented, matchedPreset = null)
+        }
+        val focalPx = optics?.pixels(width, height)
+        val longSide = max(width, height)
+        val gravityRatio = rectifyWithGravity(a, b, c, d, focalPx, longSide, fallback, optics?.gravity)
+        val rectifiedRatio = if (gravityRatio == null) rectify(a, b, c, d, focalPx, longSide, fallback) else null
+        val rawRatio = gravityRatio ?: rectifiedRatio ?: fallback
+        // Snap Auto detections to the nearest common card/postcard dimension within a confidence-aware
+        // tolerance band, while leaving genuinely non-standard ratios untouched.
+        val highConfidence = gravityRatio != null || (rectifiedRatio != null && focalPx != null)
+        val snapTolerance = if (highConfidence) 0.055 else 0.072
+        return snapToCommonPreset(rawRatio, snapTolerance)
     }
 
     fun size(
@@ -65,16 +153,7 @@ internal object CardGeometry {
         val left = (d - a).length()
         val right = (c - b).length()
         val fallback = sqrt((top * bottom) / (left * right).coerceAtLeast(1e-6))
-        val focalPx = optics?.pixels(width, height)
-        val longSide = max(width, height)
-        val ratio = if (forcedRatio != null && forcedRatio > 0.1) {
-            if (fallback >= 1.0) max(forcedRatio, 1.0 / forcedRatio)
-            else min(forcedRatio, 1.0 / forcedRatio)
-        } else {
-            rectifyWithGravity(a, b, c, d, focalPx, longSide, fallback, optics?.gravity)
-                ?: rectify(a, b, c, d, focalPx, longSide, fallback)
-                ?: fallback
-        }
+        val ratio = resolveInternal(a, b, c, d, width, height, fallback, optics, forcedRatio).ratio
 
         // Preserve detail on the nearer edges, then cap both dimensions together.
         val fullWidth = max(max(top, bottom), max(left, right) * ratio)

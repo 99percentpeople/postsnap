@@ -66,18 +66,6 @@ private val editorMint = Color(0xff81ffdb)
 private val editorBg = Color(0xf40b1110)
 private val editorSurface = Color(0xff172321)
 
-internal enum class AspectPreset(val label: String, val detail: String, val ratio: Double?) {
-    AUTO("Auto", "Detected", null),
-    POSTCARD_STD("Postcard", "148×100", 148.0 / 100.0),
-    POSTCARD_A6("A6", "148×105", 148.0 / 105.0),
-    PHOTO_4_6("4×6\"", "3:2", 1.5),
-    CARD_5_7("5×7\"", "178×127", 7.0 / 5.0),
-    NAME_CARD("Card", "90×54", 90.0 / 54.0),
-    FOUR_THREE("4:3", "Classic", 4.0 / 3.0),
-    SQUARE("1:1", "Square", 1.0),
-    CUSTOM("Custom", "W×H", null);
-}
-
 private enum class CropToolTab { RATIO, FILTER }
 
 internal data class CropResult(
@@ -271,6 +259,16 @@ internal fun CropEditorOverlay(
         rotateBitmap90Cw(bmp, rotationSteps)
     }
     val displayImage = remember(displayBitmap) { displayBitmap?.asImageBitmap() }
+    val isFullAutoQuad = remember(points) {
+        points.zip(fullFrameQuad.points).all { (a, b) ->
+            kotlin.math.abs(a.x - b.x) < 0.004f && kotlin.math.abs(a.y - b.y) < 0.004f
+        }
+    }
+    val autoMatchedPreset = remember(displayBitmap, points, isFullAutoQuad) {
+        val bmp = displayBitmap ?: return@remember null
+        if (isFullAutoQuad) return@remember null
+        CardGeometry.resolve(Quad(points), bmp.width, bmp.height, optics = null).matchedPreset
+    }
 
     LaunchedEffect(previewMode, displayBitmap, points, selectedRatio, selectedFilter) {
         if (!previewMode) return@LaunchedEffect
@@ -530,7 +528,7 @@ internal fun CropEditorOverlay(
                             if (pImg != null) {
                                 val aspect = maxOf(pImg.width, pImg.height).toFloat() / minOf(pImg.width, pImg.height).coerceAtLeast(1)
                                 val presetText = when (aspectPreset) {
-                                    AspectPreset.AUTO -> "Auto"
+                                    AspectPreset.AUTO -> autoMatchedPreset?.let { "Auto · ${it.label}" } ?: "Auto"
                                     AspectPreset.CUSTOM -> customRatioTag.ifBlank { "Custom" }
                                     else -> "${aspectPreset.label} ${aspectPreset.detail}"
                                 }
@@ -885,7 +883,11 @@ internal fun CropEditorOverlay(
                 ) {
                     items(AspectPreset.entries, key = { it.name }) { preset ->
                         val selected = aspectPreset == preset
-                        val subtext = if (preset == AspectPreset.CUSTOM && customRatioTag.isNotBlank()) customRatioTag else preset.detail
+                        val subtext = when (preset) {
+                            AspectPreset.AUTO -> autoMatchedPreset?.label ?: preset.detail
+                            AspectPreset.CUSTOM -> customRatioTag.ifBlank { preset.detail }
+                            else -> preset.detail
+                        }
                         Surface(
                             onClick = {
                                 if (!busy) {

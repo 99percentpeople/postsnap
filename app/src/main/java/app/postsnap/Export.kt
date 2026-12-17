@@ -87,10 +87,15 @@ internal fun allocateExportFileName(
     return candidate
 }
 
+private fun keyExportLabel(card: Card): String =
+    card.title.trim()
+        .ifBlank { card.name.trim() }
+        .ifBlank { card.company.trim() }
+
 internal fun defaultZipFileName(cards: List<Card>): String {
     val date = SimpleDateFormat("yyyyMMdd", Locale.US).format(Date())
     return if (cards.size == 1) {
-        val cleaned = cards.single().label.trim()
+        val cleaned = keyExportLabel(cards.single())
             .replace(invalidFileChars, "_")
             .replace(multiUnderscore, "_")
             .trim('_', '.')
@@ -128,7 +133,7 @@ internal fun buildBackupCsv(cards: List<Card>, imagePaths: Map<String, String>):
     val fmt = SimpleDateFormat("yyyy-MM-dd HH:mm:ss", Locale.US)
     val sb = StringBuilder()
     sb.append('\uFEFF') // UTF-8 BOM so Excel/Numbers detects CJK cleanly
-    sb.append("Title,Name,Job Title,Department,Company,Phone,Email,Social,Address,Tags,Notes,Front Text,Back Text,Created,Front Image,Back Image\r\n")
+    sb.append("Title,Name,Job Title,Department,Company,Phone,Email,Social,Address,Tags,Notes,Created,Front Image,Back Image\r\n")
     for (card in cards) {
         val phones = card.methods.filter { it.type == ContactType.PHONE }.joinToString("; ") { it.value }
         val emails = card.methods.filter { it.type == ContactType.EMAIL }.joinToString("; ") { it.value }
@@ -138,7 +143,7 @@ internal fun buildBackupCsv(cards: List<Card>, imagePaths: Map<String, String>):
         val addresses = card.methods.filter { it.type == ContactType.ADDRESS }.joinToString("; ") { it.value }
         val backPath = card.back?.let { imagePaths[it.file] }.orEmpty()
         val row = listOf(
-            card.title.ifBlank { card.label },
+            card.title,
             card.name,
             card.role,
             card.department,
@@ -149,8 +154,6 @@ internal fun buildBackupCsv(cards: List<Card>, imagePaths: Map<String, String>):
             addresses,
             card.tags.joinToString("; "),
             card.notes,
-            card.front.text,
-            card.back?.text.orEmpty(),
             if (card.created > 0L) fmt.format(Date(card.created)) else "",
             imagePaths[card.front.file].orEmpty(),
             backPath
@@ -169,10 +172,7 @@ internal fun buildBackupJson(
     fun appendSide(side: Side, relPath: String, indent: String) {
         append("{\n")
         append("$indent  \"file\": ${jsonString(relPath)},\n")
-        append("$indent  \"aspect\": ${String.format(Locale.US, "%.6f", side.aspect)},\n")
-        append("$indent  \"raw\": ${jsonString(side.raw)},\n")
-        append("$indent  \"correction\": ${side.correction?.let(::jsonString) ?: "null"},\n")
-        append("$indent  \"state\": ${jsonString(side.state)}\n")
+        append("$indent  \"aspect\": ${String.format(Locale.US, "%.6f", side.aspect)}\n")
         append("$indent}")
     }
     append("{\n")
@@ -218,7 +218,7 @@ private fun buildPhotoPlan(cards: List<Card>, includeBacks: Boolean): List<Expor
     val used = mutableSetOf<String>()
     return buildList {
         cards.forEachIndexed { index, card ->
-            val stem = safeExportStem(card.label, card.created, index + 1)
+            val stem = safeExportStem(keyExportLabel(card), card.created, index + 1)
             val frontSuffix = if (includeBacks && card.back != null) "_front" else ""
             add(ExportPhotoItem(card, card.front, false, allocateExportFileName(stem, frontSuffix, "jpg", used)))
             if (includeBacks && card.back != null) {
@@ -741,22 +741,32 @@ private fun computeRestoredSignature(imageFile: File): Signature {
     }
 }
 
-private fun isDuplicateOfExisting(
+internal fun isDuplicateOfExisting(
     existing: List<Card>,
     created: Long,
     title: String,
     name: String,
-    frontRaw: String,
+    role: String,
+    department: String,
+    company: String,
+    notes: String,
     hasBack: Boolean
 ): Boolean {
     if (created <= 0L) return false
     val cleanTitle = title.trim()
     val cleanName = name.trim()
+    val cleanRole = role.trim()
+    val cleanDepartment = department.trim()
+    val cleanCompany = company.trim()
+    val cleanNotes = notes.trim()
     return existing.any { card ->
         card.created == created &&
             card.title == cleanTitle &&
             card.name == cleanName &&
-            card.front.raw == frontRaw &&
+            card.role == cleanRole &&
+            card.department == cleanDepartment &&
+            card.company == cleanCompany &&
+            card.notes == cleanNotes &&
             (card.back != null) == hasBack
     }
 }
@@ -862,9 +872,19 @@ suspend fun importZipFromStream(
             val department = obj.optString("department", "")
             val company = obj.optString("company", "")
             val notes = obj.optString("notes", "")
-            val frontRaw = frontObj.optString("raw", "")
 
-            if (isDuplicateOfExisting(shelf.cards.value, created, title, name, frontRaw, backFile != null)) {
+            if (isDuplicateOfExisting(
+                    existing = shelf.cards.value,
+                    created = created,
+                    title = title,
+                    name = name,
+                    role = role,
+                    department = department,
+                    company = company,
+                    notes = notes,
+                    hasBack = backFile != null
+                )
+            ) {
                 skipped++
                 continue
             }
@@ -891,24 +911,22 @@ suspend fun importZipFromStream(
                 }
             }
 
-            val frontCorrection = if (frontObj.isNull("correction")) null else frontObj.optString("correction")
+            // Import only key structured details and images; never import or auto-run raw OCR text.
             val frontSide = RestoredSide(
                 file = frontFile,
                 aspect = frontObj.optDouble("aspect", 1.5).toFloat(),
-                raw = frontRaw,
-                correction = frontCorrection,
-                state = frontObj.optString("state", if (frontRaw.isBlank()) "pending" else "ready"),
+                raw = "",
+                correction = null,
+                state = "ready",
                 signature = computeRestoredSignature(frontFile)
             )
             val backSide = if (backObj != null && backFile != null) {
-                val backRaw = backObj.optString("raw", "")
-                val backCorrection = if (backObj.isNull("correction")) null else backObj.optString("correction")
                 RestoredSide(
                     file = backFile,
                     aspect = backObj.optDouble("aspect", 1.5).toFloat(),
-                    raw = backRaw,
-                    correction = backCorrection,
-                    state = backObj.optString("state", if (backRaw.isBlank()) "pending" else "ready"),
+                    raw = "",
+                    correction = null,
+                    state = "ready",
                     signature = computeRestoredSignature(backFile)
                 )
             } else null
@@ -1217,7 +1235,7 @@ internal fun ExportSheet(
                         }
                         ExportActionRow(
                             title = "Save backup (.zip)",
-                            subtitle = "Photos, JSON backup & CSV",
+                            subtitle = "Photos & key details (JSON + CSV)",
                             icon = { ImportBackupIcon() }
                         ) {
                             createZipLauncher.launch(defaultZipFileName(cards))

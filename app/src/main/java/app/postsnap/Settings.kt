@@ -376,7 +376,7 @@ internal fun SettingsScreen(
                 )
                 SettingsActionRow(
                     title = "Export full backup (.zip)",
-                    subtitle = if (cards.isEmpty()) "No postcards to export yet" else "Save all photos, JSON backup & CSV",
+                    subtitle = if (cards.isEmpty()) "No postcards to export yet" else "Save photos & key details (JSON + CSV)",
                     enabled = cards.isNotEmpty(),
                     icon = { ArchiveZipIcon(Modifier.size(20.dp)) }
                 ) {
@@ -388,7 +388,7 @@ internal fun SettingsScreen(
                 )
                 SettingsActionRow(
                     title = "Import backup (.zip)",
-                    subtitle = "Restore postcards and metadata from an archive",
+                    subtitle = "Restore postcards and key details from an archive",
                     enabled = true,
                     icon = { ImportBackupIcon(Modifier.size(20.dp)) }
                 ) {
