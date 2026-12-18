@@ -4,6 +4,7 @@ import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.animateContentSize
 import androidx.compose.animation.core.Spring
 import androidx.compose.animation.core.animate
+import androidx.compose.animation.core.animateDpAsState
 import androidx.compose.animation.core.calculateTargetValue
 import androidx.compose.animation.core.spring
 import androidx.compose.animation.core.tween
@@ -127,15 +128,31 @@ fun Detail(album: Album, card: Card, cards: List<Card>) {
     var addPersonFieldMenu by remember { mutableStateOf(false) }
     var selectToFill by rememberSaveable { mutableStateOf(false) }
     var exporting by remember { mutableStateOf(false) }
-    var cardMenuOpen by remember { mutableStateOf(false) }
+    var editingCard by remember { mutableStateOf(false) }
 
     val back = album.showBack
     val side = if (back) card.back else card.front
     val frontThumb = remember(card.front.file) {
         album.thumbnails.get(album.shelf.file(card.front, true))?.asImageBitmap()
     }
-    val frontImage = rememberPhoto(album.shelf.file(card.front), maxSide = 2048) ?: frontThumb
-    val backImage = card.back?.let { rememberPhoto(album.shelf.file(it), maxSide = 2048) }
+    val frontLoaded = rememberRetainedPhoto(card.id to false, album.shelf.file(card.front), maxSide = 2048)
+    val backLoaded = card.back?.let { rememberRetainedPhoto(card.id to true, album.shelf.file(it), maxSide = 2048) }
+    val frontImage = frontLoaded?.second ?: frontThumb
+    val backImage = backLoaded?.second
+    val frontSpin = rememberRotationSpinAngle(
+        cardId = card.id,
+        isBack = false,
+        shownFileName = frontLoaded?.first?.name,
+        lastRotation = album.lastRotation,
+        inDetail = true
+    )
+    val backSpin = rememberRotationSpinAngle(
+        cardId = card.id,
+        isBack = true,
+        shownFileName = backLoaded?.first?.name,
+        lastRotation = album.lastRotation,
+        inDetail = true
+    )
     val frontText = card.front.text
     val backText = card.back?.text.orEmpty()
     val hasCardText = frontText.isNotBlank() || backText.isNotBlank()
@@ -279,7 +296,11 @@ fun Detail(album: Album, card: Card, cards: List<Card>) {
         val frontAspect = card.front.aspect.coerceAtLeast(0.1f)
         val backAspect = (card.back?.aspect ?: frontAspect).coerceAtLeast(0.1f)
         val heroWidth = (maxWidth - 32.dp).coerceAtLeast(1.dp)
-        val heroHeight = minOf(396.dp, maxOf(heroWidth / frontAspect, heroWidth / backAspect))
+        val heroHeight by animateDpAsState(
+            targetValue = minOf(396.dp, maxOf(heroWidth / frontAspect, heroWidth / backAspect)),
+            animationSpec = spring(dampingRatio = 0.82f, stiffness = 360f),
+            label = "detailHeroHeight"
+        )
         val heroHeightPx = with(density) { heroHeight.toPx() }
         val collapseSpanPx = (heroHeightPx + titleSlotPx).coerceAtLeast(1f)
         val defaultFling = ScrollableDefaults.flingBehavior()
@@ -374,6 +395,17 @@ fun Detail(album: Album, card: Card, cards: List<Card>) {
                 }
                 Spacer(Modifier.weight(1f))
                 IconButton(
+                    onClick = { editingCard = true },
+                    modifier = Modifier.semantics { contentDescription = "Edit postcard" }
+                ) {
+                    Icon(
+                        Icons.Default.Edit,
+                        null,
+                        Modifier.size(20.dp),
+                        tint = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                }
+                IconButton(
                     onClick = { exporting = true },
                     modifier = Modifier.semantics { contentDescription = "Export postcard" }
                 ) {
@@ -383,9 +415,6 @@ fun Detail(album: Album, card: Card, cards: List<Card>) {
                         Modifier.size(20.dp),
                         tint = MaterialTheme.colorScheme.onSurfaceVariant
                     )
-                }
-                IconButton({ cardMenuOpen = true }) {
-                    Icon(Icons.Default.MoreVert, "Card options", Modifier.size(20.dp), tint = MaterialTheme.colorScheme.onSurfaceVariant)
                 }
             }
             HorizontalDivider(
@@ -419,25 +448,24 @@ fun Detail(album: Album, card: Card, cards: List<Card>) {
                 }
         ) {
             if (frontImage != null) {
-                key(card.front.file, card.back?.file) {
-                    PostcardFaces(
-                        frontImage, backImage, back, { album.showBack = !back }, ::scan,
-                        Modifier.fillMaxWidth(),
-                        onDelete = { album.delete(card) },
-                        onSwap = { album.run { album.shelf.swap(card) } },
-                        onEdit = { editor = "Edit title" },
-                        onRetake = { album.startRetake(card, it) },
-                        onExport = { exporting = true },
-                        externalMenuOpen = cardMenuOpen,
-                        onExternalMenuDismiss = { cardMenuOpen = false },
-                        heroEnabled = heroAtRest,
-                        enabled = heroAtRest,
-                        cardTitle = card.label,
-                        cardId = card.id,
-                        hasBack = card.back != null,
-                        backAspect = card.back?.aspect
-                    )
-                }
+                PostcardFaces(
+                    frontImage, backImage, back, { album.showBack = !back }, ::scan,
+                    Modifier.fillMaxWidth(),
+                    onDelete = { album.delete(card) },
+                    onSwap = { album.run { album.shelf.swap(card) } },
+                    onEdit = { editor = "Edit title" },
+                    onRetake = { album.startRetake(card, it) },
+                    onExport = { exporting = true },
+                    onLongPress = { editingCard = true },
+                    heroEnabled = heroAtRest,
+                    enabled = heroAtRest,
+                    cardTitle = card.label,
+                    cardId = card.id,
+                    hasBack = card.back != null,
+                    backAspect = card.back?.aspect,
+                    frontSpin = frontSpin,
+                    backSpin = backSpin
+                )
             } else {
                 Box(Modifier.fillMaxWidth().height(heroHeight), contentAlignment = Alignment.Center) {
                     CircularProgressIndicator()
@@ -1283,6 +1311,19 @@ fun Detail(album: Album, card: Card, cards: List<Card>) {
                 pickRequest = PickRequest(PickTarget.TITLE, initialValue = current)
             },
             close = { editor = "" }
+        )
+    }
+
+    if (editingCard) {
+        PostcardEditSheet(
+            card = card,
+            album = album,
+            activeBack = back && card.back != null,
+            onEditTitle = { editor = "Edit title" },
+            onScanBack = ::scan,
+            onRetake = { isBack -> album.startRetake(card, isBack) },
+            onDelete = { album.delete(card) },
+            onDismiss = { editingCard = false }
         )
     }
 

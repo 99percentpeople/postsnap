@@ -1,6 +1,10 @@
 package app.postsnap
 
+import androidx.compose.animation.core.Animatable
 import androidx.compose.animation.core.animate
+import androidx.compose.animation.core.animateDpAsState
+import androidx.compose.animation.core.animateFloatAsState
+import androidx.compose.animation.core.spring
 import androidx.compose.animation.core.tween
 import androidx.compose.foundation.*
 import androidx.compose.foundation.gestures.detectDragGestures
@@ -24,8 +28,10 @@ import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.ImageBitmap
 import androidx.compose.ui.graphics.graphicsLayer
+import androidx.compose.ui.hapticfeedback.HapticFeedbackType
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontWeight
@@ -46,12 +52,14 @@ internal fun PostcardFaces(
     onDelete: () -> Unit,
     onSwap: (() -> Unit)? = null, onEdit: (() -> Unit)? = null, onRetake: ((Boolean) -> Unit)? = null,
     onExport: (() -> Unit)? = null,
+    onLongPress: (() -> Unit)? = null,
     externalMenuOpen: Boolean = false,
     onExternalMenuDismiss: () -> Unit = {},
     heroEnabled: Boolean = true,
     dismissPreview: (() -> Unit)? = null, enabled: Boolean = true,
     onInteracting: (Boolean) -> Unit = {}, cardTitle: String = "",
-    cardId: Long? = null, hasBack: Boolean = back != null, backAspect: Float? = null
+    cardId: Long? = null, hasBack: Boolean = back != null, backAspect: Float? = null,
+    frontSpin: Float = 0f, backSpin: Float = 0f
 ) {
     val compact = dismissPreview != null
     val scope = rememberCoroutineScope()
@@ -122,12 +130,28 @@ internal fun PostcardFaces(
     BoxWithConstraints(modifier,contentAlignment = Alignment.Center) {
         val limit = if (compact) maxHeight else 396.dp
         fun ratio(image: ImageBitmap) = image.width.toFloat()/image.height
-        val backRatio = back?.let(::ratio) ?: backAspect ?: ratio(front)
-        val height = minOf(limit,maxOf(maxWidth/ratio(front),maxWidth/backRatio))
+        val targetFrontRatio = ratio(front)
+        val targetBackRatio = back?.let(::ratio) ?: backAspect ?: targetFrontRatio
+        val frontRatio by animateFloatAsState(
+            targetValue = targetFrontRatio,
+            animationSpec = spring(dampingRatio = 0.82f, stiffness = 360f),
+            label = "frontFaceRatio"
+        )
+        val backRatio by animateFloatAsState(
+            targetValue = targetBackRatio,
+            animationSpec = spring(dampingRatio = 0.82f, stiffness = 360f),
+            label = "backFaceRatio"
+        )
+        val height by animateDpAsState(
+            targetValue = minOf(limit, maxOf(maxWidth / targetFrontRatio, maxWidth / targetBackRatio)),
+            animationSpec = spring(dampingRatio = 0.82f, stiffness = 360f),
+            label = "facesHeight"
+        )
         Box(Modifier.fillMaxWidth().height(height),contentAlignment = Alignment.Center) {
             for (isBack in listOf(false,true)) {
                 val picture = if (isBack) back else front
-                val aspect = if (isBack) backRatio else ratio(front)
+                val aspect = if (isBack) backRatio else frontRatio
+                val faceSpin = if (isBack) backSpin else frontSpin
                 val width = minOf(this@BoxWithConstraints.maxWidth,height*aspect)
                 // Rotate into the drag direction, flip about the local Y axis,
                 // then cancel the in-plane rotation so both faces end upright.
@@ -148,7 +172,13 @@ internal fun PostcardFaces(
                         scaleX = shrink
                         scaleY = shrink
                     }.graphicsLayer {
-                        rotationZ = -heading
+                        rotationZ = -heading + faceSpin
+                        if (faceSpin != 0f) {
+                            val spinFrac = (abs(faceSpin) % 90f) / 90f
+                            val spinScale = 1f - 0.08f * kotlin.math.sin(spinFrac * kotlin.math.PI).toFloat()
+                            scaleX = spinScale
+                            scaleY = spinScale
+                        }
                         shadowElevation = (if (compact) 6.dp else 3.dp).toPx()
                         shape = RoundedCornerShape(if (compact) 7.dp else 12.dp)
                         clip = true
@@ -176,8 +206,12 @@ internal fun PostcardFaces(
                 .semantics { contentDescription = if (compact) "New postcard" else "$side of postcard" }
                 .combinedClickable(
                     interactionSource = remember { MutableInteractionSource() }, indication = null,
-                    enabled = enabled, onLongClickLabel = "Card options",
-                    onLongClick = { if (!settling && !dragging) menu = true },
+                    enabled = enabled, onLongClickLabel = "Edit postcard",
+                    onLongClick = {
+                        if (!settling && !dragging) {
+                            if (onLongPress != null) onLongPress() else menu = true
+                        }
+                    },
                     onClickLabel = if (empty) "Scan back" else "Flip postcard",
                     onClick = {
                         if (!settling && !dragging) {
@@ -283,6 +317,219 @@ internal fun PostcardFaces(
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
+internal fun PostcardEditSheet(
+    card: Card,
+    album: Album,
+    activeBack: Boolean = false,
+    onEditTitle: (() -> Unit)? = null,
+    onScanBack: () -> Unit,
+    onRetake: (Boolean) -> Unit,
+    onDelete: () -> Unit,
+    onDismiss: () -> Unit
+) {
+    val haptic = LocalHapticFeedback.current
+    val scope = rememberCoroutineScope()
+    val latestCard by rememberUpdatedState(card)
+    val latestActiveBack by rememberUpdatedState(activeBack && card.back != null)
+    var busy by remember { mutableStateOf(false) }
+    var confirmDelete by remember { mutableStateOf(false) }
+    val rotateIconAngle = remember { Animatable(0f) }
+
+    fun triggerRotate() {
+        if (busy) return
+        haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+        scope.launch {
+            rotateIconAngle.animateTo(
+                rotateIconAngle.value + 90f,
+                spring(dampingRatio = 0.72f, stiffness = 360f)
+            )
+        }
+        busy = true
+        val targetCard = latestCard
+        val targetBack = latestActiveBack
+        scope.launch {
+            try {
+                album.rotate(targetCard, targetBack, 1)
+            } catch (_: Exception) {
+                album.message("Couldn't rotate photo. Please try again.")
+            } finally {
+                busy = false
+            }
+        }
+    }
+
+    if (confirmDelete) {
+        AlertDialog(
+            onDismissRequest = { confirmDelete = false },
+            title = { Text("Delete postcard?") },
+            text = {
+                Text("This permanently deletes the whole postcard, including both sides, text and contact details saved with it.")
+            },
+            dismissButton = { TextButton({ confirmDelete = false }) { Text("Cancel") } },
+            confirmButton = {
+                TextButton({
+                    confirmDelete = false
+                    onDismiss()
+                    onDelete()
+                }) { Text("Delete", color = MaterialTheme.colorScheme.error) }
+            }
+        )
+        return
+    }
+
+    ModalBottomSheet(
+        onDismissRequest = { if (!busy) onDismiss() },
+        sheetState = rememberModalBottomSheetState(
+            skipPartiallyExpanded = true,
+            confirmValueChange = { !busy || it != SheetValue.Hidden }
+        )
+    ) {
+        Column(
+            Modifier
+                .fillMaxWidth()
+                .verticalScroll(rememberScrollState())
+                .navigationBarsPadding()
+                .padding(horizontal = 16.dp)
+                .padding(bottom = 16.dp),
+            verticalArrangement = Arrangement.spacedBy(10.dp)
+        ) {
+            Row(
+                Modifier.fillMaxWidth().padding(horizontal = 4.dp, vertical = 2.dp),
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                    Text(
+                        "Edit postcard",
+                        style = MaterialTheme.typography.titleLarge,
+                        fontWeight = FontWeight.Medium,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis
+                    )
+                    val subtitle = buildList {
+                        card.displayTitle.takeIf(String::isNotBlank)?.let(::add)
+                        add(if (card.back != null) "Both sides" else "Front only")
+                    }.joinToString(" · ")
+                    Text(
+                        subtitle,
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis
+                    )
+                }
+                Box(
+                    Modifier
+                        .size(32.dp)
+                        .clip(CircleShape)
+                        .background(MaterialTheme.colorScheme.surfaceContainerHigh)
+                        .clickable(enabled = !busy, onClick = onDismiss)
+                        .semantics { contentDescription = "Close edit postcard" },
+                    contentAlignment = Alignment.Center
+                ) {
+                    Icon(
+                        Icons.Default.Close,
+                        null,
+                        Modifier.size(16.dp),
+                        tint = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                }
+            }
+
+            CardActionGroup {
+                CardAction(
+                    "Rotate 90°",
+                    icon = {
+                        RotateRightIcon(Modifier.size(19.dp).graphicsLayer { rotationZ = rotateIconAngle.value })
+                    },
+                    enabled = !busy
+                ) {
+                    triggerRotate()
+                }
+                HorizontalDivider(
+                    Modifier.padding(horizontal = 14.dp),
+                    color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.45f)
+                )
+                if (card.back != null) {
+                    CardSplitActionRow(
+                        leftLabel = "Retake front",
+                        leftIcon = { RetakeCameraIcon(Modifier.size(18.dp)) },
+                        onLeft = { onDismiss(); onRetake(false) },
+                        rightLabel = "Retake back",
+                        rightIcon = { RetakeCameraIcon(Modifier.size(18.dp)) },
+                        onRight = { onDismiss(); onRetake(true) },
+                        enabled = !busy
+                    )
+                    HorizontalDivider(
+                        Modifier.padding(horizontal = 14.dp),
+                        color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.45f)
+                    )
+                    CardAction("Swap front and back", icon = { SwapIcon(Modifier.size(19.dp)) }, enabled = !busy) {
+                        haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                        busy = true
+                        scope.launch {
+                            try {
+                                album.shelf.swap(latestCard)
+                            } catch (_: Exception) {
+                                album.message("Couldn't swap sides. Please try again.")
+                            } finally {
+                                busy = false
+                            }
+                        }
+                    }
+                } else {
+                    CardAction("Retake front", icon = { RetakeCameraIcon(Modifier.size(19.dp)) }, enabled = !busy) {
+                        onDismiss(); onRetake(false)
+                    }
+                    HorizontalDivider(
+                        Modifier.padding(horizontal = 14.dp),
+                        color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.45f)
+                    )
+                    CardAction("Add back", icon = { RetakeCameraIcon(Modifier.size(19.dp)) }, enabled = !busy) {
+                        onDismiss(); onScanBack()
+                    }
+                }
+                if (onEditTitle != null) {
+                    HorizontalDivider(
+                        Modifier.padding(horizontal = 14.dp),
+                        color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.45f)
+                    )
+                    CardAction("Edit title", icon = { Icon(Icons.Default.Edit, null, Modifier.size(19.dp)) }, enabled = !busy) {
+                        onDismiss(); onEditTitle()
+                    }
+                }
+            }
+
+            Surface(
+                onClick = { if (!busy) confirmDelete = true },
+                shape = RoundedCornerShape(16.dp),
+                color = MaterialTheme.colorScheme.errorContainer.copy(alpha = 0.38f),
+                modifier = Modifier.fillMaxWidth().heightIn(min = 48.dp)
+            ) {
+                Row(
+                    Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 12.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(8.dp, Alignment.CenterHorizontally)
+                ) {
+                    Icon(
+                        Icons.Default.Delete,
+                        null,
+                        Modifier.size(18.dp),
+                        tint = MaterialTheme.colorScheme.error
+                    )
+                    Text(
+                        "Delete postcard",
+                        style = MaterialTheme.typography.labelLarge,
+                        fontWeight = FontWeight.Medium,
+                        color = MaterialTheme.colorScheme.error
+                    )
+                }
+            }
+        }
+    }
+}
+
+@OptIn(ExperimentalMaterial3Api::class)
+@Composable
 internal fun CardOptionsSheet(
     close: () -> Unit,
     onDelete: () -> Unit,
@@ -297,10 +544,7 @@ internal fun CardOptionsSheet(
             onDismissRequest = close,
             title = { Text("Delete postcard?") },
             text = {
-                Column(Modifier.verticalScroll(rememberScrollState()), verticalArrangement = Arrangement.spacedBy(12.dp)) {
-                    preview(Modifier.fillMaxWidth().height(112.dp).clip(RoundedCornerShape(12.dp)))
-                    Text("This permanently deletes the whole postcard, including both sides, text and contact details saved with it.")
-                }
+                Text("This permanently deletes the whole postcard, including both sides, text and contact details saved with it.")
             },
             dismissButton = { TextButton(close) { Text("Cancel") } },
             confirmButton = {
@@ -322,26 +566,16 @@ internal fun CardOptionsSheet(
                 .padding(bottom = 16.dp),
             verticalArrangement = Arrangement.spacedBy(10.dp)
         ) {
-            // Crisp compact card header with cropped preview & close button
             Row(
-                Modifier.fillMaxWidth().padding(horizontal = 2.dp, vertical = 2.dp),
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(12.dp)
+                Modifier.fillMaxWidth().padding(horizontal = 4.dp, vertical = 2.dp),
+                verticalAlignment = Alignment.CenterVertically
             ) {
-                Surface(
-                    shape = RoundedCornerShape(10.dp),
-                    color = MaterialTheme.colorScheme.surfaceContainerHigh,
-                    border = BorderStroke(0.5.dp, MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.6f)),
-                    modifier = Modifier.size(62.dp, 44.dp)
-                ) {
-                    preview(Modifier.fillMaxSize())
-                }
                 Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
                     if (title.isNotBlank()) {
                         Text(
                             title,
-                            style = MaterialTheme.typography.titleMedium,
-                            fontWeight = FontWeight.SemiBold,
+                            style = MaterialTheme.typography.titleLarge,
+                            fontWeight = FontWeight.Medium,
                             maxLines = 1,
                             overflow = TextOverflow.Ellipsis
                         )
@@ -364,8 +598,8 @@ internal fun CardOptionsSheet(
                     } else {
                         Text(
                             "Card options",
-                            style = MaterialTheme.typography.titleMedium,
-                            fontWeight = FontWeight.SemiBold
+                            style = MaterialTheme.typography.titleLarge,
+                            fontWeight = FontWeight.Medium
                         )
                         if (subtitle.isNotBlank()) {
                             Text(
@@ -443,7 +677,8 @@ internal fun CardSplitActionRow(
     onLeft: () -> Unit,
     rightLabel: String,
     rightIcon: @Composable () -> Unit,
-    onRight: () -> Unit
+    onRight: () -> Unit,
+    enabled: Boolean = true
 ) {
     Row(
         Modifier.fillMaxWidth().height(IntrinsicSize.Min),
@@ -452,7 +687,7 @@ internal fun CardSplitActionRow(
         Row(
             Modifier
                 .weight(1f)
-                .clickable(onClick = onLeft)
+                .clickable(enabled = enabled, onClick = onLeft)
                 .heightIn(min = 48.dp)
                 .padding(horizontal = 14.dp, vertical = 10.dp),
             verticalAlignment = Alignment.CenterVertically,
@@ -476,7 +711,7 @@ internal fun CardSplitActionRow(
         Row(
             Modifier
                 .weight(1f)
-                .clickable(onClick = onRight)
+                .clickable(enabled = enabled, onClick = onRight)
                 .heightIn(min = 48.dp)
                 .padding(horizontal = 14.dp, vertical = 10.dp),
             verticalAlignment = Alignment.CenterVertically,
@@ -542,13 +777,14 @@ internal fun CardAction(
     label: String,
     icon: (@Composable () -> Unit)? = null,
     destructive: Boolean = false,
+    enabled: Boolean = true,
     action: () -> Unit
 ) {
     val contentColor = if (destructive) MaterialTheme.colorScheme.error else MaterialTheme.colorScheme.onSurface
     Row(
         Modifier
             .fillMaxWidth()
-            .clickable(onClick = action)
+            .clickable(enabled = enabled, onClick = action)
             .heightIn(min = 48.dp)
             .padding(horizontal = 16.dp, vertical = 10.dp),
         verticalAlignment = Alignment.CenterVertically,

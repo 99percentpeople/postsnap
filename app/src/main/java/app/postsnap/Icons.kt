@@ -505,3 +505,41 @@ fun FilterListIcon(modifier: Modifier = Modifier.size(20.dp)) {
         drawLine(color, Offset(10f * w, 17f * w), Offset(14f * w, 17f * w), stroke, StrokeCap.Round)
     }
 }
+
+@Composable
+fun RotateRightIcon(modifier: Modifier = Modifier.size(19.dp)) {
+    val color = LocalContentColor.current
+    Canvas(modifier) {
+        val w = size.width / 24f
+        val stroke = Stroke(1.85f * w, cap = StrokeCap.Round, join = StrokeJoin.Round)
+        val rect = Rect(5.8f * w, 6.3f * w, 18.2f * w, 18.7f * w)
+        drawPath(Path().apply {
+            arcTo(rect, startAngleDegrees = 100f, sweepAngleDegrees = 215f, forceMoveTo = false)
+        }, color, style = stroke)
+        // Arrowhead anchored precisely at arc tip -45° = (16.384, 8.116)
+        drawPath(Path().apply {
+            moveTo(16.384f * w, 4.92f * w)
+            lineTo(16.384f * w, 8.116f * w)
+            lineTo(13.18f * w, 8.116f * w)
+        }, color, style = stroke)
+    }
+}
+
+@Composable
+fun RotateLeftIcon(modifier: Modifier = Modifier.size(19.dp)) {
+    val color = LocalContentColor.current
+    Canvas(modifier) {
+        val w = size.width / 24f
+        val stroke = Stroke(1.85f * w, cap = StrokeCap.Round, join = StrokeJoin.Round)
+        val rect = Rect(5.8f * w, 6.3f * w, 18.2f * w, 18.7f * w)
+        drawPath(Path().apply {
+            arcTo(rect, startAngleDegrees = 80f, sweepAngleDegrees = -215f, forceMoveTo = false)
+        }, color, style = stroke)
+        // Arrowhead anchored precisely at arc tip -135° = (7.616, 8.116)
+        drawPath(Path().apply {
+            moveTo(7.616f * w, 4.92f * w)
+            lineTo(7.616f * w, 8.116f * w)
+            lineTo(10.82f * w, 8.116f * w)
+        }, color, style = stroke)
+    }
+}

@@ -7,6 +7,7 @@ import android.database.sqlite.SQLiteDatabase
 import android.database.sqlite.SQLiteOpenHelper
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
+import android.graphics.Matrix
 import androidx.core.database.sqlite.transaction
 import kotlinx.coroutines.*
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -562,6 +563,56 @@ class Shelf(context: Context, private val reader: OfflineReader, directory: Stri
         }
         if (frontState == "pending" || backState == "pending") resumeOcr()
         return id
+    }
+
+    suspend fun rotateSide(card: Card, back: Boolean, quarterTurnsCw: Int = 1): String? {
+        val norm = ((quarterTurnsCw % 4) + 4) % 4
+        if (norm == 0) return null
+        val side = if (back) card.back ?: return null else card.front
+        val oldFile = side.file
+        val next = UUID.randomUUID().toString() + ".jpg"
+        val aspect: Double = withContext(Dispatchers.IO) {
+            val src = requireNotNull(BitmapFactory.decodeFile(File(root, oldFile).path)) {
+                "Couldn't open postcard photo"
+            }
+            val matrix = Matrix().apply { postRotate(90f * norm) }
+            val rotated = Bitmap.createBitmap(src, 0, 0, src.width, src.height, matrix, true)
+            try {
+                jpeg(rotated, File(root, next))
+                if (!back) makeThumbnail(rotated, next)
+                rotated.width.toDouble() / rotated.height.toDouble()
+            } finally {
+                if (rotated !== src && !rotated.isRecycled) rotated.recycle()
+                if (!src.isRecycled) src.recycle()
+            }
+        }
+        try {
+            write {
+                val values = ContentValues().apply {
+                    put("file", next)
+                    put("aspect", aspect)
+                }
+                check(
+                    update(
+                        "side",
+                        values,
+                        "card=? AND back=? AND file=?",
+                        arrayOf(card.id.toString(), if (back) "1" else "0", oldFile)
+                    ) == 1
+                )
+            }
+        } catch (e: Throwable) {
+            withContext(Dispatchers.IO) {
+                File(root, next).delete()
+                if (!back) File(root, thumbnail(next)).delete()
+            }
+            throw e
+        }
+        withContext(Dispatchers.IO) {
+            File(root, oldFile).delete()
+            if (!back) File(root, thumbnail(oldFile)).delete()
+        }
+        return next
     }
 
     suspend fun retake(request: Retake, image: Bitmap, signature: Signature) {

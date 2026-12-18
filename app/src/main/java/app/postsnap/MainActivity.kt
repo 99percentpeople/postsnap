@@ -4,6 +4,7 @@ import android.app.Application
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
 import android.os.Bundle
+import android.os.SystemClock
 import android.util.LruCache
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.BackHandler
@@ -14,6 +15,7 @@ import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.ExperimentalSharedTransitionApi
 import androidx.compose.animation.SharedTransitionLayout
 import androidx.compose.animation.animateColorAsState
+import androidx.compose.animation.core.Animatable
 import androidx.compose.animation.core.FastOutSlowInEasing
 import androidx.compose.animation.core.animate
 import androidx.compose.animation.core.animateFloatAsState
@@ -144,6 +146,15 @@ class MainActivity : ComponentActivity() {
     }
 }
 
+data class RotationSpin(
+    val cardId: Long,
+    val back: Boolean,
+    val newFile: String,
+    val nonce: Long,
+    val inDetail: Boolean,
+    val uptimeMs: Long = SystemClock.uptimeMillis()
+)
+
 class Album(application: Application, val shelf: Shelf) : AndroidViewModel(application) {
     constructor(application: Application) : this(application, (application as PostSnapApp).shelf)
     private val app = application as PostSnapApp
@@ -251,6 +262,26 @@ class Album(application: Application, val shelf: Shelf) : AndroidViewModel(appli
             removed(deleted.size)
         }
     }
+    var lastRotation by mutableStateOf<RotationSpin?>(null)
+        private set
+    private var rotationNonce = 0L
+
+    fun clearRotationSpin() {
+        lastRotation = null
+    }
+
+    suspend fun rotate(card: Card, back: Boolean, quarterTurnsCw: Int = 1) {
+        val side = if (back) card.back ?: return else card.front
+        val nextFile = shelf.rotateSide(card, back, quarterTurnsCw) ?: return
+        if (!back) thumbnails.remove(shelf.file(side, true))
+        lastRotation = RotationSpin(
+            cardId = card.id,
+            back = back,
+            newFile = nextFile,
+            nonce = ++rotationNonce,
+            inDetail = selected == card.id
+        )
+    }
     fun closeScanner() {
         scanning = false
         added = emptySet()
@@ -293,6 +324,7 @@ internal fun PostSnap(album: Album = viewModel()) {
         album.showSettings -> Screen.Settings
         else -> Screen.Library
     }
+    LaunchedEffect(screen) { album.clearRotationSpin() }
     var lastDetail by remember { mutableStateOf<Card?>(null) }
     if (detail != null) lastDetail = detail
     val surfaceColor = MaterialTheme.colorScheme.surface
@@ -465,6 +497,56 @@ internal fun rememberPhoto(
 }
 
 @Composable
+internal fun rememberRetainedPhoto(
+    key: Any,
+    file: File,
+    cache: LruCache<File, Bitmap>? = null,
+    maxSide: Int = 0
+): Pair<File, androidx.compose.ui.graphics.ImageBitmap>? {
+    val loaded = rememberPhoto(file, cache, maxSide)
+    var retained by remember(key) { mutableStateOf<Pair<File, androidx.compose.ui.graphics.ImageBitmap>?>(null) }
+    val current = if (loaded != null) file to loaded else retained
+    SideEffect {
+        if (loaded != null && retained?.first != file) retained = file to loaded
+    }
+    return current
+}
+
+@Composable
+internal fun rememberRotationSpinAngle(
+    cardId: Long,
+    isBack: Boolean,
+    shownFileName: String?,
+    lastRotation: RotationSpin?,
+    inDetail: Boolean
+): Float {
+    var appliedNonce by remember(cardId, isBack) {
+        mutableLongStateOf(
+            if (lastRotation != null && lastRotation.cardId == cardId && lastRotation.back == isBack &&
+                lastRotation.inDetail == inDetail && lastRotation.newFile == shownFileName
+            ) lastRotation.nonce else 0L
+        )
+    }
+    val anim = remember(cardId, isBack) { Animatable(0f) }
+    val pending = lastRotation?.takeIf {
+        it.cardId == cardId &&
+            it.back == isBack &&
+            it.inDetail == inDetail &&
+            it.newFile == shownFileName &&
+            it.nonce != appliedNonce &&
+            (SystemClock.uptimeMillis() - it.uptimeMs) < 2500L
+    }
+    // Key strictly on immutable inputs so updating appliedNonce never cancels the spring back to 0°.
+    LaunchedEffect(cardId, isBack, shownFileName, lastRotation?.nonce) {
+        val spin = pending ?: return@LaunchedEffect
+        appliedNonce = spin.nonce
+        anim.snapTo(anim.value - 90f)
+        anim.animateTo(0f, spring(dampingRatio = 0.76f, stiffness = 320f))
+    }
+    return anim.value + if (pending != null) -90f else 0f
+}
+
+@Composable
 fun Photo(
     file: File,
     description: String?,
@@ -490,7 +572,16 @@ internal fun Library(album: Album, cards: List<Card>) {
     var selectionMode by rememberSaveable { mutableStateOf(false) }
     var selectedIds by rememberSaveable { mutableStateOf(listOf<Long>()) }
     var exportTargets by remember { mutableStateOf<List<Card>?>(null) }
+    var editTargetCardId by remember { mutableStateOf<Long?>(null) }
+    var editTitleCardId by remember { mutableStateOf<Long?>(null) }
     var confirmBatchDelete by remember { mutableStateOf(false) }
+
+    val editTargetCard = remember(cards, editTargetCardId) {
+        editTargetCardId?.let { id -> cards.firstOrNull { it.id == id } }
+    }
+    val editTitleCard = remember(cards, editTitleCardId) {
+        editTitleCardId?.let { id -> cards.firstOrNull { it.id == id } }
+    }
 
     val cardFilters = remember(encodedCardFilters) {
         encodedCardFilters.mapNotNull(CardFilter::decode).distinctBy { it.key }
@@ -776,6 +867,7 @@ internal fun Library(album: Album, cards: List<Card>) {
                             selected = card.id in selectedSet,
                             onToggleSelect = { toggleSelection(card.id) },
                             onEnterSelect = { enterSelectionWith(card.id) },
+                            onEdit = { editTargetCardId = card.id },
                             onExport = { exportTargets = listOf(card) },
                             modifier = Modifier.animateItem()
                         )
@@ -1094,6 +1186,64 @@ internal fun Library(album: Album, cards: List<Card>) {
                 resetScroll()
             },
             onDismiss = { showFilterSheet = false }
+        )
+    }
+
+    editTargetCard?.let { target ->
+        PostcardEditSheet(
+            card = target,
+            album = album,
+            activeBack = false,
+            onEditTitle = { editTitleCardId = target.id },
+            onScanBack = {
+                album.pairing = target.id
+                album.fromDetail = true
+            },
+            onRetake = { isBack -> album.startRetake(target, isBack) },
+            onDelete = { album.delete(target) },
+            onDismiss = { editTargetCardId = null }
+        )
+    }
+
+    editTitleCard?.let { target ->
+        var titleDraft by remember(target.id) { mutableStateOf(target.title) }
+        val fallback = target.name.trim().ifBlank { target.company.trim() }
+        AlertDialog(
+            onDismissRequest = { editTitleCardId = null },
+            title = { Text("Edit title") },
+            text = {
+                OutlinedTextField(
+                    value = titleDraft,
+                    onValueChange = { titleDraft = it.take(80) },
+                    modifier = Modifier.fillMaxWidth(),
+                    singleLine = true,
+                    label = { Text("Title (optional)") },
+                    placeholder = {
+                        Text(
+                            if (fallback.isNotEmpty()) "Leave blank to use \"$fallback\""
+                            else "Leave blank for no title",
+                            maxLines = 1,
+                            softWrap = false,
+                            overflow = TextOverflow.Ellipsis
+                        )
+                    },
+                    trailingIcon = {
+                        if (titleDraft.isNotEmpty()) {
+                            IconButton({ titleDraft = "" }) { Icon(Icons.Default.Close, "Clear title") }
+                        }
+                    }
+                )
+            },
+            dismissButton = {
+                TextButton({ editTitleCardId = null }) { Text("Cancel") }
+            },
+            confirmButton = {
+                TextButton({
+                    val clean = titleDraft
+                    editTitleCardId = null
+                    album.run { album.shelf.edit(target.id, title = clean) }
+                }) { Text("Save") }
+            }
         )
     }
 
@@ -1543,6 +1693,7 @@ private fun Tile(
     selected: Boolean,
     onToggleSelect: () -> Unit,
     onEnterSelect: () -> Unit,
+    onEdit: () -> Unit,
     onExport: () -> Unit,
     modifier: Modifier = Modifier
 ) {
@@ -1556,7 +1707,19 @@ private fun Tile(
         DateFormat.getDateInstance().format(Date(card.created))
     }
     val thumbnail = album.shelf.file(card.front, true)
-    val aspect = card.front.aspect
+    val thumbLoaded = rememberRetainedPhoto(card.id, thumbnail, album.thumbnails)
+    val thumbSpin = rememberRotationSpinAngle(
+        cardId = card.id,
+        isBack = false,
+        shownFileName = thumbLoaded?.first?.name?.removePrefix("small-"),
+        lastRotation = album.lastRotation,
+        inDetail = false
+    )
+    val aspect by animateFloatAsState(
+        targetValue = card.front.aspect.coerceAtLeast(0.1f),
+        animationSpec = spring(dampingRatio = 0.82f, stiffness = 360f),
+        label = "tileAspect"
+    )
     val context = LocalContext.current
     val contactActions = remember(card.methods) {
         card.methods.filter { it.type != ContactType.ADDRESS }
@@ -1614,7 +1777,26 @@ private fun Tile(
                         .sharedCardHero(card.id, cornerRadius = photoCorner)
                         .fillMaxWidth()
                         .height(minOf(maxWidth / aspect, maxHeight))
-                    Photo(thumbnail, card.label, frame.clip(RoundedCornerShape(photoCorner)), album.thumbnails)
+                        .clip(RoundedCornerShape(photoCorner))
+                    val img = thumbLoaded?.second
+                    if (img != null) {
+                        Image(
+                            img,
+                            card.label,
+                            frame.graphicsLayer {
+                                if (thumbSpin != 0f) {
+                                    rotationZ = thumbSpin
+                                    val frac = (abs(thumbSpin) % 90f) / 90f
+                                    val s = 1f - 0.08f * kotlin.math.sin(frac * kotlin.math.PI).toFloat()
+                                    scaleX = s
+                                    scaleY = s
+                                }
+                            },
+                            contentScale = ContentScale.Fit
+                        )
+                    } else {
+                        Box(frame.background(MaterialTheme.colorScheme.surfaceContainer))
+                    }
                 }
                 val heading = card.displayTitle
                 when {
@@ -1764,18 +1946,22 @@ private fun Tile(
         ) {
             Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                 CardQuickTile(
-                    label = "Front",
+                    label = if (card.back != null) "Front" else "Open",
                     icon = { FlipCardIcon(Modifier.size(19.dp)) },
                     modifier = Modifier.weight(1f)
                 ) { options = false; album.open(card.id) }
+                if (card.back != null) {
+                    CardQuickTile(
+                        label = "Back",
+                        icon = { FlipCardIcon(Modifier.size(19.dp)) },
+                        modifier = Modifier.weight(1f)
+                    ) { options = false; album.open(card.id, true) }
+                }
                 CardQuickTile(
-                    label = if (card.back == null) "Scan back" else "Back",
-                    icon = {
-                        if (card.back == null) RetakeCameraIcon(Modifier.size(19.dp))
-                        else FlipCardIcon(Modifier.size(19.dp))
-                    },
+                    label = "Edit",
+                    icon = { Icon(Icons.Default.Edit, null, Modifier.size(19.dp)) },
                     modifier = Modifier.weight(1f)
-                ) { options = false; album.open(card.id, true) }
+                ) { options = false; onEdit() }
                 CardQuickTile(
                     label = "Share",
                     icon = { Icon(Icons.Default.Share, null, Modifier.size(19.dp)) },
@@ -1810,29 +1996,6 @@ private fun Tile(
                                 openContactMethod(context, method, album::message)
                             }
                         }
-                    }
-                }
-            }
-            CardActionGroup {
-                if (card.back != null) {
-                    CardSplitActionRow(
-                        leftLabel = "Retake front",
-                        leftIcon = { RetakeCameraIcon(Modifier.size(18.dp)) },
-                        onLeft = { options = false; album.startRetake(card, false) },
-                        rightLabel = "Retake back",
-                        rightIcon = { RetakeCameraIcon(Modifier.size(18.dp)) },
-                        onRight = { options = false; album.startRetake(card, true) }
-                    )
-                    HorizontalDivider(
-                        Modifier.padding(horizontal = 14.dp),
-                        color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.45f)
-                    )
-                    CardAction("Swap front and back", icon = { SwapIcon(Modifier.size(19.dp)) }) {
-                        options = false; album.run { album.shelf.swap(card) }
-                    }
-                } else {
-                    CardAction("Retake front", icon = { RetakeCameraIcon(Modifier.size(19.dp)) }) {
-                        options = false; album.startRetake(card, false)
                     }
                 }
             }
