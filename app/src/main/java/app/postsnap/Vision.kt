@@ -476,10 +476,13 @@ object Vision {
         output: Mat,
         maxSize: Int,
         optics: CameraOptics? = null,
-        forcedRatio: Double? = null
+        forcedRatio: Double? = null,
+        preserveForcedOrientation: Boolean = false
     ) {
         val p = quad.points.map { Point(it.x.toDouble() * source.cols(), it.y.toDouble() * source.rows()) }
-        val (width, height) = CardGeometry.size(quad, source.cols(), source.rows(), maxSize, optics, forcedRatio)
+        val (width, height) = CardGeometry.size(
+            quad, source.cols(), source.rows(), maxSize, optics, forcedRatio, preserveForcedOrientation
+        )
         val w = width.toDouble()
         val h = height.toDouble()
         val interp = if (maxSize > 256) Imgproc.INTER_CUBIC else Imgproc.INTER_LINEAR
@@ -497,9 +500,10 @@ object Vision {
         quad: Quad,
         maxSize: Int = 2400,
         optics: CameraOptics? = null,
-        forcedRatio: Double? = null
+        forcedRatio: Double? = null,
+        preserveForcedOrientation: Boolean = false
     ): Bitmap = Mat().using { output ->
-        warp(rgba, quad, output, maxSize, optics, forcedRatio)
+        warp(rgba, quad, output, maxSize, optics, forcedRatio, preserveForcedOrientation)
         Bitmap.createBitmap(output.cols(), output.rows(), Bitmap.Config.ARGB_8888).also {
             Utils.matToBitmap(output, it)
         }
@@ -663,15 +667,22 @@ object Vision {
                 "PostSnapCamera",
                 "HD capture raw=${raw.cols()}x${raw.rows()} -> crop=${cropped.width}x${cropped.height} locate=${tLocate}ms total=${SystemClock.elapsedRealtime() - tStart}ms"
             )
-            CapturedCard(cropped, source, matchedQuad)
+            CapturedCard(cropped, source, matchedQuad, optics)
         }
     }
 
-    fun cropBitmap(bitmap: Bitmap, quad: Quad, maxSize: Int = 2400, forcedRatio: Double? = null): Bitmap {
+    fun cropBitmap(
+        bitmap: Bitmap,
+        quad: Quad,
+        maxSize: Int = 2400,
+        forcedRatio: Double? = null,
+        optics: CameraOptics? = null,
+        preserveForcedOrientation: Boolean = false
+    ): Bitmap {
         check(loaded)
         return Mat().using { mat ->
             Utils.bitmapToMat(bitmap, mat)
-            crop(mat, quad, maxSize, forcedRatio = forcedRatio)
+            crop(mat, quad, maxSize, optics = optics, forcedRatio = forcedRatio, preserveForcedOrientation = preserveForcedOrientation)
         }
     }
 
@@ -809,7 +820,12 @@ object Vision {
     }
 }
 
-data class CapturedCard(val crop: Bitmap, val source: Bitmap, val quad: Quad)
+data class CapturedCard(
+    val crop: Bitmap,
+    val source: Bitmap,
+    val quad: Quad,
+    val optics: CameraOptics? = null
+)
 
 data class Frame(val targets: List<Target> = emptyList(), val time: Long = 0, val paperLevel: Int = 0)
 
@@ -890,7 +906,7 @@ class FrameAnalyzer(
         val source = Bitmap.createBitmap(pixels.cols(), pixels.rows(), Bitmap.Config.ARGB_8888).also {
             Utils.matToBitmap(pixels, it)
         }
-        CapturedCard(cropped, source, fresh.detection.quad)
+        CapturedCard(cropped, source, fresh.detection.quad, optics)
     }
 
     fun close() = synchronized(lock) {

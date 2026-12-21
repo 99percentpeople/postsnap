@@ -117,10 +117,11 @@ class MainActivity : ComponentActivity() {
                 ThemeMode.DARK -> true
             }
             val view = LocalView.current
+            val lightSystemBars = !dark && album.editingPhoto == null
             SideEffect {
                 val controller = WindowCompat.getInsetsController(window, view)
-                controller.isAppearanceLightStatusBars = !dark
-                controller.isAppearanceLightNavigationBars = !dark
+                controller.isAppearanceLightStatusBars = lightSystemBars
+                controller.isAppearanceLightNavigationBars = lightSystemBars
             }
             val colors = if (dark) darkColorScheme(
                 primary = Color(0xff7edaca), onPrimary = Color(0xff00382f),
@@ -173,6 +174,17 @@ class Album(application: Application, val shelf: Shelf) : AndroidViewModel(appli
         val request = retake ?: return
         if (replaced && selected == request.cardId) showBack = request.back
         retake = null
+    }
+    var editingPhoto by mutableStateOf<Retake?>(null)
+        private set
+    fun startPhotoEdit(card: Card, back: Boolean) {
+        val side = if (back) card.back ?: return else card.front
+        editingPhoto = Retake(card.id, back, side.file)
+    }
+    fun finishPhotoEdit(saved: Boolean) {
+        val request = editingPhoto ?: return
+        if (saved && selected == request.cardId) showBack = request.back
+        editingPhoto = null
     }
     var fromDetail by mutableStateOf(false)
     var showBack by mutableStateOf(false)
@@ -325,8 +337,12 @@ internal fun PostSnap(album: Album = viewModel()) {
         else -> Screen.Library
     }
     LaunchedEffect(screen) { album.clearRotationSpin() }
+    val haptic = LocalHapticFeedback.current
     var lastDetail by remember { mutableStateOf<Card?>(null) }
     if (detail != null) lastDetail = detail
+    var lastEditingPhoto by remember { mutableStateOf<Retake?>(null) }
+    if (album.editingPhoto != null) lastEditingPhoto = album.editingPhoto
+    var savingPhotoEdit by remember { mutableStateOf(false) }
     val surfaceColor = MaterialTheme.colorScheme.surface
     val background by animateColorAsState(
         if (screen is Screen.Scanner) Color.Black else surfaceColor,
@@ -443,14 +459,14 @@ internal fun PostSnap(album: Album = viewModel()) {
                                 val shown = cards.firstOrNull { it.id == route.cardId }
                                     ?: lastDetail?.takeIf { it.id == route.cardId }
                                 if (shown != null) {
-                                    BackHandler(enabled = screen == route) { album.selected = null }
+                                    BackHandler(enabled = screen == route && album.editingPhoto == null) { album.selected = null }
                                     Box(Modifier.fillMaxSize().background(surfaceColor).safeDrawingPadding()) {
                                         key(shown.id) { Detail(album, shown, cards) }
                                     }
                                 }
                             }
                             is Screen.Settings -> {
-                                BackHandler(enabled = screen == route) { album.showSettings = false }
+                                BackHandler(enabled = screen == route && album.editingPhoto == null) { album.showSettings = false }
                                 Box(Modifier.fillMaxSize().background(surfaceColor).safeDrawingPadding()) {
                                     SettingsScreen(album, cards) { album.showSettings = false }
                                 }
@@ -462,6 +478,90 @@ internal fun PostSnap(album: Album = viewModel()) {
                             }
                         }
                     }
+                }
+            }
+            AnimatedVisibility(
+                visible = album.editingPhoto != null,
+                enter = fadeIn(tween(180)) + scaleIn(tween(200, easing = FastOutSlowInEasing), initialScale = 0.96f),
+                exit = fadeOut(tween(150)) + scaleOut(tween(160), targetScale = 0.96f)
+            ) {
+                (album.editingPhoto ?: lastEditingPhoto)?.let { req ->
+                    val sourceFile = remember(req.file) { album.shelf.file(Side(req.file)) }
+                    CropEditorOverlay(
+                        sourceFile = sourceFile,
+                        initialQuad = fullFrameQuad,
+                        autoQuad = null,
+                        initialRotationSteps = 0,
+                        initialFilter = PhotoFilter.ORIGINAL,
+                        alreadyCropped = true,
+                        applyLabel = "Save",
+                        busy = savingPhotoEdit,
+                        onDismiss = {
+                            if (!savingPhotoEdit) album.finishPhotoEdit(false)
+                        },
+                        onApply = { spec ->
+                            if (savingPhotoEdit) return@CropEditorOverlay
+                            val untouched = (spec.rotationSteps % 4 == 0) &&
+                                spec.forcedRatio == null &&
+                                spec.filter == PhotoFilter.ORIGINAL &&
+                                isFullFrameQuad(spec.quad)
+                            if (untouched) {
+                                album.finishPhotoEdit(false)
+                                return@CropEditorOverlay
+                            }
+                            if (!sourceFile.exists()) {
+                                album.finishPhotoEdit(false)
+                                album.message("Photo unavailable. Please try again.")
+                                return@CropEditorOverlay
+                            }
+                            savingPhotoEdit = true
+                            album.run {
+                                try {
+                                    val result = applyPerspectiveCrop(
+                                        sourceFile = sourceFile,
+                                        quad = spec.quad,
+                                        rotationSteps = spec.rotationSteps,
+                                        shelf = album.shelf,
+                                        forcedRatio = spec.forcedRatio,
+                                        filter = spec.filter,
+                                        preserveForcedOrientation = spec.preserveForcedOrientation
+                                    )
+                                    val latestCards = album.shelf.cards.value.ifEmpty { cards }
+                                    val currentCard = latestCards.firstOrNull { it.id == req.cardId }
+                                    val currentSide = if (req.back) currentCard?.back else currentCard?.front
+                                    if (album.editingPhoto != req || currentCard == null || currentSide?.file != req.file) {
+                                        album.shelf.discardStaged(result.staged.file)
+                                        if (!result.preview.isRecycled) result.preview.recycle()
+                                        album.finishPhotoEdit(false)
+                                        album.message("Card changed. Please try again.")
+                                        return@run
+                                    }
+                                    val oldThumb = if (!req.back) album.shelf.file(currentCard.front, true) else null
+                                    val needsOcr = (spec.rotationSteps % 4 != 0) ||
+                                        !isFullFrameQuad(spec.quad) ||
+                                        currentSide.state != "ready"
+                                    try {
+                                        album.shelf.retakeStaged(
+                                            req,
+                                            StagedSide(result.staged.file, result.staged.aspect, result.signature, result.preview),
+                                            rerunOcr = needsOcr
+                                        )
+                                    } catch (t: Throwable) {
+                                        album.shelf.discardStaged(result.staged.file)
+                                        throw t
+                                    } finally {
+                                        if (!result.preview.isRecycled) result.preview.recycle()
+                                    }
+                                    oldThumb?.let { album.thumbnails.remove(it) }
+                                    haptic.performHapticFeedback(HapticFeedbackType.LongPress)
+                                    album.finishPhotoEdit(true)
+                                    album.message("Updated ${req.label}")
+                                } finally {
+                                    savingPhotoEdit = false
+                                }
+                            }
+                        }
+                    )
                 }
             }
             SnackbarHost(album.notices, Modifier.align(Alignment.BottomCenter).safeDrawingPadding().padding(bottom = 86.dp))
@@ -1193,7 +1293,7 @@ internal fun Library(album: Album, cards: List<Card>) {
         PostcardEditSheet(
             card = target,
             album = album,
-            activeBack = false,
+            onEditPhoto = { isBack -> album.startPhotoEdit(target, isBack) },
             onEditTitle = { editTitleCardId = target.id },
             onScanBack = {
                 album.pairing = target.id

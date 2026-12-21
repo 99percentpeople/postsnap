@@ -23,7 +23,31 @@ internal data class TextBox(val text: String, val left: Int, val top: Int, val r
     val centerY get() = (top + bottom) / 2f
 }
 
-// Preserve reading order for both slightly tilted lines and two-column postcard backs.
+private val kanjiLikeKatakana = setOf(
+    'ー', 'ロ', 'ニ', 'カ', 'タ', 'エ', 'ト', 'ハ', 'ノ', 'メ', 'ヘ', 'チ', 'ナ', 'リ', 'ミ', 'ム', 'ヒ'
+)
+private val invisibleChars = Regex("""[\u200B-\u200D\uFEFF]""")
+
+internal fun scriptNativeBonus(scriptIndex: Int, text: String): Float = when (scriptIndex) {
+    0 -> if (text.any { it.isLetterOrDigit() }) .13f else 0f
+    1 -> if (text.any { it in '\u3400'..'\u9fff' }) .29f else 0f
+    2 -> {
+        val hasHiragana = text.any { it in '\u3040'..'\u309f' }
+        if (hasHiragana) {
+            .39f
+        } else {
+            val allKatakana = text.count { it in '\u30a0'..'\u30ff' }
+            val clearKatakana = text.count { it in '\u30a0'..'\u30ff' && it !in kanjiLikeKatakana }
+            val hanzi = text.count { it in '\u3400'..'\u9fff' }
+            if (clearKatakana >= 1 || (allKatakana >= 2 && allKatakana >= hanzi)) .39f else 0f
+        }
+    }
+    3 -> if (text.any { it in '\uac00'..'\ud7af' || it in '\u3130'..'\u318f' }) .39f else 0f
+    else -> if (text.any { it in '\u0900'..'\u097f' }) .39f else 0f
+}
+
+// Preserve reading order for both slightly tilted lines and two-column postcard backs,
+// including cards with full-width header/footer banners spanning across both columns.
 internal fun orderTextBoxes(boxes: List<TextBox>, pageWidth: Int): List<TextBox> {
     if (boxes.size <= 1) return boxes
     fun orderColumn(items: List<TextBox>): List<TextBox> {
@@ -42,10 +66,11 @@ internal fun orderTextBoxes(boxes: List<TextBox>, pageWidth: Int): List<TextBox>
         }
         return rows.flatMap { row -> row.sortedBy { it.left } }
     }
-    if (boxes.size >= 4 && pageWidth > 0) {
+    fun findColumnSplit(items: List<TextBox>): Pair<List<TextBox>, List<TextBox>>? {
+        if (items.size < 4 || pageWidth <= 0) return null
         val minSplit = (pageWidth * 0.35f).toInt()
         val maxSplit = (pageWidth * 0.65f).toInt()
-        val sortedByLeft = boxes.sortedBy { it.left }
+        val sortedByLeft = items.sortedBy { it.left }
         var maxRight = Int.MIN_VALUE
         var bestGutter = -1
         var bestGap = 0
@@ -65,11 +90,27 @@ internal fun orderTextBoxes(boxes: List<TextBox>, pageWidth: Int): List<TextBox>
                 }
             }
         }
-        if (bestGutter > 0 && bestGap >= pageWidth * 0.04f) {
-            val leftCol = boxes.filter { it.right <= bestGutter }
-            val rightCol = boxes.filter { it.left >= bestGutter }
-            if (leftCol.size + rightCol.size == boxes.size) {
-                return orderColumn(leftCol) + orderColumn(rightCol)
+        if (bestGutter <= 0 || bestGap < pageWidth * 0.04f) return null
+        val leftCol = items.filter { it.right <= bestGutter }
+        val rightCol = items.filter { it.left >= bestGutter }
+        return if (leftCol.size + rightCol.size == items.size) leftCol to rightCol else null
+    }
+
+    findColumnSplit(boxes)?.let { (leftCol, rightCol) ->
+        return orderColumn(leftCol) + orderColumn(rightCol)
+    }
+
+    if (boxes.size >= 5 && pageWidth > 0) {
+        val (wide, narrow) = boxes.partition { (it.right - it.left) > pageWidth * 0.56f }
+        if (wide.isNotEmpty() && narrow.size >= 4) {
+            findColumnSplit(narrow)?.let { (leftCol, rightCol) ->
+                val colTop = narrow.minOf { it.top }
+                val colBottom = narrow.maxOf { it.bottom }
+                val headers = wide.filter { it.centerY < colTop }
+                val footers = wide.filter { it.centerY > colBottom }
+                if (headers.size + footers.size == wide.size) {
+                    return orderColumn(headers) + orderColumn(leftCol) + orderColumn(rightCol) + orderColumn(footers)
+                }
             }
         }
     }
@@ -110,20 +151,9 @@ class OfflineReader {
             completed++
             result.textBlocks.flatMap { it.lines }.forEach { line ->
                 val box = line.boundingBox ?: return@forEach
-                val text = line.text.trim()
+                val text = line.text.replace(invisibleChars, "").trim()
                 if (text.isEmpty()) return@forEach
-                val native = when (index) {
-                    0 -> text.any { it.isLetterOrDigit() }
-                    1 -> text.any { it in '\u3400'..'\u9fff' }
-                    2 -> text.any { it in '\u3040'..'\u30ff' }
-                    3 -> text.any { it in '\uac00'..'\ud7af' }
-                    else -> text.any { it in '\u0900'..'\u097f' }
-                }
-                val bonus = if (!native) 0f else when (index) {
-                    0 -> .13f
-                    1 -> .29f
-                    else -> .39f
-                }
+                val bonus = scriptNativeBonus(index, text)
                 val quality = line.confidence + bonus + min(30, text.length) * .008f
                 candidates += Line(text, box, quality)
             }

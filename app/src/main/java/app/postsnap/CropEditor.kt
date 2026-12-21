@@ -5,8 +5,11 @@ import android.graphics.BitmapFactory
 import android.graphics.Matrix
 import androidx.activity.compose.BackHandler
 import androidx.compose.animation.AnimatedContent
+import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.animateColorAsState
+import androidx.compose.animation.core.Animatable
 import androidx.compose.animation.core.FastOutSlowInEasing
+import androidx.compose.animation.core.animate
 import androidx.compose.animation.core.animateDpAsState
 import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.animation.core.spring
@@ -14,6 +17,7 @@ import androidx.compose.animation.core.tween
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
 import androidx.compose.animation.scaleIn
+import androidx.compose.animation.scaleOut
 import androidx.compose.animation.togetherWith
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.Canvas
@@ -23,6 +27,10 @@ import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.gestures.awaitEachGesture
 import androidx.compose.foundation.gestures.awaitFirstDown
+import androidx.compose.foundation.gestures.calculateCentroid
+import androidx.compose.foundation.gestures.calculatePan
+import androidx.compose.foundation.gestures.calculateZoom
+import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyRow
@@ -33,14 +41,15 @@ import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Check
 import androidx.compose.material.icons.filled.Close
-import androidx.compose.material.icons.filled.Refresh
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.clipToBounds
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Rect
+import androidx.compose.ui.geometry.isSpecified
 import androidx.compose.ui.graphics.*
 import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.hapticfeedback.HapticFeedbackType
@@ -48,6 +57,8 @@ import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalHapticFeedback
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.unit.IntOffset
@@ -55,9 +66,10 @@ import androidx.compose.ui.unit.IntSize
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import java.io.File
-import java.util.Locale
 import kotlin.math.hypot
 import kotlin.math.min
 import kotlin.math.roundToInt
@@ -68,6 +80,14 @@ private val editorSurface = Color(0xff172321)
 
 private enum class CropToolTab { RATIO, FILTER }
 
+internal data class PhotoEditSpec(
+    val quad: Quad,
+    val rotationSteps: Int,
+    val forcedRatio: Double?,
+    val preserveForcedOrientation: Boolean,
+    val filter: PhotoFilter
+)
+
 internal data class CropResult(
     val staged: StagedFile,
     val preview: Bitmap,
@@ -76,6 +96,25 @@ internal data class CropResult(
     val rotationSteps: Int,
     val filter: PhotoFilter = PhotoFilter.ORIGINAL
 )
+
+internal fun isFullFrameQuad(quad: Quad): Boolean =
+    quad.points.zip(fullFrameQuad.points).all { (a, b) ->
+        kotlin.math.abs(a.x - b.x) < 0.004f && kotlin.math.abs(a.y - b.y) < 0.004f
+    }
+
+internal fun clampPreviewPan(
+    pan: Offset,
+    zoom: Float,
+    fitWidth: Float,
+    fitHeight: Float,
+    viewportWidth: Float,
+    viewportHeight: Float
+): Offset {
+    if (zoom <= 1.01f) return Offset.Zero
+    val maxX = ((fitWidth * zoom - viewportWidth) / 2f).coerceAtLeast(0f)
+    val maxY = ((fitHeight * zoom - viewportHeight) / 2f).coerceAtLeast(0f)
+    return Offset(pan.x.coerceIn(-maxX, maxX), pan.y.coerceIn(-maxY, maxY))
+}
 
 private fun rotateBitmap90Cw(source: Bitmap, steps: Int): Bitmap {
     val norm = ((steps % 4) + 4) % 4
@@ -167,11 +206,15 @@ internal suspend fun applyPerspectiveCrop(
     rotationSteps: Int,
     shelf: Shelf,
     forcedRatio: Double? = null,
-    filter: PhotoFilter = PhotoFilter.DEFAULT
+    filter: PhotoFilter = PhotoFilter.DEFAULT,
+    optics: CameraOptics? = null,
+    preserveForcedOrientation: Boolean = false
 ): CropResult = withContext(Dispatchers.Default) {
     val raw = requireNotNull(BitmapFactory.decodeFile(sourceFile.path)) { "Missing crop source" }
+    val normRot = ((rotationSteps % 4) + 4) % 4
+    val activeOptics = if (normRot == 0) optics else null
     val oriented = try {
-        val rot = rotateBitmap90Cw(raw, rotationSteps)
+        val rot = rotateBitmap90Cw(raw, normRot)
         if (rot !== raw) raw.recycle()
         rot
     } catch (t: Throwable) {
@@ -179,10 +222,15 @@ internal suspend fun applyPerspectiveCrop(
         throw t
     }
     val cropped = try {
-        val isFull = forcedRatio == null && quad.points.zip(fullFrameQuad.points).all { (a, b) ->
-            kotlin.math.abs(a.x - b.x) < 0.004f && kotlin.math.abs(a.y - b.y) < 0.004f
-        }
-        if (isFull) oriented else Vision.cropBitmap(oriented, quad, maxSize = 3840, forcedRatio = forcedRatio)
+        val isFull = forcedRatio == null && isFullFrameQuad(quad)
+        if (isFull) oriented else Vision.cropBitmap(
+            oriented,
+            quad,
+            maxSize = 3840,
+            forcedRatio = forcedRatio,
+            optics = activeOptics,
+            preserveForcedOrientation = preserveForcedOrientation
+        )
     } finally {
         // Keep oriented alive if cropped === oriented; recycle below after staging.
     }
@@ -192,7 +240,7 @@ internal suspend fun applyPerspectiveCrop(
         filtered = PhotoFilters.apply(cropped, filter)
         val staged = shelf.stage(filtered)
         val preview = scalePreviewBitmap(filtered, 480)
-        CropResult(staged, preview, signature, quad, ((rotationSteps % 4) + 4) % 4, filter)
+        CropResult(staged, preview, signature, quad, normRot, filter)
     } finally {
         if (filtered != null && filtered !== cropped && filtered !== oriented && !filtered.isRecycled) {
             filtered.recycle()
@@ -202,6 +250,17 @@ internal suspend fun applyPerspectiveCrop(
     }
 }
 
+private fun presetDetailLabel(preset: AspectPreset, landscape: Boolean): String = when (preset) {
+    AspectPreset.POSTCARD_STD -> if (landscape) "148×100" else "100×148"
+    AspectPreset.POSTCARD_A6 -> if (landscape) "148×105" else "105×148"
+    AspectPreset.PHOTO_4_6 -> if (landscape) "3:2" else "2:3"
+    AspectPreset.CARD_5_7 -> if (landscape) "178×127" else "127×178"
+    AspectPreset.NAME_CARD -> if (landscape) "90×54" else "54×90"
+    AspectPreset.FOUR_THREE -> if (landscape) "4:3" else "3:4"
+    AspectPreset.PANORAMA -> if (landscape) "2:1" else "1:2"
+    else -> preset.detail
+}
+
 @Composable
 internal fun CropEditorOverlay(
     sourceFile: File,
@@ -209,17 +268,23 @@ internal fun CropEditorOverlay(
     autoQuad: Quad?,
     initialRotationSteps: Int,
     initialFilter: PhotoFilter = PhotoFilter.DEFAULT,
+    initialOptics: CameraOptics? = null,
+    alreadyCropped: Boolean = false,
+    applyLabel: String = "Apply",
     busy: Boolean,
     onDismiss: () -> Unit,
-    onApply: (Quad, Int, Double?, PhotoFilter) -> Unit
+    onApply: (PhotoEditSpec) -> Unit
 ) {
     val haptic = LocalHapticFeedback.current
     val density = LocalDensity.current
+    val scope = rememberCoroutineScope()
+    val rotateIconAngle = remember(sourceFile) { Animatable(0f) }
 
     var rotationSteps by remember(sourceFile, initialRotationSteps) { mutableIntStateOf(((initialRotationSteps % 4) + 4) % 4) }
     var points by remember(sourceFile, initialQuad) { mutableStateOf(initialQuad.points) }
     var baseAutoPoints by remember(sourceFile, autoQuad) { mutableStateOf(autoQuad?.points) }
     var aspectPreset by remember(sourceFile) { mutableStateOf(AspectPreset.AUTO) }
+    var swapRatioOrientation by remember(sourceFile) { mutableStateOf(false) }
     var customRatio by remember(sourceFile) { mutableStateOf<Double?>(null) }
     var customRatioTag by remember(sourceFile) { mutableStateOf("") }
     var showCustomRatioDialog by remember { mutableStateOf(false) }
@@ -227,21 +292,42 @@ internal fun CropEditorOverlay(
     var customHeightDraft by remember { mutableStateOf("100") }
     var selectedFilter by remember(sourceFile, initialFilter) { mutableStateOf(initialFilter) }
     var toolTab by remember(sourceFile) { mutableStateOf(CropToolTab.RATIO) }
-    var previewMode by remember(sourceFile) { mutableStateOf(false) }
+    var previewMode by remember(sourceFile, alreadyCropped) { mutableStateOf(alreadyCropped) }
+    var previewZoom by remember(sourceFile) { mutableFloatStateOf(1f) }
+    var previewPan by remember(sourceFile) { mutableStateOf(Offset.Zero) }
+    var zoomAnimJob by remember(sourceFile) { mutableStateOf<Job?>(null) }
+    fun animatePreviewZoom(targetZoom: Float, targetPan: Offset) {
+        zoomAnimJob?.cancel()
+        val startZoom = previewZoom
+        val startPan = previewPan
+        zoomAnimJob = scope.launch {
+            animate(
+                initialValue = 0f,
+                targetValue = 1f,
+                animationSpec = spring(dampingRatio = 0.86f, stiffness = 420f)
+            ) { t, _ ->
+                previewZoom = startZoom + (targetZoom - startZoom) * t
+                previewPan = Offset(
+                    startPan.x + (targetPan.x - startPan.x) * t,
+                    startPan.y + (targetPan.y - startPan.y) * t
+                )
+            }
+            previewZoom = targetZoom
+            previewPan = targetPan
+        }
+    }
     BackHandler(enabled = !busy) {
-        if (previewMode) previewMode = false else onDismiss()
+        when {
+            previewMode && previewZoom > 1.05f -> animatePreviewZoom(1f, Offset.Zero)
+            previewMode != alreadyCropped -> previewMode = alreadyCropped
+            else -> onDismiss()
+        }
     }
     var previewBitmap by remember(sourceFile) { mutableStateOf<Bitmap?>(null) }
     var filterThumbBitmaps by remember(sourceFile) { mutableStateOf<Map<PhotoFilter, Bitmap>>(emptyMap()) }
     var renderingPreview by remember { mutableStateOf(false) }
     var activeCorner by remember { mutableIntStateOf(-1) }
     var activeEdge by remember { mutableIntStateOf(-1) }
-
-    val selectedRatio: Double? = when (aspectPreset) {
-        AspectPreset.AUTO -> null
-        AspectPreset.CUSTOM -> customRatio
-        else -> aspectPreset.ratio
-    }
 
     // Decode a display-resolution copy of the source photo; re-orient cleanly when user taps Rotate.
     val rawDisplay by produceState<Bitmap?>(null, sourceFile) {
@@ -250,7 +336,7 @@ internal fun CropEditorOverlay(
             BitmapFactory.decodeFile(sourceFile.path, bounds)
             val longest = maxOf(bounds.outWidth, bounds.outHeight)
             var sample = 1
-            while (longest / (sample * 2) >= 1440) sample *= 2
+            while (longest / (sample * 2) >= 1800) sample *= 2
             BitmapFactory.decodeFile(sourceFile.path, BitmapFactory.Options().apply { inSampleSize = sample })
         }
     }
@@ -259,28 +345,67 @@ internal fun CropEditorOverlay(
         rotateBitmap90Cw(bmp, rotationSteps)
     }
     val displayImage = remember(displayBitmap) { displayBitmap?.asImageBitmap() }
-    val isFullAutoQuad = remember(points) {
-        points.zip(fullFrameQuad.points).all { (a, b) ->
-            kotlin.math.abs(a.x - b.x) < 0.004f && kotlin.math.abs(a.y - b.y) < 0.004f
+    val isFullAutoQuad = remember(points) { isFullFrameQuad(Quad(points)) }
+    val isNaturallyLandscape = remember(displayBitmap, points, isFullAutoQuad) {
+        val bmp = displayBitmap ?: return@remember true
+        if (isFullAutoQuad) return@remember bmp.width >= bmp.height
+        val w = bmp.width.toFloat()
+        val h = bmp.height.toFloat()
+        val top = hypot((points[1].x - points[0].x) * w, (points[1].y - points[0].y) * h)
+        val bot = hypot((points[2].x - points[3].x) * w, (points[2].y - points[3].y) * h)
+        val left = hypot((points[3].x - points[0].x) * w, (points[3].y - points[0].y) * h)
+        val right = hypot((points[2].x - points[1].x) * w, (points[2].y - points[1].y) * h)
+        (top + bot) >= (left + right)
+    }
+    val wantLandscapeRatio = remember(aspectPreset, isNaturallyLandscape, swapRatioOrientation, customRatio) {
+        when (aspectPreset) {
+            AspectPreset.CUSTOM -> (customRatio ?: 1.0) >= 1.0
+            AspectPreset.SQUARE -> true
+            else -> isNaturallyLandscape xor swapRatioOrientation
         }
     }
-    val autoMatchedPreset = remember(displayBitmap, points, isFullAutoQuad) {
+    val selectedRatio: Double? = remember(aspectPreset, customRatio, wantLandscapeRatio) {
+        when (aspectPreset) {
+            AspectPreset.AUTO -> null
+            AspectPreset.CUSTOM -> customRatio
+            AspectPreset.SQUARE -> 1.0
+            else -> aspectPreset.ratio?.let { r -> if (wantLandscapeRatio) r else 1.0 / r }
+        }
+    }
+    val canFlipRatioOrientation = aspectPreset != AspectPreset.AUTO &&
+        aspectPreset != AspectPreset.SQUARE &&
+        (aspectPreset != AspectPreset.CUSTOM || (customRatio != null && kotlin.math.abs(customRatio!! - 1.0) > 0.02))
+
+    val autoMatchedPreset = remember(displayBitmap, points, isFullAutoQuad, rotationSteps, initialOptics) {
         val bmp = displayBitmap ?: return@remember null
         if (isFullAutoQuad) return@remember null
-        CardGeometry.resolve(Quad(points), bmp.width, bmp.height, optics = null).matchedPreset
+        val optics = if (rotationSteps % 4 == 0) initialOptics else null
+        CardGeometry.resolve(Quad(points), bmp.width, bmp.height, optics = optics).matchedPreset
     }
 
-    LaunchedEffect(previewMode, displayBitmap, points, selectedRatio, selectedFilter) {
+    LaunchedEffect(previewMode, rotationSteps, selectedRatio, points) {
+        zoomAnimJob?.cancel()
+        previewZoom = 1f
+        previewPan = Offset.Zero
+    }
+
+    LaunchedEffect(previewMode, displayBitmap, points, selectedRatio, selectedFilter, rotationSteps, initialOptics) {
         if (!previewMode) return@LaunchedEffect
         val bmp = displayBitmap ?: return@LaunchedEffect
         renderingPreview = true
+        val optics = if (rotationSteps % 4 == 0) initialOptics else null
         val rendered = withContext(Dispatchers.Default) {
             runCatching {
-                val isFull = selectedRatio == null && points.zip(fullFrameQuad.points).all { (a, b) ->
-                    kotlin.math.abs(a.x - b.x) < 0.004f && kotlin.math.abs(a.y - b.y) < 0.004f
-                }
+                val isFull = selectedRatio == null && isFullFrameQuad(Quad(points))
                 val base = if (isFull) bmp.copy(Bitmap.Config.ARGB_8888, false)
-                else Vision.cropBitmap(bmp, Quad(points), maxSize = 1080, forcedRatio = selectedRatio)
+                else Vision.cropBitmap(
+                    bmp,
+                    Quad(points),
+                    maxSize = 1600,
+                    forcedRatio = selectedRatio,
+                    optics = optics,
+                    preserveForcedOrientation = selectedRatio != null
+                )
                 val out = PhotoFilters.apply(base, selectedFilter)
                 if (out !== base && !base.isRecycled) base.recycle()
                 out
@@ -293,12 +418,20 @@ internal fun CropEditorOverlay(
     }
 
     // Generate crisp live mini-thumbnails for all 6 filters whenever the Filter strip is active.
-    LaunchedEffect(toolTab, displayBitmap, points, selectedRatio) {
+    LaunchedEffect(toolTab, displayBitmap, points, selectedRatio, rotationSteps, initialOptics) {
         if (toolTab != CropToolTab.FILTER) return@LaunchedEffect
         val bmp = displayBitmap ?: return@LaunchedEffect
+        val optics = if (rotationSteps % 4 == 0) initialOptics else null
         val nextMap = withContext(Dispatchers.Default) {
             runCatching {
-                val base = Vision.cropBitmap(bmp, Quad(points), maxSize = 168, forcedRatio = selectedRatio)
+                val base = Vision.cropBitmap(
+                    bmp,
+                    Quad(points),
+                    maxSize = 168,
+                    forcedRatio = selectedRatio,
+                    optics = optics,
+                    preserveForcedOrientation = selectedRatio != null
+                )
                 val map = LinkedHashMap<PhotoFilter, Bitmap>(PhotoFilter.entries.size)
                 try {
                     for (f in PhotoFilter.entries) {
@@ -334,10 +467,13 @@ internal fun CropEditorOverlay(
         filterThumbBitmaps.mapValues { (_, bmp) -> bmp.takeIf { !it.isRecycled }?.asImageBitmap() }
     }
 
+    Surface(
+        modifier = Modifier.fillMaxSize(),
+        color = editorBg
+    ) {
     Column(
         Modifier
             .fillMaxSize()
-            .background(editorBg)
             .safeDrawingPadding()
     ) {
         // Compact top bar: Close | Animated Corners/Preview segmented pill | Rotate
@@ -444,12 +580,28 @@ internal fun CropEditorOverlay(
                         rotationSteps = nextRot
                         points = rotateQuadCw(Quad(points)).points
                         baseAutoPoints = baseAutoPoints?.let { rotateQuadCw(Quad(it)).points }
+                        if (aspectPreset == AspectPreset.CUSTOM && customRatio != null) {
+                            customRatio = 1.0 / customRatio!!
+                            val tmpW = customWidthDraft
+                            customWidthDraft = customHeightDraft
+                            customHeightDraft = tmpW
+                            customRatioTag = "${customWidthDraft.trim()}×${customHeightDraft.trim()}"
+                        }
+                        scope.launch {
+                            rotateIconAngle.animateTo(
+                                rotateIconAngle.value + 90f,
+                                spring(dampingRatio = 0.72f, stiffness = 360f)
+                            )
+                        }
                         haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
                     }
                 },
-                enabled = !busy
+                enabled = !busy,
+                modifier = Modifier.semantics { contentDescription = "Rotate 90°" }
             ) {
-                Icon(Icons.Default.Refresh, "Rotate 90°", tint = editorMint, modifier = Modifier.size(22.dp))
+                CompositionLocalProvider(LocalContentColor provides editorMint) {
+                    RotateRightIcon(Modifier.size(21.dp).graphicsLayer { rotationZ = rotateIconAngle.value })
+                }
             }
         }
 
@@ -457,8 +609,7 @@ internal fun CropEditorOverlay(
         Box(
             Modifier
                 .fillMaxWidth()
-                .weight(1f)
-                .padding(horizontal = 22.dp, vertical = 10.dp),
+                .weight(1f),
             contentAlignment = Alignment.Center
         ) {
             val img = displayImage
@@ -481,31 +632,121 @@ internal fun CropEditorOverlay(
                 ) { showingPreview ->
                     if (showingPreview) {
                         val pImg = previewImage
-                        Column(
-                            Modifier.fillMaxSize(),
-                            horizontalAlignment = Alignment.CenterHorizontally,
-                            verticalArrangement = Arrangement.Center
+                        BoxWithConstraints(
+                            Modifier
+                                .fillMaxSize()
+                                .clipToBounds(),
+                            contentAlignment = Alignment.Center
                         ) {
-                            BoxWithConstraints(
-                                Modifier
-                                    .weight(1f)
-                                    .fillMaxWidth(),
-                                contentAlignment = Alignment.Center
-                            ) {
-                                if (pImg != null) {
-                                    val fitScale = min(
-                                        constraints.maxWidth.toFloat() / pImg.width.coerceAtLeast(1).toFloat(),
-                                        constraints.maxHeight.toFloat() / pImg.height.coerceAtLeast(1).toFloat()
-                                    )
-                                    val previewW = with(density) { (pImg.width * fitScale).toDp() }
-                                    val previewH = with(density) { (pImg.height * fitScale).toDp() }
+                            if (pImg != null) {
+                                val viewportW = constraints.maxWidth.toFloat().coerceAtLeast(1f)
+                                val viewportH = constraints.maxHeight.toFloat().coerceAtLeast(1f)
+                                val marginX = with(density) { 22.dp.toPx() }
+                                val marginY = with(density) { 10.dp.toPx() }
+                                val availW = (viewportW - marginX * 2f).coerceAtLeast(1f)
+                                val availH = (viewportH - marginY * 2f).coerceAtLeast(1f)
+                                val fitScale = min(
+                                    availW / pImg.width.coerceAtLeast(1).toFloat(),
+                                    availH / pImg.height.coerceAtLeast(1).toFloat()
+                                )
+                                val fitW = pImg.width * fitScale
+                                val fitH = pImg.height * fitScale
+                                val previewW = with(density) { fitW.toDp() }
+                                val previewH = with(density) { fitH.toDp() }
+                                Box(
+                                    Modifier
+                                        .fillMaxSize()
+                                        .pointerInput(fitW, fitH, viewportW, viewportH, busy) {
+                                            if (busy) return@pointerInput
+                                            val touchSlop = viewConfiguration.touchSlop
+                                            awaitEachGesture {
+                                                awaitFirstDown(requireUnconsumed = false)
+                                                var panAccum = Offset.Zero
+                                                var pastSlop = false
+                                                var multiTouch = false
+                                                do {
+                                                    val event = awaitPointerEvent()
+                                                    val pressedCount = event.changes.count { it.pressed }
+                                                    if (pressedCount == 0) break
+                                                    if (pressedCount >= 2) multiTouch = true
+                                                    val zoomChange = event.calculateZoom()
+                                                    val panChange = event.calculatePan()
+                                                    val curZoom = previewZoom
+                                                    val curPan = previewPan
+                                                    val canTransform = multiTouch || curZoom > 1.01f
+                                                    if (!canTransform) continue
+                                                    if (!pastSlop) {
+                                                        panAccum += panChange
+                                                        if (multiTouch ||
+                                                            kotlin.math.abs(zoomChange - 1f) > 0.01f ||
+                                                            panAccum.getDistance() > touchSlop
+                                                        ) {
+                                                            pastSlop = true
+                                                            zoomAnimJob?.cancel()
+                                                        }
+                                                    }
+                                                    if (pastSlop) {
+                                                        val centroid = event.calculateCentroid(useCurrent = false)
+                                                        val nextZoom = (curZoom * zoomChange).coerceIn(1f, 5f)
+                                                        val nextPan = if (nextZoom <= 1.01f) {
+                                                            Offset.Zero
+                                                        } else {
+                                                            val c = if (centroid.isSpecified) {
+                                                                centroid - Offset(viewportW / 2f, viewportH / 2f)
+                                                            } else Offset.Zero
+                                                            val ratio = if (curZoom > 0f) nextZoom / curZoom else 1f
+                                                            val rawPan = (curPan - c) * ratio + c + panChange
+                                                            clampPreviewPan(rawPan, nextZoom, fitW, fitH, viewportW, viewportH)
+                                                        }
+                                                        previewZoom = if (nextZoom <= 1.01f) 1f else nextZoom
+                                                        previewPan = nextPan
+                                                        event.changes.forEach { if (it.pressed) it.consume() }
+                                                    }
+                                                } while (event.changes.any { it.pressed })
+                                                if (previewZoom < 1.03f) {
+                                                    previewZoom = 1f
+                                                    previewPan = Offset.Zero
+                                                }
+                                            }
+                                        }
+                                        .pointerInput(fitW, fitH, viewportW, viewportH, busy) {
+                                            if (busy) return@pointerInput
+                                            detectTapGestures(
+                                                onDoubleTap = { tapOffset ->
+                                                    haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                                                    if (previewZoom > 1.05f) {
+                                                        animatePreviewZoom(1f, Offset.Zero)
+                                                    } else {
+                                                        val targetZoom = 2.5f
+                                                        val c = tapOffset - Offset(viewportW / 2f, viewportH / 2f)
+                                                        val targetPan = clampPreviewPan(
+                                                            -c * (targetZoom - 1f),
+                                                            targetZoom,
+                                                            fitW,
+                                                            fitH,
+                                                            viewportW,
+                                                            viewportH
+                                                        )
+                                                        animatePreviewZoom(targetZoom, targetPan)
+                                                    }
+                                                }
+                                            )
+                                        },
+                                    contentAlignment = Alignment.Center
+                                ) {
                                     Surface(
                                         shape = RoundedCornerShape(10.dp),
                                         color = Color.Transparent,
                                         border = BorderStroke(1.dp, Color.White.copy(alpha = 0.25f)),
                                         modifier = Modifier
                                             .size(previewW, previewH)
-                                            .clickable(enabled = !busy) { previewMode = false }
+                                            .graphicsLayer {
+                                                scaleX = previewZoom
+                                                scaleY = previewZoom
+                                                translationX = previewPan.x
+                                                translationY = previewPan.y
+                                                transformOrigin = TransformOrigin.Center
+                                            }
                                     ) {
                                         Image(
                                             bitmap = pImg,
@@ -514,34 +755,25 @@ internal fun CropEditorOverlay(
                                             modifier = Modifier.fillMaxSize()
                                         )
                                     }
-                                } else {
-                                    CircularProgressIndicator(color = editorMint)
                                 }
-                                if (renderingPreview && pImg != null) {
-                                    CircularProgressIndicator(
-                                        Modifier.size(28.dp),
-                                        color = editorMint,
-                                        strokeWidth = 2.5.dp
-                                    )
-                                }
+                            } else {
+                                CircularProgressIndicator(color = editorMint)
                             }
-                            if (pImg != null) {
-                                val aspect = maxOf(pImg.width, pImg.height).toFloat() / minOf(pImg.width, pImg.height).coerceAtLeast(1)
-                                val presetText = when (aspectPreset) {
-                                    AspectPreset.AUTO -> autoMatchedPreset?.let { "Auto · ${it.label}" } ?: "Auto"
-                                    AspectPreset.CUSTOM -> customRatioTag.ifBlank { "Custom" }
-                                    else -> "${aspectPreset.label} ${aspectPreset.detail}"
-                                }
-                                Spacer(Modifier.height(10.dp))
-                                Text(
-                                    "$presetText  ·  ${selectedFilter.label}  ·  ${String.format(Locale.US, "%.2f", aspect)}:1",
-                                    color = Color.White.copy(alpha = 0.72f),
-                                    fontSize = 11.sp
+                            if (renderingPreview && pImg != null) {
+                                CircularProgressIndicator(
+                                    Modifier.size(28.dp),
+                                    color = editorMint,
+                                    strokeWidth = 2.5.dp
                                 )
                             }
                         }
                     } else {
-                        BoxWithConstraints(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
+                        BoxWithConstraints(
+                            Modifier
+                                .fillMaxSize()
+                                .padding(horizontal = 22.dp, vertical = 10.dp),
+                            contentAlignment = Alignment.Center
+                        ) {
                             val maxW = constraints.maxWidth.toFloat()
                             val maxH = constraints.maxHeight.toFloat()
                             val scale = min(maxW / img.width.toFloat(), maxH / img.height.toFloat())
@@ -866,6 +1098,46 @@ internal fun CropEditorOverlay(
                     }
                 }
             }
+            Spacer(Modifier.weight(1f))
+            AnimatedVisibility(visible = toolTab == CropToolTab.RATIO && canFlipRatioOrientation) {
+                Surface(
+                    onClick = {
+                        if (!busy) {
+                            if (aspectPreset == AspectPreset.CUSTOM && customRatio != null) {
+                                customRatio = 1.0 / customRatio!!
+                                val tmp = customWidthDraft
+                                customWidthDraft = customHeightDraft
+                                customHeightDraft = tmp
+                                customRatioTag = "${customWidthDraft.trim()}×${customHeightDraft.trim()}"
+                            } else {
+                                swapRatioOrientation = !swapRatioOrientation
+                            }
+                            if (!previewMode) previewMode = true
+                            haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                        }
+                    },
+                    shape = CircleShape,
+                    color = editorSurface,
+                    border = BorderStroke(1.dp, editorMint.copy(alpha = 0.45f)),
+                    modifier = Modifier.semantics { contentDescription = "Swap ratio orientation" }
+                ) {
+                    Row(
+                        Modifier.padding(horizontal = 10.dp, vertical = 5.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(5.dp)
+                    ) {
+                        CompositionLocalProvider(LocalContentColor provides editorMint) {
+                            SwapIcon(Modifier.size(13.dp))
+                        }
+                        Text(
+                            if (wantLandscapeRatio) "Landscape" else "Portrait",
+                            color = editorMint,
+                            fontSize = 11.sp,
+                            fontWeight = FontWeight.Medium
+                        )
+                    }
+                }
+            }
         }
 
         // Scrollable Aspect Ratio presets OR live-thumbnail Filter picker
@@ -883,19 +1155,37 @@ internal fun CropEditorOverlay(
                 ) {
                     items(AspectPreset.entries, key = { it.name }) { preset ->
                         val selected = aspectPreset == preset
+                        val title = if (preset == AspectPreset.AUTO && alreadyCropped && isFullAutoQuad) "Original" else preset.label
                         val subtext = when (preset) {
-                            AspectPreset.AUTO -> autoMatchedPreset?.label ?: preset.detail
+                            AspectPreset.AUTO -> if (alreadyCropped && isFullAutoQuad) "Keep" else autoMatchedPreset?.label ?: preset.detail
                             AspectPreset.CUSTOM -> customRatioTag.ifBlank { preset.detail }
-                            else -> preset.detail
+                            else -> presetDetailLabel(preset, if (selected) wantLandscapeRatio else isNaturallyLandscape)
                         }
                         Surface(
                             onClick = {
                                 if (!busy) {
                                     haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
-                                    if (preset == AspectPreset.CUSTOM) {
-                                        showCustomRatioDialog = true
-                                    } else {
-                                        aspectPreset = preset
+                                    when {
+                                        preset == AspectPreset.CUSTOM -> {
+                                            if (customRatio == null) {
+                                                customWidthDraft = if (isNaturallyLandscape) "148" else "100"
+                                                customHeightDraft = if (isNaturallyLandscape) "100" else "148"
+                                            }
+                                            showCustomRatioDialog = true
+                                        }
+                                        preset == AspectPreset.AUTO -> {
+                                            aspectPreset = AspectPreset.AUTO
+                                            swapRatioOrientation = false
+                                        }
+                                        selected && preset != AspectPreset.SQUARE -> {
+                                            swapRatioOrientation = !swapRatioOrientation
+                                            if (!previewMode) previewMode = true
+                                        }
+                                        else -> {
+                                            aspectPreset = preset
+                                            swapRatioOrientation = false
+                                            if (!previewMode) previewMode = true
+                                        }
                                     }
                                 }
                             },
@@ -911,7 +1201,7 @@ internal fun CropEditorOverlay(
                                 horizontalAlignment = Alignment.CenterHorizontally
                             ) {
                                 Text(
-                                    preset.label,
+                                    title,
                                     color = if (selected) editorMint else Color.White.copy(alpha = 0.92f),
                                     fontSize = 12.sp,
                                     fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Medium
@@ -1002,6 +1292,32 @@ internal fun CropEditorOverlay(
                     border = BorderStroke(1.dp, Color.White.copy(alpha = 0.35f)),
                     contentPadding = PaddingValues(horizontal = 12.dp, vertical = 9.dp)
                 ) { Text("Edit corners", fontSize = 12.sp) }
+                AnimatedVisibility(
+                    visible = previewZoom > 1.05f,
+                    enter = fadeIn(tween(150)) + scaleIn(tween(170), initialScale = 0.85f),
+                    exit = fadeOut(tween(120)) + scaleOut(tween(120), targetScale = 0.85f)
+                ) {
+                    Surface(
+                        onClick = {
+                            if (!busy) {
+                                haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                                animatePreviewZoom(1f, Offset.Zero)
+                            }
+                        },
+                        shape = CircleShape,
+                        color = editorSurface,
+                        border = BorderStroke(1.dp, editorMint.copy(alpha = 0.48f)),
+                        modifier = Modifier
+                            .size(38.dp)
+                            .semantics { contentDescription = "Reset zoom" }
+                    ) {
+                        Box(contentAlignment = Alignment.Center) {
+                            CompositionLocalProvider(LocalContentColor provides editorMint) {
+                                FitScreenIcon(Modifier.size(18.dp))
+                            }
+                        }
+                    }
+                }
             } else {
                 val autoPts = baseAutoPoints
                 if (autoPts != null) {
@@ -1029,7 +1345,17 @@ internal fun CropEditorOverlay(
             }
             Spacer(Modifier.weight(1f))
             Button(
-                onClick = { onApply(Quad(points), rotationSteps, selectedRatio, selectedFilter) },
+                onClick = {
+                    onApply(
+                        PhotoEditSpec(
+                            quad = Quad(points),
+                            rotationSteps = rotationSteps,
+                            forcedRatio = selectedRatio,
+                            preserveForcedOrientation = selectedRatio != null,
+                            filter = selectedFilter
+                        )
+                    )
+                },
                 enabled = !busy && displayImage != null,
                 colors = ButtonDefaults.buttonColors(containerColor = editorMint, contentColor = Color(0xff062620)),
                 contentPadding = PaddingValues(horizontal = 18.dp, vertical = 10.dp)
@@ -1041,17 +1367,21 @@ internal fun CropEditorOverlay(
                     Icon(Icons.Default.Check, null, Modifier.size(18.dp))
                     Spacer(Modifier.width(6.dp))
                 }
-                Text(if (busy) "Cropping…" else "Apply", fontWeight = FontWeight.SemiBold)
+                Text(
+                    if (busy) (if (applyLabel == "Apply") "Cropping…" else "Saving…") else applyLabel,
+                    fontWeight = FontWeight.SemiBold
+                )
             }
         }
+    }
     }
 
     if (showCustomRatioDialog) {
         val wVal = customWidthDraft.trim().toDoubleOrNull()
         val hVal = customHeightDraft.trim().toDoubleOrNull()
         val computedRatio = if (wVal != null && hVal != null && wVal > 0.0 && hVal > 0.0) {
-            val r = maxOf(wVal, hVal) / minOf(wVal, hVal)
-            r.takeIf { it in 1.0..5.0 }
+            val r = wVal / hVal
+            r.takeIf { it in 0.2..5.0 }
         } else null
         AlertDialog(
             onDismissRequest = { showCustomRatioDialog = false },
@@ -1059,7 +1389,7 @@ internal fun CropEditorOverlay(
             text = {
                 Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
                     Text(
-                        "Enter width and height (mm, inches, or ratio). Landscape or portrait follows your card automatically.",
+                        "Enter width × height (mm, inches, or ratio). Example: 148 × 100 for landscape, 100 × 148 for portrait.",
                         style = MaterialTheme.typography.bodySmall,
                         color = MaterialTheme.colorScheme.onSurfaceVariant
                     )
@@ -1098,6 +1428,8 @@ internal fun CropEditorOverlay(
                         customRatio = ratio
                         customRatioTag = "${customWidthDraft.trim()}×${customHeightDraft.trim()}"
                         aspectPreset = AspectPreset.CUSTOM
+                        swapRatioOrientation = false
+                        if (!previewMode) previewMode = true
                         showCustomRatioDialog = false
                     }
                 ) { Text("Set") }

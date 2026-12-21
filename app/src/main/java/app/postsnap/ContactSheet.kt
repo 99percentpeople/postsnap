@@ -611,7 +611,6 @@ internal fun QuickTextPickerSheet(
     val haptic = LocalHapticFeedback.current
     val displayTitle = titleOverride?.takeIf { it.isNotBlank() } ?: target.title
     val options = remember(frontText, backText) { ContactOptions(frontText, backText) }
-    val suggestedName = remember(frontText, backText) { contactDraft(backText, frontText).name }
     val extractedHandles = remember(frontText, backText) { extractHandles(backText, frontText) }
 
     val initialSingleLine = remember(initialValue) {
@@ -632,12 +631,10 @@ internal fun QuickTextPickerSheet(
     }
 
     // Platform-aware suggestions (e.g., WhatsApp surfaces phone numbers; IG/X/Telegram surface @handles)
-    val suggestedItems: List<Suggestion> = remember(target, titleOverride, options, suggestedName, extractedHandles) {
+    val suggestedItems: List<Suggestion> = remember(target, titleOverride, options, extractedHandles) {
         val platformLower = titleOverride?.trim()?.lowercase(Locale.ROOT).orEmpty()
         when (target) {
-            PickTarget.NAME -> buildList {
-                if (suggestedName.isNotBlank()) add(Suggestion(ContactMethod(ContactType.OTHER, suggestedName), "Detected"))
-            }
+            PickTarget.NAME -> options.detectedNames.map { Suggestion(ContactMethod(ContactType.OTHER, it), "Detected") }
             PickTarget.ROLE -> options.roles.map { Suggestion(ContactMethod(ContactType.OTHER, it), "Detected") }
             PickTarget.DEPARTMENT -> options.departments.map { Suggestion(ContactMethod(ContactType.OTHER, it), "Detected") }
             PickTarget.COMPANY -> options.companies.map { Suggestion(ContactMethod(ContactType.OTHER, it), "Detected") }

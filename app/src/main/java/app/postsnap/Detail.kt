@@ -157,7 +157,7 @@ fun Detail(album: Album, card: Card, cards: List<Card>) {
     val backText = card.back?.text.orEmpty()
     val hasCardText = frontText.isNotBlank() || backText.isNotBlank()
     val options = remember(frontText, backText) { ContactOptions(frontText, backText) }
-    val suggestedName = remember(frontText, backText) { contactDraft(backText, frontText).name }
+    val suggestedName = remember(options) { options.detectedName }
 
     val editingTarget = PickTarget.entries.firstOrNull { it.name == editingTargetName }
     fun startInline(target: PickTarget, initial: String, index: Int = -1) {
@@ -1318,7 +1318,7 @@ fun Detail(album: Album, card: Card, cards: List<Card>) {
         PostcardEditSheet(
             card = card,
             album = album,
-            activeBack = back && card.back != null,
+            onEditPhoto = { isBack -> album.startPhotoEdit(card, isBack) },
             onEditTitle = { editor = "Edit title" },
             onScanBack = ::scan,
             onRetake = { isBack -> album.startRetake(card, isBack) },

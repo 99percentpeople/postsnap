@@ -543,3 +543,46 @@ fun RotateLeftIcon(modifier: Modifier = Modifier.size(19.dp)) {
         }, color, style = stroke)
     }
 }
+
+@Composable
+fun CropEditIcon(modifier: Modifier = Modifier.size(19.dp)) {
+    val color = LocalContentColor.current
+    Canvas(modifier) {
+        val w = size.width / 24f
+        val stroke = Stroke(1.85f * w, cap = StrokeCap.Round, join = StrokeJoin.Round)
+        drawPath(Path().apply {
+            moveTo(7f * w, 3.5f * w)
+            lineTo(7f * w, 17f * w)
+            lineTo(20.5f * w, 17f * w)
+        }, color, style = stroke)
+        drawPath(Path().apply {
+            moveTo(3.5f * w, 7f * w)
+            lineTo(17f * w, 7f * w)
+            lineTo(17f * w, 20.5f * w)
+        }, color, style = stroke)
+    }
+}
+
+@Composable
+fun FitScreenIcon(modifier: Modifier = Modifier.size(19.dp)) {
+    val color = LocalContentColor.current
+    Canvas(modifier) {
+        val w = size.width / 24f
+        val stroke = Stroke(1.85f * w, cap = StrokeCap.Round, join = StrokeJoin.Round)
+        // Four outer viewport corner brackets
+        drawPath(Path().apply {
+            moveTo(4f * w, 8.8f * w); lineTo(4f * w, 5f * w); lineTo(7.8f * w, 5f * w)
+            moveTo(16.2f * w, 5f * w); lineTo(20f * w, 5f * w); lineTo(20f * w, 8.8f * w)
+            moveTo(4f * w, 15.2f * w); lineTo(4f * w, 19f * w); lineTo(7.8f * w, 19f * w)
+            moveTo(16.2f * w, 19f * w); lineTo(20f * w, 19f * w); lineTo(20f * w, 15.2f * w)
+        }, color, style = stroke)
+        // Centered card frame inside
+        drawRoundRect(
+            color = color,
+            topLeft = Offset(8.2f * w, 9.2f * w),
+            size = Size(7.6f * w, 5.6f * w),
+            cornerRadius = CornerRadius(1.2f * w),
+            style = stroke
+        )
+    }
+}

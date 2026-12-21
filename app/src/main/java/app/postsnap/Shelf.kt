@@ -172,7 +172,7 @@ class Shelf(context: Context, private val reader: OfflineReader, directory: Stri
         val previous = _cards.value.associateBy { it.id }
         return buildList {
             db.rawQuery(
-                "SELECT id,created,signature,title,name,contact,company,notes,isNew,role,department FROM card ORDER BY id DESC",
+                "SELECT id,created,signature,backSignature,title,name,contact,company,notes,isNew,role,department FROM card ORDER BY id DESC",
                 null
             ).use {
                 while (it.moveToNext()) {
@@ -184,15 +184,16 @@ class Shelf(context: Context, private val reader: OfflineReader, directory: Stri
                         front = front,
                         back = sides[id to true],
                         signature = Signature(it.getBlob(2)),
-                        title = it.getString(3).orEmpty(),
-                        name = it.getString(4).orEmpty(),
-                        methods = methods[id] ?: legacyMethods(it.getString(5).orEmpty()),
+                        title = it.getString(4).orEmpty(),
+                        name = it.getString(5).orEmpty(),
+                        methods = methods[id] ?: legacyMethods(it.getString(6).orEmpty()),
                         tags = tags[id].orEmpty(),
-                        company = it.getString(6).orEmpty(),
-                        notes = it.getString(7).orEmpty(),
-                        isNew = it.getInt(8) != 0,
-                        role = it.getString(9).orEmpty(),
-                        department = it.getString(10).orEmpty()
+                        company = it.getString(7).orEmpty(),
+                        notes = it.getString(8).orEmpty(),
+                        isNew = it.getInt(9) != 0,
+                        role = it.getString(10).orEmpty(),
+                        department = it.getString(11).orEmpty(),
+                        backSignature = if (it.isNull(3)) null else Signature(it.getBlob(3))
                     )
                     val prior = previous[id]
                     add(if (prior == next) prior else next)
@@ -352,6 +353,31 @@ class Shelf(context: Context, private val reader: OfflineReader, directory: Stri
             throw e
         }
         return copied
+    }
+
+    // Move an already-encoded staged JPEG into an existing card's back slot atomically.
+    suspend fun saveBackStaged(backOf: Long, side: StagedSide): Pair<Long, String> {
+        val fileName = UUID.randomUUID().toString() + ".jpg"
+        val dest = File(root, fileName)
+        withContext(Dispatchers.IO) { moveFile(side.file, dest) }
+        try {
+            write {
+                execSQL("UPDATE card SET backSignature=? WHERE id=?", arrayOf(side.signature.bytes, backOf))
+                insertOrThrow("side", null, ContentValues().apply {
+                    put("file", fileName)
+                    put("card", backOf)
+                    put("back", 1)
+                    put("aspect", side.aspect.toDouble())
+                })
+            }
+        } catch (e: Throwable) {
+            withContext(Dispatchers.IO) {
+                if (dest.exists()) moveFile(dest, side.file)
+            }
+            throw e
+        }
+        resumeOcr()
+        return backOf to fileName
     }
 
     // Complete the private files before publishing the row. Failed transactions clean up immediately.
@@ -615,6 +641,51 @@ class Shelf(context: Context, private val reader: OfflineReader, directory: Stri
         return next
     }
 
+    suspend fun retakeStaged(request: Retake, side: StagedSide, rerunOcr: Boolean = true) {
+        val next = UUID.randomUUID().toString() + ".jpg"
+        val dest = File(root, next)
+        withContext(Dispatchers.IO) {
+            if (!request.back) {
+                if (side.preview != null && !side.preview.isRecycled) {
+                    makeThumbnail(side.preview, next)
+                } else {
+                    val bmp = requireNotNull(BitmapFactory.decodeFile(side.file.path))
+                    try { makeThumbnail(bmp, next) } finally { bmp.recycle() }
+                }
+            }
+            moveFile(side.file, dest)
+        }
+        try {
+            write {
+                val values = ContentValues().apply {
+                    put("file", next)
+                    put("aspect", side.aspect.toDouble())
+                    if (rerunOcr) {
+                        put("raw", "")
+                        put("lines", "[]")
+                        put("state", "pending")
+                    }
+                }
+                check(update("side", values, "card=? AND back=? AND file=?", arrayOf(
+                    request.cardId.toString(), if (request.back) "1" else "0", request.file)) == 1)
+                check(update("card", ContentValues().apply {
+                    put(if (request.back) "backSignature" else "signature", side.signature.bytes)
+                }, "id=?", arrayOf(request.cardId.toString())) == 1)
+            }
+        } catch (e: Throwable) {
+            withContext(Dispatchers.IO) {
+                if (dest.exists()) moveFile(dest, side.file)
+                if (!request.back) File(root, thumbnail(next)).delete()
+            }
+            throw e
+        }
+        if (rerunOcr) resumeOcr()
+        withContext(Dispatchers.IO) {
+            File(root, request.file).delete()
+            File(root, thumbnail(request.file)).delete()
+        }
+    }
+
     suspend fun retake(request: Retake, image: Bitmap, signature: Signature) {
         val next = UUID.randomUUID().toString() + ".jpg"
         val aspect = image.width.toDouble() / image.height
@@ -791,7 +862,7 @@ class Shelf(context: Context, private val reader: OfflineReader, directory: Stri
         }
         val sideOptions = ContactOptions(recognizedText, "")
         val fullOptions = ContactOptions(frontText, backText)
-        val detectedName = contactDraft(backText, frontText).name
+        val detectedName = fullOptions.detectedName
         val detectedRole = fullOptions.roles.firstOrNull().orEmpty()
         val detectedDepartment = fullOptions.departments.firstOrNull().orEmpty()
         val detectedCompany = fullOptions.companies.firstOrNull().orEmpty()

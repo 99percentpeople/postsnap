@@ -78,7 +78,8 @@ internal object CardGeometry {
         width: Int,
         height: Int,
         optics: CameraOptics?,
-        forcedRatio: Double? = null
+        forcedRatio: Double? = null,
+        preserveForcedOrientation: Boolean = false
     ): ResolvedRatio {
         val (a, b, c, d) = quad.points.map { Vec((it.x - .5) * width, (it.y - .5) * height) }
         val top = (b - a).length()
@@ -86,7 +87,7 @@ internal object CardGeometry {
         val left = (d - a).length()
         val right = (c - b).length()
         val fallback = sqrt((top * bottom) / (left * right).coerceAtLeast(1e-6))
-        return resolveInternal(a, b, c, d, width, height, fallback, optics, forcedRatio)
+        return resolveInternal(a, b, c, d, width, height, fallback, optics, forcedRatio, preserveForcedOrientation)
     }
 
     internal fun snapToCommonPreset(rawRatio: Double, maxLogDiff: Double = 0.055): ResolvedRatio {
@@ -120,10 +121,12 @@ internal object CardGeometry {
         height: Int,
         fallback: Double,
         optics: CameraOptics?,
-        forcedRatio: Double?
+        forcedRatio: Double?,
+        preserveForcedOrientation: Boolean = false
     ): ResolvedRatio {
         if (forcedRatio != null && forcedRatio > 0.1) {
-            val oriented = if (fallback >= 1.0) max(forcedRatio, 1.0 / forcedRatio)
+            val oriented = if (preserveForcedOrientation) forcedRatio.coerceIn(0.2, 5.0)
+            else if (fallback >= 1.0) max(forcedRatio, 1.0 / forcedRatio)
             else min(forcedRatio, 1.0 / forcedRatio)
             return ResolvedRatio(oriented, matchedPreset = null)
         }
@@ -145,7 +148,8 @@ internal object CardGeometry {
         height: Int,
         limit: Int,
         optics: CameraOptics?,
-        forcedRatio: Double? = null
+        forcedRatio: Double? = null,
+        preserveForcedOrientation: Boolean = false
     ): Pair<Int, Int> {
         val (a, b, c, d) = quad.points.map { Vec((it.x - .5) * width, (it.y - .5) * height) }
         val top = (b - a).length()
@@ -153,7 +157,7 @@ internal object CardGeometry {
         val left = (d - a).length()
         val right = (c - b).length()
         val fallback = sqrt((top * bottom) / (left * right).coerceAtLeast(1e-6))
-        val ratio = resolveInternal(a, b, c, d, width, height, fallback, optics, forcedRatio).ratio
+        val ratio = resolveInternal(a, b, c, d, width, height, fallback, optics, forcedRatio, preserveForcedOrientation).ratio
 
         // Preserve detail on the nearer edges, then cap both dimensions together.
         val fullWidth = max(max(top, bottom), max(left, right) * ratio)

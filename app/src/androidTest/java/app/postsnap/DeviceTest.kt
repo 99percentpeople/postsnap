@@ -105,10 +105,25 @@ class DeviceTest {
             assertNull(matcher.find(b.signature,listOf(a)) { "" })
             assertNull(matcher.find(blank,listOf(a,b)) { "" })
             assertNull(matcher.find(replacement,listOf(a)) { "Lake Tour\nPeter Lee\nlee@example.net" })
-            assertEquals(a.id,matcher.find(again,listOf(b,a)) { original }?.id)
-            assertEquals(a.id,matcher.find(again,listOf(b,a)) { "" }?.id)
-            assertEquals(b.id,matcher.find(b.signature,listOf(a,b)) { other }?.id)
+            assertEquals(LibraryMatch(a, isBack = false),matcher.find(again,listOf(b,a)) { original })
+            assertEquals(LibraryMatch(a, isBack = false),matcher.find(again,listOf(b,a)) { "" })
+            assertEquals(LibraryMatch(b, isBack = false),matcher.find(b.signature,listOf(a,b)) { other })
             assertNull(matcher.find(again,listOf(a,a.copy(id=3))) { original })
+
+            // Back-side duplicate matching (both rotated rescan and full-image sampled fallback without small- thumb)
+            val backText = "Kyoto Studio\nKenji Sato\nkenji@example.jp"
+            val backImg = printed(backText)
+            val backSide = Side("test-back-4.jpg", backText, state = "ready")
+            shelf.file(backSide, false).outputStream().use { stream ->
+                backImg.compress(Bitmap.CompressFormat.JPEG, 94, stream)
+            }
+            val withBack = a.copy(id = 4L, back = backSide, backSignature = Vision.savedSignature(backImg))
+            val rotatedBack = Vision.savedSignature(printed(backText, rotated = true))
+            assertEquals(LibraryMatch(withBack, isBack = true), matcher.find(rotatedBack, listOf(b, withBack)) { backText })
+            assertEquals(LibraryMatch(withBack, isBack = true), matcher.find(rotatedBack, listOf(b, withBack)) { "" })
+            // Legacy card with back != null and backSignature == null still matches lazily
+            val legacyWithBack = withBack.copy(backSignature = null)
+            assertEquals(LibraryMatch(legacyWithBack, isBack = true), matcher.find(rotatedBack, listOf(b, legacyWithBack)) { backText })
         } finally { File(app.noBackupFilesDir,dir).deleteRecursively() }
     }
 
@@ -304,7 +319,8 @@ class DeviceTest {
             withTimeout(5000) { reopen.ready.first { it } }
             val restored = reopen.cards.value.single()
             assertArrayEquals(initial.signature.bytes,restored.signature.bytes)
-            assertEquals(initial,restored.copy(signature=initial.signature))
+            assertNotNull(restored.backSignature)
+            assertEquals(initial,restored.copy(signature=initial.signature,backSignature=initial.backSignature))
         } finally { root.deleteRecursively() }
     }
 

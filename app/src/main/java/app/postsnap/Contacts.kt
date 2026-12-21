@@ -19,9 +19,9 @@ data class ContactDraft(val name: String = "", val fields: List<String> = emptyL
 }
 
 private val email = Regex("""(?i)[a-z0-9_%+.-]+@[a-z0-9-]+(?:\.[a-z0-9-]+)*\.[a-z]{2,24}\b""")
-private val web = Regex("""(?i)(?:https?://|www\.)[a-z0-9-]+(?:\.[a-z0-9-]+)+(?:/[a-z0-9_./?&=%#~-]*)?""")
+private val web = Regex("""(?i)(?:https?://|www\.)[a-z0-9-]+(?:\.[a-z0-9-]+)+(?:/[a-z0-9_./?&=%#~@+-]*)?""")
 private val domain = Regex("""(?i)(?:[a-z0-9-]+\.)+([a-z]{2,24})(/[^\s]*)?""")
-private val domainRejectPrefix = setOf("mr", "mrs", "ms", "dr", "prof", "st", "mt", "no", "fig", "vol", "vs")
+private val domainRejectPrefix = setOf("mr", "mrs", "ms", "dr", "prof", "st", "mt", "no", "fig", "vol", "vs", "ext", "tel", "mob", "fax", "add", "addr", "dept", "rm", "fl", "ste", "bldg")
 private val commonTlds = setOf(
     "com", "org", "net", "edu", "gov", "info", "biz", "app", "dev", "io", "co", "me", "ai", "tv", "cc",
     "cn", "hk", "tw", "jp", "kr", "sg", "uk", "de", "fr", "it", "es", "nl", "ch", "se", "au", "ca", "us", "in",
@@ -29,78 +29,362 @@ private val commonTlds = setOf(
     "press", "media", "work", "life", "world", "online", "tech", "cloud", "space", "live", "today", "travel",
     "photo", "blog", "news", "pub", "link", "ink", "top", "vip", "ltd", "inc"
 )
-private val labeledField = Regex("""(?i)^(wechat|weixin|微信号|微信號|微信|微訊|address|地址|住所|주소|web(?:site)?|url|网站|網址)\s*[:：]\s*(.+)$""")
-private val labeledSocial = Regex("""(?i)^(instagram|ig|ins|twitter|x|youtube|yt|telegram|tg|whatsapp|line|linkedin|github|threads|xiaohongshu|red|小红书|小紅書|bilibili|b站|douyin|抖音|qq)\s*[:：]\s*(.+)$""")
-private val phone = Regex("""(?<!\d)\+?\(?\d(?:[ \u00a0().-]*\d){6,14}(?![ ().-]*\d)""")
-private val date = Regex("""(?:\d{4}[-. ]\d{1,2}[-. ]\d{1,2}|\d{1,2}[-. ]\d{1,2}[-. ]\d{4})""")
-private val labeledName = Regex("""(?i)^(?:name|from|sender|姓名|寄件人|寄信人|差出人|이름|성명)\s*[:：]\s*(.{2,48})$""")
-private val labeledRole = Regex("""(?i)^(?:role|position|job(?:\s*title)?|title|职位|職位|职务|職務|职称|職稱|头衔|頭銜|役職|직책|직함)\s*[:：]\s*(.{2,56})$""")
-private val labeledDepartment = Regex("""(?i)^(?:dept\.?|department|division|team|部门|部門|事业部|事業部|科室|部署|부서)\s*[:：]\s*(.{2,56})$""")
-private val labeledCompany = Regex("""(?i)^(?:company|org(?:anization)?|studio|shop|gallery|museum|公司|机构|機構|单位|單位|工作室)\s*[:：]\s*(.{2,64})$""")
-private val roleTitleKeyword = Regex(
-    """(?i)(?:\b(?:ceo|cto|cfo|coo|cmo|vp|president|founder|co-founder|director|manager|engineer|designer|architect|consultant|partner|professor|curator|illustrator|photographer|artist|editor|producer|lead|head\s+of)\b|经理|經理|总监|總監|主管|主任|总裁|總裁|创始人|創始人|合伙人|合夥人|工程师|工程師|设计师|設計師|顾问|顧問|教授|院长|院長|部长|部長|处长|處長|策展人|插画师|插畫師|摄影师|攝影師|代表董事|代表取締役)"""
+private val leadingDecorations = Regex("""^[\s•·▪▫▸►▶◆◇★☆●○■□✦✧➤➔→📞☎📱📧✉📩🌐🔗📍📌🏠🏢💬👤|]+""")
+private val trailingUrlPunct = Regex("""[.,;:!?)\]}>。，；：）】]+$""")
+
+private val labeledFieldColon = Regex(
+    """(?i)^(wechat|weixin|wx|vx|v信|微信号|微信號|微信|微訊|address|addr\.?|add\.?|location|office|venue|地址|办公地址|辦公地址|公司地址|联系地址|聯繫地址|通讯地址|通訊地址|邮寄地址|郵寄地址|住所|所在地|주소|web(?:site)?|url|site|homepage|w|网站|網站|网址|網址|官网|官網|主页|主頁)\s*[:：]\s*(.+)$"""
 )
-private val bilingualName = Regex("""^([\u3400-\u9fff]{2,4})\s+([A-Z][A-Za-z'-]+(?:\s+[A-Z][A-Za-z'-]+){1,3})$""")
+private val labeledFieldSpace = Regex(
+    """(?i)^(wechat|weixin|wx|vx|v信|微信号|微信號|微信|微訊|address|addr\.?|add\.?|地址|办公地址|辦公地址|公司地址|联系地址|聯繫地址|通讯地址|通訊地址|邮寄地址|郵寄地址|住所|所在地|주소|website|网址|網址|网站|網站|官网|官網)\s+(.+)$"""
+)
+private val labeledSocialColon = Regex(
+    """(?i)^(instagram|ig|ins|twitter|x|youtube|yt|telegram|tg|whatsapp|wa|line|linkedin|领英|領英|github|threads|xiaohongshu|xhs|red|小红书|小紅書|bilibili|b站|哔哩哔哩|嗶哩嗶哩|douyin|抖音|tiktok|weibo|微博|facebook|fb|bluesky|bsky|behance|dribbble|qq)\s*[:：]\s*(.+)$"""
+)
+private val labeledSocialSpace = Regex(
+    """(?i)^(instagram|ig|ins|twitter|youtube|yt|telegram|tg|whatsapp|wa|linkedin|领英|領英|github|threads|xiaohongshu|xhs|小红书|小紅書|bilibili|b站|哔哩哔哩|嗶哩嗶哩|douyin|抖音|tiktok|weibo|微博|behance|dribbble|qq)\s+(.+)$"""
+)
+private val labeledPhonePrefix = Regex(
+    """(?i)^(?:t|m|p|tel\.?|phone|mob(?:ile)?|cell|mp|电话|電話|手机|手機|座机|座機|直线|直線|热线|熱線|联系|聯絡)(?:\s*[:：]\s*|\s+)(.+)$"""
+)
+private val labeledEmailPrefix = Regex(
+    """(?i)^(?:e|email|e-mail|mail|邮箱|郵箱|电邮|電郵)(?:\s*[:：]\s*|\s+)(.+)$"""
+)
+
+private val phone = Regex("""(?<!\d)(?:\+?\(?|\(\+)\d(?:[ \u00a0().-]*\d){6,14}(?![ ().-]*\d)""")
+private val date = Regex("""(?:\d{4}[-./ ]\d{1,2}[-./ ]\d{1,2}|\d{1,2}[-./ ]\d{1,2}[-./ ]\d{4})""")
+private val jpPostcode = Regex("""〒\s*\d{3}-?\d{4}""")
+
+private val recipientLine = Regex("""(?i)^(?:to|recipient|attn\.?|收件人|收信人|宛名|받는\s*사람)\s*[:：\s]""")
+private val labeledNameColon = Regex(
+    """(?i)^(?:name|from|sender|contact|artist|author|by|姓名|寄件人|寄信人|联系人|聯絡人|差出人|作者|氏名|お名前|이름|성명|담당자)\s*[:：]\s*(.{2,56})$"""
+)
+private val labeledNameSpace = Regex(
+    """(?i)^(?:name|sender|姓名|寄件人|寄信人|联系人|聯絡人|差出人|氏名|お名前|이름|성명)\s+(.{2,48})$"""
+)
+private val labeledRole = Regex(
+    """(?i)^(?:(?:role|position|job(?:\s*title)?|title)\s*[:：]\s*|(?:职位|職位|职务|職務|职称|職稱|头衔|頭銜|役職|직책|직함)(?:\s*[:：]\s*|\s+))(.{2,56})$"""
+)
+private val labeledDepartment = Regex(
+    """(?i)^(?:(?:dept\.?|department|division|team)\s*[:：]\s*|(?:部门|部門|事业部|事業部|科室|部署|부서)(?:\s*[:：]\s*|\s+))(.{2,56})$"""
+)
+private val labeledCompany = Regex(
+    """(?i)^(?:company|org(?:anization)?|firm|studio|shop|gallery|museum|brand|agency|公司|机构|機構|单位|單位|工作室|企业|企業|品牌|社名|会社名|회사)\s*[:：]\s*(.{2,64})$"""
+)
+
+private val roleTitleKeyword = Regex(
+    """(?i)(?:\b(?:ceo|cto|cfo|coo|cmo|cpo|cio|cso|chro|evp|svp|avp|vp|gm|md|chair(?:man|person)?|vice\s+president|president|founder|co-founder|general\s+manager|managing\s+director|creative\s+director|art\s+director|director|manager|engineer|developer|programmer|designer|architect|scientist|researcher|analyst|specialist|coordinator|consultant|advisor|counsel|attorney|lawyer|partner|professor|lecturer|fellow|dean|curator|illustrator|photographer|printmaker|artist|painter|sculptor|ceramicist|calligrapher|writer|author|editor|journalist|producer|filmmaker|musician|strategist|planner|representative|associate|executive|principal|officer|supervisor|owner|proprietor|chef|barista|lead|head\s+of)\b|董事长|董事長|执行官|執行官|总经理|總經理|副总经理|副總經理|副总裁|副總裁|总裁|總裁|联合创始人|聯合創始人|创始人|創始人|主理人|负责人|負責人|合伙人|合夥人|首席|总监|總監|经理|經理|副经理|副經理|主管|主任|架构师|架構師|工程师|工程師|设计师|設計師|产品经理|產品經理|顾问|顧問|专家|專家|研究员|研究員|教授|副教授|讲师|講師|院长|院長|副院长|副院長|部长|部長|科长|科長|处长|處長|理事|秘书长|秘書長|律师|律師|会计师|會計師|医师|醫師|医生|醫生|策展人|插画师|插畫師|摄影师|攝影師|艺术家|藝術家|画家|畫家|作家|主编|主編|编辑|編輯|制片人|製片人|导演|導演|店长|店長|馆长|館長|社长|社長|代表董事|代表取締役|専務|常務|取締役|課長|係長|대표이사|팀장|실장|디자이너|엔지니어)"""
+)
+
+private val cjkDepartmentPattern = Regex(
+    """^(?:[\u3400-\u9fffA-Za-z0-9&·]{1,12}(?:事业部|事業部|研发部|研發部|技术部|技術部|工程部|产品部|產品部|设计部|設計部|市场部|市場部|营销部|營銷部|品牌部|运营部|運營部|销售部|銷售部|商务部|商務部|公关部|公關部|编辑部|編輯部|策展部|人事部|人力资源部|人力資源部|行政部|财务部|財務部|法务部|法務部|采购部|採購部|客服部|数据部|數據部|战略部|戰略部|投资部|投資部|教研部|出版部|视觉部|視覺部|创意部|創意部|研发中心|研發中心|设计中心|設計中心|产品中心|產品中心|技术中心|技術中心|品牌中心|营销中心|營銷中心|运营中心|運營中心|数据中心|创新实验室|創新實驗室|研究室|事業本部|企画部|営業部|開発部|デザイン部)|[\u3400-\u9fff]{2,7}部)$"""
+)
+private val cjkDepartmentReject = Regex("""(?:俱乐部|俱樂部|总部|總部|干部|幹部|全部|内部|外部|局部|顶部|底部|头部|北部|南部|东部|西部|中部|分部)$""")
+private val enDepartmentPattern = Regex(
+    """(?i)^(?:[A-Za-z&/\s-]{2,28}\s+(?:Department|Dept\.?|Division|Team)|(?:R&D|Research\s*&\s*Development|Human\s+Resources|Public\s+Relations|Business\s+Development|Customer\s+Success|Product\s+Design|Brand\s+Design|Visual\s+Design|User\s+Experience|Operations|Engineering|Marketing|Editorial|Communications)(?:\s+(?:Department|Dept\.?|Division|Team|Group))?)$"""
+)
+
+private val cjkCompanyPattern = Regex(
+    """(?:有限责任公司|有限責任公司|股份有限公司|有限公司|集团有限公司|集團有限公司|集团|集團|工作室|事务所|事務所|研究院|设计院|設計院|出版社|博物馆|博物館|美术馆|美術館|展览馆|展覽館|画廊|畫廊|书店|書店|咖啡馆|咖啡館|学院|學院|大学|大學|银行|銀行|医院|醫院|协会|協會|基金会|基金會|学会|學會|文化传媒|文化傳媒|传媒|傳媒|株式会社|有限会社|合同会社|社団法人|財団法人)$|^(?:株式会社|有限会社|合同会社)[\u3400-\u9fff\u3040-\u30ffA-Za-z0-9\s・]{2,32}$"""
+)
+private val enCompanyPattern = Regex(
+    """(?i)\b(?:Inc\.?|Ltd\.?|LLC|LLP|Corp\.?|Corporation|Co\.?,?\s*Ltd\.?|Company|GmbH|Pte\.?\s*Ltd\.?|Pty\.?\s*Ltd\.?|Studios?|Gallery|Museum|Press|Publishing|Publishers|Editions|Agency|Labs?|Laboratory|Workshop|Works|Collective|Foundation|Institute|University|College|Academy|Association|Society|Group|Partners|Holdings|Ventures|Capital|Technologies|Technology|Systems|Solutions|Consulting|Architects|Bookshop|Bookstore|Roasters|Bakery|Hotel|Records|Films|Pictures|Media)\b"""
+)
+
+private val cjkAddressRegion = Regex(
+    """(?:省|市|区|區|县|縣|镇|鎮|香港|澳门|澳門|台北|臺北|新北|台中|臺中|高雄|北京|上海|深圳|广州|廣州|杭州|南京|苏州|蘇州|成都|武汉|武漢|西安|重庆|重慶|天津|厦门|廈門|青岛|青島|大连|大連|宁波|寧波|中環|中环|九龍|九龙|銅鑼灣|尖沙咀|信義|大安)"""
+)
+private val cjkAddressStreetOrUnit = Regex(
+    """(?:路|街|道|巷|弄|胡同|里弄|大道|大街|大厦|大廈|大楼|大樓|广场|廣場|号楼|號樓|园区|園區|科技园|科技園|软件园|軟件園|产业园|產業園|工业园|工業園|国际中心|國際中心|商业中心|商業中心|SOHO|[A-Za-z0-9]+座|\d+(?:号|號|楼|樓|层|層|室|栋|棟|座|单元|單元|F|f))"""
+)
+private val cjkAddressStrongStreet = Regex("""(?:大道|大街|南路|北路|东路|東路|西路|中路|支路|路|街|巷|弄|胡同).{0,16}(?:\d+|号|號|段|室|楼|樓|层|層|大厦|大廈)""")
+private val jpAddressPrefecture = Regex("""(?:東京都|北海道|(?:大阪|京都)府|[\u4e00-\u9fff]{2,3}県).*(?:市|区|郡|町|村)""")
+private val enStreetAddress = Regex(
+    """(?i)(?:\b\d{1,5}[A-Za-z]?(?:-\d{1,4})?\s+[A-Za-z0-9.'\-\s]{2,34}\b(?:Street|St\.?|Road|Rd\.?|Avenue|Ave\.?|Boulevard|Blvd\.?|Drive|Dr\.?|Lane|Ln\.?|Way|Court|Ct\.?|Place|Pl\.?|Square|Sq\.?|Parkway|Pkwy\.?|Terrace|Circle|Cir\.?|Highway|Hwy\.?|Quay|Crescent|Walk|Central)\b|\b(?:Suite|Ste\.?|Room|Rm\.?|Floor|Fl\.?|Unit|Bldg\.?|Building|No\.)\s*[A-Za-z0-9-]+\b.{2,42}\b(?:Street|St\.?|Road|Rd\.?|Avenue|Ave\.?|Drive|Dr\.?|Plaza|Tower|Center|Centre|Building|Bldg\.?|Park|Square|Central|District|Tokyo|Kyoto|Osaka|London|Paris|York|Francisco|Kong|Singapore|Shanghai|Beijing|Shenzhen|Taipei)\b)"""
+)
+private val addressContinuationEn = Regex(
+    """(?i)^(?:[A-Za-z][A-Za-z.\s-]{1,28},?\s+(?:[A-Z]{2}\s+\d{5}(?:-\d{4})?|\d{3,6}(?:-\d{3,4})?(?:,?\s+[A-Za-z\s]+)?|[A-Z]{1,2}\d[A-Z\d]?\s*\d[A-Z]{2})|(?:Suite|Ste\.?|Room|Rm\.?|Floor|Fl\.?|Unit|Bldg\.?|Building)\s*[A-Za-z0-9#-]+(?:\s*,.*)?|\d{1,2}/?[Ff](?:loor)?(?:\s*,.*)?|Hong\s+Kong|Singapore(?:\s+\d{6})?|Tokyo(?:\s*,?\s*Japan)?|Kyoto(?:\s*,?\s*Japan)?|Osaka(?:\s*,?\s*Japan)?|Taipei(?:\s*,?\s*Taiwan)?|Japan|China|Taiwan|USA|United\s+States|United\s+Kingdom|UK)$"""
+)
+private val addressContinuationCjk = Regex(
+    """^(?:[\u3400-\u9fffA-Za-z0-9-]{0,18}(?:座|栋|棟|幢|号楼|號樓|单元|單元|楼|樓|层|層|室|\d+[Ff])[\u3400-\u9fffA-Za-z0-9-]{0,16}|(?:東京都|北海道|(?:大阪|京都)府|[\u4e00-\u9fff]{2,3}県|[\u3400-\u9fff]{2,6}(?:省|市|区|區)).{2,40})$"""
+)
+
+private val bilingualNameCjkFirst = Regex("""^([\u3400-\u9fff]{2,4})\s+([A-Z][A-Za-z'-]+(?:\s+[A-Z][A-Za-z'-]+){0,3})$""")
+private val bilingualNameLatinFirst = Regex("""^([A-Z][A-Za-z'-]+(?:\s+[A-Z][A-Za-z'-]+){0,3})\s+([\u3400-\u9fff]{2,4})$""")
+private val latinPersonalName = Regex("""^[A-Z][a-zA-Z'-]{1,20}(?:\s+[A-Z]\.?)?(?:\s+[A-Z][a-zA-Z'-]{1,20}){1,2}$""")
+private val cjkPersonalName = Regex("""^[\u3400-\u9fff]{2,4}$""")
+private val spacedCjkPersonalName = Regex("""^([\u3400-\u9fff])\s+([\u3400-\u9fff])(?:\s+([\u3400-\u9fff]))?$""")
+private val koreanPersonalName = Regex("""^[\uac00-\ud7af]{2,4}$""")
+private val jpSpacedPersonalName = Regex("""^[\u4e00-\u9fff]{1,3}\s+[\u4e00-\u9fff\u3040-\u309f]{1,3}$""")
+
+private val genericEmailLocals = setOf(
+    "info", "hello", "hi", "contact", "admin", "sales", "support", "mail", "office",
+    "team", "studio", "press", "service", "services", "hr", "jobs", "careers", "billing",
+    "help", "shop", "store", "order", "orders", "booking", "noreply", "webmaster", "enquiries", "inquiry"
+)
+private val nonNameWordsLatin = setOf(
+    "postcard", "post", "card", "studio", "studios", "company", "group", "press", "gallery",
+    "museum", "design", "creative", "art", "arts", "summer", "winter", "spring", "autumn",
+    "festival", "exhibition", "market", "hotel", "cafe", "coffee", "street", "road", "avenue",
+    "building", "floor", "suite", "office", "welcome", "hello", "thanks", "thank", "dear",
+    "best", "wishes", "regards", "sincerely", "from", "to", "address", "phone", "email",
+    "website", "wechat", "instagram", "twitter", "contact", "about", "info", "free",
+    "admission", "open", "daily", "hours", "tokyo", "kyoto", "osaka", "beijing", "shanghai",
+    "hong", "kong", "london", "paris", "new", "york", "japan", "china", "korea", "taiwan",
+    "edition", "editions", "limited", "print", "prints", "shop", "store", "book", "books",
+    "project", "projects", "center", "centre", "tower", "plaza", "park", "house", "club",
+    "inc", "ltd", "llc", "corp", "co", "dept", "department", "division", "team"
+)
+private val nonNamePhrasesCjk = setOf(
+    "名片", "明信片", "个人名片", "联系方式", "联系我们", "聯絡我們", "扫码关注", "掃碼關注",
+    "官方网站", "官方網站", "欢迎光临", "歡迎光臨", "谢谢", "謝謝", "敬上", "此致",
+    "地址", "电话", "電話", "手机", "手機", "邮箱", "郵箱", "微信", "传真", "傳真",
+    "邮编", "郵編", "备注", "備註", "简介", "簡介", "介绍", "介紹", "关于我们", "關於我們",
+    "首页", "首頁", "目录", "目錄", "会员", "會員", "客服", "热线", "熱線", "总部", "總部",
+    "中国", "中國", "北京", "上海", "深圳", "广州", "廣州", "香港", "澳门", "澳門", "台湾", "臺灣",
+    "日本", "东京", "東京", "京都", "大阪", "首尔", "首爾", "纽约", "紐約", "伦敦", "倫敦", "巴黎",
+    "工作室", "有限公司", "有限责任公司", "股份有限公司", "研究院", "博物馆", "美术馆", "出版社"
+)
+
 private val fixAt = Regex("""\s*@\s*""")
 private val fixDot = Regex("""\s*\.\s*(?=[A-Za-z])""")
 private val fixScheme = Regex("""(?i)(https?)\s*:\s*/\s*/\s*""")
-private val ignoredNumberPrefix = Regex("""(?i)^\s*(?:fax|tax id|invoice|order|tracking|日期|编号|編號)\s*[:.]""")
+private val ignoredNumberPrefix = Regex(
+    """(?i)^\s*(?:f|fax|传真|傳真|tax\s*id|税号|稅號|invoice|order|tracking|zip|postal|postcode|邮编|郵編|邮政编码|郵政編碼|日期|编号|編號|qq)\s*(?:[:：.]|\s+(?=\d))"""
+)
 private val segmentSplit = Regex("""(?:\s*[/|·•、;；,，]\s*|\s{2,})""")
+private val compoundSplit = Regex("""(?:\s+/\s+|\s*[|·•;；—]\s*|\s{2,})""")
+private val inlineNextContactLabel = Regex(
+    """(?i)\s+(?=(?:tel\.?|phone|mob(?:ile)?|cell|fax|e-?mail|web(?:site)?|url|wechat|weixin|wx|vx|whatsapp|wa|instagram|ig|ins|telegram|tg|youtube|yt|line|linkedin|github|threads|xiaohongshu|xhs|bilibili|b站|douyin|qq|电话|電話|手机|手機|传真|傳真|邮箱|郵箱|网址|網址|微信|微信号|微信號|小红书|小紅書|抖音|地址)\s*[:：])"""
+)
+
+private fun cleanLine(raw: String): String =
+    Normalizer.normalize(raw, Normalizer.Form.NFKC)
+        .replace('\u00a0', ' ')
+        .replace(leadingDecorations, "")
+        .trim()
+
+private fun fixOcrTokens(line: String): String = line
+    .replace(fixAt, "@")
+    .replace(fixDot, ".")
+    .replace(fixScheme, "$1://")
 
 private fun isBareDomain(value: String): Boolean {
-    val match = domain.matchEntire(value) ?: return false
-    val firstLabel = value.substringBefore('.').lowercase(Locale.ROOT)
+    val clean = value.trim().replace(trailingUrlPunct, "")
+    val match = domain.matchEntire(clean) ?: return false
+    val firstLabel = clean.substringBefore('.').lowercase(Locale.ROOT)
     if (firstLabel in domainRejectPrefix) return false
     val tld = match.groupValues[1].lowercase(Locale.ROOT)
     val hasPath = match.groupValues[2].isNotEmpty()
     return hasPath || tld in commonTlds
 }
 
+private fun canonicalSocialPlatform(rawLabel: String): String = when (rawLabel.trim().lowercase(Locale.ROOT)) {
+    "instagram", "ig", "ins" -> "Instagram"
+    "twitter", "x" -> "X"
+    "youtube", "yt" -> "YouTube"
+    "telegram", "tg" -> "Telegram"
+    "whatsapp", "wa" -> "WhatsApp"
+    "line" -> "LINE"
+    "linkedin", "领英", "領英" -> "LinkedIn"
+    "github" -> "GitHub"
+    "threads" -> "Threads"
+    "xiaohongshu", "xhs", "red", "小红书", "小紅書" -> "Xiaohongshu"
+    "bilibili", "b站", "哔哩哔哩", "嗶哩嗶哩" -> "Bilibili"
+    "douyin", "抖音" -> "Douyin"
+    "tiktok" -> "TikTok"
+    "weibo", "微博" -> "Weibo"
+    "facebook", "fb" -> "Facebook"
+    "bluesky", "bsky" -> "Bluesky"
+    "behance" -> "Behance"
+    "dribbble" -> "Dribbble"
+    "qq" -> "QQ"
+    else -> rawLabel.trim()
+}
+
+private fun classifyUrlOrWebsite(rawUrl: String): ContactMethod {
+    val clean = rawUrl.trim().replace(trailingUrlPunct, "")
+    val stripped = clean
+        .removePrefix("https://").removePrefix("http://")
+        .removePrefix("HTTPS://").removePrefix("HTTP://")
+    val host = stripped.substringBefore('/').lowercase(Locale.ROOT)
+        .removePrefix("www.").removePrefix("m.")
+    val path = stripped.substringAfter('/', "").substringBefore('?').substringBefore('#').trim('/')
+    if (path.isNotEmpty()) {
+        val segs = path.split('/').filter(String::isNotEmpty)
+        val first = segs.firstOrNull().orEmpty()
+        when (host) {
+            "instagram.com" -> if (first.lowercase(Locale.ROOT) !in setOf("p", "reel", "reels", "stories", "explore", "accounts")) {
+                return ContactMethod(ContactType.OTHER, "@${first.trimStart('@')}", label = "Instagram")
+            }
+            "x.com", "twitter.com" -> if (first.lowercase(Locale.ROOT) !in setOf("home", "search", "explore", "i", "intent", "hashtag", "share")) {
+                return ContactMethod(ContactType.OTHER, "@${first.trimStart('@')}", label = "X")
+            }
+            "t.me", "telegram.me" -> if (first.lowercase(Locale.ROOT) !in setOf("s", "joinchat", "addstickers", "share")) {
+                return ContactMethod(ContactType.OTHER, "@${first.trimStart('@')}", label = "Telegram")
+            }
+            "wa.me" -> {
+                val digits = first.filter(Char::isDigit)
+                if (digits.length >= 7) return ContactMethod(ContactType.OTHER, "+$digits", label = "WhatsApp")
+            }
+            "github.com" -> if (segs.size == 1 && first.lowercase(Locale.ROOT) !in setOf("features", "pricing", "enterprise", "about", "orgs", "topics", "explore")) {
+                return ContactMethod(ContactType.OTHER, first, label = "GitHub")
+            }
+            "linkedin.com" -> if (segs.size >= 2 && segs[0].equals("in", ignoreCase = true)) {
+                return ContactMethod(ContactType.OTHER, segs[1], label = "LinkedIn")
+            }
+            "youtube.com" -> if (first.startsWith("@")) {
+                return ContactMethod(ContactType.OTHER, first, label = "YouTube")
+            }
+            "threads.net" -> if (first.startsWith("@")) {
+                return ContactMethod(ContactType.OTHER, first, label = "Threads")
+            }
+            "bsky.app" -> if (segs.size >= 2 && segs[0].equals("profile", ignoreCase = true)) {
+                return ContactMethod(ContactType.OTHER, segs[1], label = "Bluesky")
+            }
+            "space.bilibili.com" -> if (first.all(Char::isDigit) && first.length >= 4) {
+                return ContactMethod(ContactType.OTHER, first, label = "Bilibili")
+            }
+            "xiaohongshu.com", "xhslink.com" -> return ContactMethod(ContactType.OTHER, clean, label = "Xiaohongshu")
+            "weibo.com", "weibo.cn" -> return ContactMethod(ContactType.OTHER, clean, label = "Weibo")
+        }
+    }
+    return ContactMethod(ContactType.WEBSITE, clean)
+}
+
+private fun isValidSpaceSocialValue(platform: String, value: String): Boolean {
+    val clean = value.trim()
+    if (clean.isEmpty() || clean.length > 64) return false
+    return when (platform) {
+        "QQ" -> clean.all(Char::isDigit) && clean.length in 5..12
+        "WhatsApp" -> {
+            val digits = clean.filter(Char::isDigit)
+            (digits.length in 7..15 && clean.count(Char::isLetter) == 0) ||
+                clean.startsWith("http", ignoreCase = true) || clean.startsWith("wa.me", ignoreCase = true)
+        }
+        "WeChat" -> clean.length in 3..40 && clean.count { it == ' ' } <= 1 && !clean.contains('@')
+        else -> clean.length in 2..48 && clean.count { it == ' ' } <= 1
+    }
+}
+
+private fun looksLikeUnlabeledAddress(raw: String): Boolean {
+    val line = cleanLine(raw)
+    if (line.length < 5 || line.length > 100) return false
+    if ('@' in line || web.containsMatchIn(line)) return false
+    if (ignoredNumberPrefix.containsMatchIn(line)) return false
+    if (labeledNameColon.matches(line) || labeledRole.matches(line) ||
+        labeledDepartment.matches(line) || labeledCompany.matches(line) ||
+        labeledSocialColon.matches(line) || labeledPhonePrefix.matches(line) ||
+        labeledEmailPrefix.matches(line)
+    ) return false
+    if (phone.matches(line) || date.matches(line)) return false
+
+    if (jpPostcode.containsMatchIn(line)) {
+        val afterCode = jpPostcode.replace(line, "").trim()
+        return afterCode.length >= 3
+    }
+    if (jpAddressPrefecture.containsMatchIn(line)) return true
+
+    val hasCjk = line.any { it in '\u3400'..'\u9fff' }
+    if (hasCjk) {
+        if (cjkCompanyPattern.containsMatchIn(line)) return false
+        if (cjkAddressStrongStreet.containsMatchIn(line)) return true
+        if (cjkAddressRegion.containsMatchIn(line) && cjkAddressStreetOrUnit.containsMatchIn(line)) return true
+        return false
+    }
+    return enStreetAddress.containsMatchIn(line)
+}
+
+private fun looksLikeAddressContinuation(raw: String): Boolean {
+    val line = cleanLine(raw)
+    if (line.length < 2 || line.length > 72) return false
+    if ('@' in line || web.containsMatchIn(line)) return false
+    if (phone.matches(line) || date.matches(line)) return false
+    if (labeledFieldColon.matches(line) || labeledSocialColon.matches(line) ||
+        labeledNameColon.matches(line) || labeledRole.matches(line) ||
+        labeledDepartment.matches(line) || labeledCompany.matches(line) ||
+        labeledPhonePrefix.matches(line) || labeledEmailPrefix.matches(line) ||
+        ignoredNumberPrefix.containsMatchIn(line)
+    ) return false
+    if (cjkCompanyPattern.containsMatchIn(line)) return false
+    return addressContinuationEn.matches(line) || addressContinuationCjk.matches(line)
+}
+
 private fun contactKey(value: String): String {
-    val key = Normalizer.normalize(value.trim(),Normalizer.Form.NFKC)
+    val key = Normalizer.normalize(value.trim(), Normalizer.Form.NFKC)
     return if (key.count(Char::isDigit) >= 7 && key.none(Char::isLetter)) key.filter(Char::isDigit)
-        else key.lowercase(Locale.ROOT).removeSuffix("/")
+    else key.lowercase(Locale.ROOT).removeSuffix("/")
 }
 
 fun parseMethod(value: String): ContactMethod {
     val raw = value.trim()
-    val normalized = Normalizer.normalize(raw,Normalizer.Form.NFKC)
-    val labeled = labeledField.matchEntire(normalized)
-    if (labeled != null) {
-        val type = when (labeled.groupValues[1].lowercase(Locale.ROOT)) {
-            "wechat","weixin","微信","微信号","微信號","微訊" -> ContactType.WECHAT
-            "address","地址","住所","주소" -> ContactType.ADDRESS
-            else -> ContactType.WEBSITE
+    val normalized = cleanLine(raw)
+    val fixed = fixOcrTokens(normalized)
+
+    val labeledColon = labeledFieldColon.matchEntire(normalized)
+    if (labeledColon != null) {
+        val key = labeledColon.groupValues[1].lowercase(Locale.ROOT).trimEnd('.')
+        val body = labeledColon.groupValues[2].trim()
+        return when (key) {
+            "wechat", "weixin", "wx", "vx", "v信", "微信", "微信号", "微信號", "微訊" -> ContactMethod(ContactType.WECHAT, body)
+            "address", "addr", "add", "location", "office", "venue",
+            "地址", "办公地址", "辦公地址", "公司地址", "联系地址", "聯繫地址", "通讯地址", "通訊地址", "邮寄地址", "郵寄地址", "住所", "所在地", "주소" ->
+                ContactMethod(ContactType.ADDRESS, body)
+            else -> classifyUrlOrWebsite(fixOcrTokens(body))
         }
-        return ContactMethod(type,labeled.groupValues[2].trim())
     }
-    val social = labeledSocial.matchEntire(normalized)
-    if (social != null) {
-        val platform = when (social.groupValues[1].lowercase(Locale.ROOT)) {
-            "instagram", "ig", "ins" -> "Instagram"
-            "twitter", "x" -> "X"
-            "youtube", "yt" -> "YouTube"
-            "telegram", "tg" -> "Telegram"
-            "whatsapp" -> "WhatsApp"
-            "line" -> "LINE"
-            "linkedin" -> "LinkedIn"
-            "github" -> "GitHub"
-            "threads" -> "Threads"
-            "xiaohongshu", "red", "小红书", "小紅書" -> "Xiaohongshu"
-            "bilibili", "b站" -> "Bilibili"
-            "douyin", "抖音" -> "Douyin"
-            "qq" -> "QQ"
-            else -> social.groupValues[1]
+
+    val socialColon = labeledSocialColon.matchEntire(normalized)
+    if (socialColon != null) {
+        val platform = canonicalSocialPlatform(socialColon.groupValues[1])
+        return ContactMethod(ContactType.OTHER, socialColon.groupValues[2].trim(), label = platform)
+    }
+
+    val labeledSpace = labeledFieldSpace.matchEntire(normalized)
+    if (labeledSpace != null) {
+        val key = labeledSpace.groupValues[1].lowercase(Locale.ROOT).trimEnd('.')
+        val body = labeledSpace.groupValues[2].trim()
+        when (key) {
+            "wechat", "weixin", "wx", "vx", "v信", "微信", "微信号", "微信號", "微訊" ->
+                if (isValidSpaceSocialValue("WeChat", body)) return ContactMethod(ContactType.WECHAT, body)
+            "address", "addr", "add",
+            "地址", "办公地址", "辦公地址", "公司地址", "联系地址", "聯繫地址", "通讯地址", "通訊地址", "邮寄地址", "郵寄地址", "住所", "所在地", "주소" ->
+                if (body.length >= 2) return ContactMethod(ContactType.ADDRESS, body)
+            else -> {
+                val fixedBody = fixOcrTokens(body)
+                if (web.matches(fixedBody) || isBareDomain(fixedBody)) return classifyUrlOrWebsite(fixedBody)
+            }
         }
-        return ContactMethod(ContactType.OTHER, social.groupValues[2].trim(), label = platform)
     }
-    val type = when {
-        email.matches(normalized) -> ContactType.EMAIL
-        web.matches(normalized) || isBareDomain(normalized) -> ContactType.WEBSITE
-        phone.matches(normalized) && !date.matches(normalized) -> ContactType.PHONE
-        else -> ContactType.OTHER
+
+    val socialSpace = labeledSocialSpace.matchEntire(normalized)
+    if (socialSpace != null) {
+        val platform = canonicalSocialPlatform(socialSpace.groupValues[1])
+        val body = socialSpace.groupValues[2].trim()
+        if (isValidSpaceSocialValue(platform, body)) {
+            return ContactMethod(ContactType.OTHER, body, label = platform)
+        }
     }
-    return ContactMethod(type,raw)
+
+    val phonePref = labeledPhonePrefix.matchEntire(normalized)
+    if (phonePref != null) {
+        val body = phonePref.groupValues[1].trim()
+        if (phone.matches(body) && !date.matches(body)) return ContactMethod(ContactType.PHONE, body)
+    }
+    val emailPref = labeledEmailPrefix.matchEntire(normalized)
+    if (emailPref != null) {
+        val body = fixOcrTokens(emailPref.groupValues[1].trim())
+        if (email.matches(body)) return ContactMethod(ContactType.EMAIL, body)
+    }
+
+    return when {
+        email.matches(fixed) -> ContactMethod(ContactType.EMAIL, fixed)
+        web.matches(fixed) || isBareDomain(fixed) -> classifyUrlOrWebsite(fixed)
+        phone.matches(normalized) && !date.matches(normalized) && !jpPostcode.matches(normalized) ->
+            ContactMethod(ContactType.PHONE, raw)
+        looksLikeUnlabeledAddress(normalized) -> ContactMethod(ContactType.ADDRESS, normalized)
+        else -> ContactMethod(ContactType.OTHER, raw)
+    }
 }
 
 fun legacyMethods(text: String): List<ContactMethod> = text.lineSequence().filter(String::isNotBlank)
@@ -180,7 +464,7 @@ fun formatPhoneNumber(raw: String, defaultCountry: String = Locale.getDefault().
     val extPart = extMatch?.groupValues?.get(2)?.trim()
     if (!phoneAllowedChars.matches(mainPart)) return raw.trim()
 
-    val hasPlus = mainPart.startsWith("+")
+    val hasPlus = mainPart.startsWith("+") || mainPart.startsWith("(+")
     val digits = mainPart.filter(Char::isDigit)
     if (digits.length < 7 || digits.length > 15) {
         return normalized.replace(Regex("""\s+"""), " ")
@@ -221,21 +505,56 @@ fun cleanMethods(methods: List<ContactMethod>) = methods
 
 data class Suggestion(val method: ContactMethod, val source: String)
 
-private fun parseLine(line: String): List<ContactMethod> {
-    val method = parseMethod(line)
+private fun splitCompoundSegments(line: String): List<String> {
+    val normalized = cleanLine(line)
+    if (normalized.isEmpty()) return emptyList()
+    // Keep full labeled or unlabeled addresses intact unless separated by another contact label.
+    val initial = inlineNextContactLabel.split(normalized).flatMap { part ->
+        val trimmed = part.trim()
+        if (trimmed.isEmpty()) emptyList()
+        else if (labeledFieldColon.matches(trimmed) &&
+            labeledFieldColon.matchEntire(trimmed)!!.groupValues[1].lowercase(Locale.ROOT).trimEnd('.') in setOf(
+                "address", "addr", "add", "location", "office", "venue",
+                "地址", "办公地址", "辦公地址", "公司地址", "联系地址", "聯繫地址", "通讯地址", "通訊地址", "邮寄地址", "郵寄地址", "住所", "所在地", "주소"
+            )
+        ) {
+            listOf(trimmed)
+        } else if (looksLikeUnlabeledAddress(trimmed)) {
+            listOf(trimmed)
+        } else {
+            compoundSplit.split(trimmed).map(String::trim).filter(String::isNotEmpty)
+        }
+    }
+    return initial.ifEmpty { listOf(normalized) }
+}
+
+private fun parseSingleSegment(segment: String): List<ContactMethod> {
+    val clean = cleanLine(segment)
+    if (clean.isEmpty()) return emptyList()
+    if (ignoredNumberPrefix.containsMatchIn(clean) && !email.containsMatchIn(fixOcrTokens(clean))) {
+        val socialCheck = labeledSocialColon.matchEntire(clean) ?: labeledSocialSpace.matchEntire(clean)
+        if (socialCheck == null) return emptyList()
+    }
+    val method = parseMethod(clean)
     return when {
         method.type == ContactType.WECHAT || method.type == ContactType.ADDRESS -> listOf(method)
         method.type == ContactType.OTHER && method.label.isNotBlank() -> listOf(method)
-        method.type == ContactType.WEBSITE && isBareDomain(Normalizer.normalize(method.value.trim(), Normalizer.Form.NFKC)) -> listOf(method)
-        else -> contactsIn(line).map(::parseMethod)
+        method.type == ContactType.WEBSITE -> listOf(method)
+        else -> contactsIn(clean).map(::parseMethod)
     }
+}
+
+private fun parseLine(line: String): List<ContactMethod> {
+    val segments = splitCompoundSegments(line)
+    if (segments.size == 1) return parseSingleSegment(segments.single())
+    return segments.flatMap(::parseSingleSegment)
 }
 
 private val shortLabelPrefix = Regex("""^(?:[A-Za-z]{2,12}|[\u3400-\u9fff]{2,5})\s*[:：]\s*(.+)$""")
 private val inlineDelimiter = Regex("""(?:\s+/\s+|\s*[|·•、;；,，]\s*|\s{2,})""")
 private val inlineLeadingLabel = Regex("""^((?:[A-Za-z]{2,12}|[\u3400-\u9fff]{2,5})\s*[:：])\s*(.+)$""")
 private val pickKeywordPrefix = Regex(
-    """^(?i)(tel|phone|mob(?:ile)?|cell|fax|email|e-mail|mail|web(?:site)?|url|wechat|weixin|whatsapp|telegram|tg|instagram|ig|ins|twitter|youtube|yt|line|linkedin|github|threads|xiaohongshu|red|bilibili|douyin|qq|name|from|sender|role|position|title|dept\.?|department|address|company|studio|微信号|微信號|微信|微訊|电话|電話|手机|手機|邮箱|郵箱|网址|網址|地址|姓名|职位|職位|职务|職務|部门|部門|公司|工作室|小红书|小紅書|抖音|b站)(?:(?:\s*[:：]\s*)|\s+)(.+)$"""
+    """^(?i)(tel|phone|mob(?:ile)?|cell|fax|email|e-mail|mail|web(?:site)?|url|wechat|weixin|wx|vx|whatsapp|wa|telegram|tg|instagram|ig|ins|twitter|youtube|yt|line|linkedin|github|threads|xiaohongshu|xhs|red|bilibili|douyin|tiktok|weibo|qq|name|from|sender|contact|role|position|title|dept\.?|department|address|addr\.?|add\.?|company|studio|微信号|微信號|微信|微訊|电话|電話|手机|手機|邮箱|郵箱|网址|網址|官网|官網|地址|姓名|联系人|聯絡人|职位|職位|职务|職務|部门|部門|公司|工作室|小红书|小紅書|抖音|微博|b站)(?:(?:\s*[:：]\s*)|\s+)(.+)$"""
 )
 private val atHandle = Regex("""(?<![A-Za-z0-9._%+-])@[A-Za-z0-9._-]{2,32}\b""")
 private val pickSplit = Regex("""(?:\s*[/|·•、;；,，]\s*|\s+)""")
@@ -379,10 +698,10 @@ fun textSegments(line: String): List<String> {
     val trimmed = line.trim()
     if (trimmed.isEmpty()) return emptyList()
     val result = mutableListOf<String>()
-    val normalized = Normalizer.normalize(trimmed, Normalizer.Form.NFKC)
-    val labeled = labeledField.matchEntire(normalized)?.groupValues?.get(2)?.trim()
-        ?: labeledSocial.matchEntire(normalized)?.groupValues?.get(2)?.trim()
-        ?: labeledName.matchEntire(normalized)?.groupValues?.get(1)?.trim()
+    val normalized = cleanLine(trimmed)
+    val labeled = labeledFieldColon.matchEntire(normalized)?.groupValues?.get(2)?.trim()
+        ?: labeledSocialColon.matchEntire(normalized)?.groupValues?.get(2)?.trim()
+        ?: labeledNameColon.matchEntire(normalized)?.groupValues?.get(1)?.trim()
         ?: labeledRole.matchEntire(normalized)?.groupValues?.get(1)?.trim()
         ?: labeledDepartment.matchEntire(normalized)?.groupValues?.get(1)?.trim()
         ?: labeledCompany.matchEntire(normalized)?.groupValues?.get(1)?.trim()
@@ -397,44 +716,282 @@ fun textSegments(line: String): List<String> {
     return result.distinct()
 }
 
+private fun extractLabeledName(line: String): String? {
+    if (recipientLine.containsMatchIn(line)) return null
+    val colonMatch = labeledNameColon.matchEntire(line)
+    val spaceMatch = if (colonMatch == null) labeledNameSpace.matchEntire(line) else null
+    val candidate = (colonMatch ?: spaceMatch)?.groupValues?.get(1)?.trim() ?: return null
+    if (!candidate.any(Char::isLetter)) return null
+    if (!candidate.all { it.isLetter() || it in " .-'·()（）/" }) return null
+    if (spaceMatch != null) {
+        val lower = candidate.lowercase(Locale.ROOT)
+        if (lower in nonNameWordsLatin || lower in nonNamePhrasesCjk) return null
+    }
+    return candidate
+}
+
+private fun hasOtherExplicitLabel(seg: String): Boolean =
+    labeledNameColon.matches(seg) || labeledRole.matches(seg) || labeledDepartment.matches(seg) ||
+        labeledCompany.matches(seg) || labeledFieldColon.matches(seg) || labeledSocialColon.matches(seg) ||
+        labeledPhonePrefix.matches(seg) || labeledEmailPrefix.matches(seg) || recipientLine.containsMatchIn(seg)
+
+private fun isUnlabeledCompany(seg: String): Boolean {
+    if (seg.length !in 3..64) return false
+    if ('@' in seg || web.containsMatchIn(seg) || phone.matches(seg)) return false
+    if (hasOtherExplicitLabel(seg)) return false
+    if (looksLikeUnlabeledAddress(seg)) return false
+    if (isUnlabeledDepartment(seg)) return false
+    if (roleTitleKeyword.containsMatchIn(seg) && !cjkCompanyPattern.containsMatchIn(seg)) {
+        // Reject job titles like "Creative Director", "Lead Architect", "Studio Manager",
+        // while still allowing legal entity names like "Studio Architects LLP".
+        if (!Regex("""(?i)\b(?:Inc\.?|Ltd\.?|LLC|LLP|Corp\.?|Corporation|Co\.?,?\s*Ltd\.?|GmbH)\b""").containsMatchIn(seg)) {
+            return false
+        }
+    }
+    return cjkCompanyPattern.containsMatchIn(seg) || enCompanyPattern.containsMatchIn(seg)
+}
+
+private fun isUnlabeledDepartment(seg: String): Boolean {
+    if (seg.length !in 2..44) return false
+    if ('@' in seg || web.containsMatchIn(seg) || phone.matches(seg)) return false
+    if (hasOtherExplicitLabel(seg)) return false
+    if (looksLikeUnlabeledAddress(seg)) return false
+    if (roleTitleKeyword.containsMatchIn(seg)) return false
+    if (cjkCompanyPattern.containsMatchIn(seg)) return false
+    if (cjkDepartmentPattern.matches(seg) && !cjkDepartmentReject.containsMatchIn(seg)) return true
+    return enDepartmentPattern.matches(seg)
+}
+
+private fun isUnlabeledRole(seg: String): Boolean {
+    if (seg.length !in 2..48) return false
+    if ('@' in seg || web.containsMatchIn(seg) || phone.matches(seg)) return false
+    if (hasOtherExplicitLabel(seg)) return false
+    if (seg.split(Regex("\\s+")).size > 7) return false
+    if (looksLikeUnlabeledAddress(seg)) return false
+    if (cjkCompanyPattern.containsMatchIn(seg)) return false
+    return roleTitleKeyword.containsMatchIn(seg)
+}
+
+private fun canonicalPlausiblePersonName(raw: String): String? {
+    val seg = cleanLine(raw)
+    if (seg.length !in 2..40) return null
+    if (seg.any { it.isDigit() || it in "@:/：;；,，!?！？" }) return null
+    if (recipientLine.containsMatchIn(seg)) return null
+    if (isUnlabeledRole(seg) || isUnlabeledDepartment(seg) || isUnlabeledCompany(seg) || looksLikeUnlabeledAddress(seg)) return null
+
+    bilingualNameCjkFirst.matchEntire(seg)?.let { m ->
+        val cjk = m.groupValues[1]
+        val latin = m.groupValues[2]
+        if (cjk !in nonNamePhrasesCjk && latin.split(' ').none { it.lowercase(Locale.ROOT) in nonNameWordsLatin }) {
+            return seg
+        }
+    }
+    bilingualNameLatinFirst.matchEntire(seg)?.let { m ->
+        val latin = m.groupValues[1]
+        val cjk = m.groupValues[2]
+        if (cjk !in nonNamePhrasesCjk && latin.split(' ').none { it.lowercase(Locale.ROOT) in nonNameWordsLatin }) {
+            return seg
+        }
+    }
+    if (cjkPersonalName.matches(seg)) {
+        return if (seg in nonNamePhrasesCjk) null else seg
+    }
+    spacedCjkPersonalName.matchEntire(seg)?.let { m ->
+        val collapsed = m.groupValues[1] + m.groupValues[2] + m.groupValues[3]
+        return if (collapsed in nonNamePhrasesCjk) null else collapsed
+    }
+    if (koreanPersonalName.matches(seg)) return seg
+    if (jpSpacedPersonalName.matches(seg)) return seg
+    if (latinPersonalName.matches(seg)) {
+        val words = seg.split(Regex("\\s+"))
+        if (words.any { it.trimEnd('.').lowercase(Locale.ROOT) in nonNameWordsLatin }) return null
+        return seg
+    }
+    return null
+}
+
+private fun matchesPersonalEmail(name: String, emailLocals: List<String>): Boolean {
+    if (emailLocals.isEmpty()) return false
+    val tokens = name.split(Regex("""[\s'-]+"""))
+        .map { normalize(it.trimEnd('.')) }
+        .filter { it.length >= 3 && it.all { ch -> ch in 'a'..'z' } }
+    if (tokens.isEmpty()) return false
+    return tokens.any { token -> emailLocals.any { local -> token in local } }
+}
+
 // Parse once per OCR change. Each section can also pick unrecognised text by hand.
 internal class ContactOptions(front: String, back: String) {
-    private data class Line(val text: String,val side: String,val methods: List<ContactMethod>)
-    private val lines = listOf("Back" to back,"Front" to front).flatMap { (source,text) ->
-        text.lineSequence().map(String::trim).filter(String::isNotEmpty).map {
-            Line(it,source,parseLine(it))
-        }
-    }.distinctBy { it.text }
-    val names = lines.map { contactDraft(it.text).name.ifEmpty { it.text } }.distinct()
-    val roles = lines.mapNotNull { line ->
-        val normalized = Normalizer.normalize(line.text, Normalizer.Form.NFKC).trim()
-        labeledRole.matchEntire(normalized)?.groupValues?.get(1)?.trim()?.takeIf(String::isNotEmpty)
-            ?: normalized.takeIf {
-                line.methods.isEmpty() &&
-                    it.length in 2..48 &&
-                    labeledName.matchEntire(it) == null &&
-                    labeledDepartment.matchEntire(it) == null &&
-                    labeledCompany.matchEntire(it) == null &&
-                    roleTitleKeyword.containsMatchIn(it)
+    private data class Line(val text: String, val side: String, val methods: List<ContactMethod>)
+    private val sideLines: List<Pair<String, List<Line>>>
+    private val lines: List<Line>
+
+    init {
+        val parsedSides = listOf("Back" to back, "Front" to front).map { (source, text) ->
+            val rawLines = text.lineSequence().map(String::trim).filter(String::isNotEmpty).toList()
+            val built = mutableListOf<Line>()
+            var i = 0
+            while (i < rawLines.size) {
+                val cur = rawLines[i]
+                val curMethods = parseLine(cur).toMutableList()
+                val addrIdx = curMethods.indexOfFirst { it.type == ContactType.ADDRESS }
+                if (addrIdx >= 0 && i + 1 < rawLines.size && looksLikeAddressContinuation(rawLines[i + 1])) {
+                    val nextRaw = cleanLine(rawLines[i + 1])
+                    val base = curMethods[addrIdx].value.trim()
+                    val joiner = if (base.any { it in '\u3400'..'\u9fff' || it in '\u3040'..'\u30ff' } &&
+                        nextRaw.any { it in '\u3400'..'\u9fff' || it in '\u3040'..'\u30ff' }
+                    ) "" else ", "
+                    curMethods[addrIdx] = curMethods[addrIdx].copy(value = "$base$joiner$nextRaw")
+                    built += Line(cur, source, curMethods)
+                    built += Line(rawLines[i + 1], source, emptyList())
+                    i += 2
+                    continue
+                }
+                built += Line(cur, source, curMethods)
+                i++
             }
-    }.distinct()
-    val departments = lines.mapNotNull { line ->
-        val normalized = Normalizer.normalize(line.text, Normalizer.Form.NFKC).trim()
-        labeledDepartment.matchEntire(normalized)?.groupValues?.get(1)?.trim()?.takeIf(String::isNotEmpty)
-    }.distinct()
-    val companies = lines.mapNotNull { line ->
-        val normalized = Normalizer.normalize(line.text, Normalizer.Form.NFKC)
-        labeledCompany.matchEntire(normalized)?.groupValues?.get(1)?.trim()
-    }.distinct()
+            source to built
+        }
+        sideLines = parsedSides
+        lines = parsedSides.flatMap { it.second }.distinctBy { it.text }
+    }
+
     val allLines: List<Pair<String, String>> = lines.map { it.side to it.text }
-    val suggestions = lines.flatMap { line -> line.methods.map { Suggestion(it,line.side) } }
+    val suggestions: List<Suggestion> = lines
+        .flatMap { line -> line.methods.map { Suggestion(it, line.side) } }
         .distinctBy { it.method.key }
+
+    val roles: List<String> = buildList {
+        for (line in lines) {
+            val normalized = cleanLine(line.text)
+            val labeled = labeledRole.matchEntire(normalized)?.groupValues?.get(1)?.trim()
+            if (!labeled.isNullOrEmpty()) {
+                add(labeled)
+                continue
+            }
+            if (line.methods.isNotEmpty()) continue
+            val segs = splitCompoundSegments(normalized)
+            if (segs.size > 1) {
+                for (seg in segs) {
+                    val segLabeled = labeledRole.matchEntire(seg)?.groupValues?.get(1)?.trim()
+                    when {
+                        !segLabeled.isNullOrEmpty() -> add(segLabeled)
+                        isUnlabeledRole(seg) -> add(seg)
+                    }
+                }
+            } else if (isUnlabeledRole(normalized)) {
+                add(normalized)
+            }
+        }
+    }.distinct()
+
+    val departments: List<String> = buildList {
+        for (line in lines) {
+            val normalized = cleanLine(line.text)
+            val labeled = labeledDepartment.matchEntire(normalized)?.groupValues?.get(1)?.trim()
+            if (!labeled.isNullOrEmpty()) {
+                add(labeled)
+                continue
+            }
+            if (line.methods.isNotEmpty()) continue
+            val segs = splitCompoundSegments(normalized)
+            if (segs.size > 1) {
+                for (seg in segs) {
+                    val segLabeled = labeledDepartment.matchEntire(seg)?.groupValues?.get(1)?.trim()
+                    when {
+                        !segLabeled.isNullOrEmpty() -> add(segLabeled)
+                        isUnlabeledDepartment(seg) -> add(seg)
+                    }
+                }
+            } else if (isUnlabeledDepartment(normalized)) {
+                add(normalized)
+            }
+        }
+    }.distinct()
+
+    val companies: List<String> = buildList {
+        for (line in lines) {
+            val normalized = cleanLine(line.text)
+            val labeled = labeledCompany.matchEntire(normalized)?.groupValues?.get(1)?.trim()
+            if (!labeled.isNullOrEmpty()) {
+                add(labeled)
+                continue
+            }
+            if (line.methods.isNotEmpty()) continue
+            if (isUnlabeledCompany(normalized)) add(normalized)
+        }
+    }.distinct()
+
+    val detectedNames: List<String> = buildList {
+        val personalEmailLocals = suggestions
+            .asSequence()
+            .filter { it.method.type == ContactType.EMAIL }
+            .map { normalize(it.method.value.substringBefore('@')) }
+            .filter { it.length >= 3 && it !in genericEmailLocals }
+            .toList()
+        val hasCardSignals = suggestions.isNotEmpty() || roles.isNotEmpty() || companies.isNotEmpty() || departments.isNotEmpty()
+
+        // 1. Explicitly labeled sender/contact name
+        for (line in lines) {
+            extractLabeledName(cleanLine(line.text))?.let(::add)
+        }
+        // 2. Bilingual name (CJK + Latin in either order)
+        for (line in lines) {
+            if (line.methods.isNotEmpty()) continue
+            val clean = cleanLine(line.text)
+            val isBilingual = bilingualNameCjkFirst.matches(clean) || bilingualNameLatinFirst.matches(clean)
+            if (isBilingual && (matchesPersonalEmail(clean, personalEmailLocals) || hasCardSignals)) {
+                canonicalPlausiblePersonName(clean)?.let(::add)
+            }
+        }
+        // 3. Inline "Name | Role" or "Name · Role" pairs on the same line
+        for (line in lines) {
+            if (line.methods.isNotEmpty()) continue
+            val segs = splitCompoundSegments(cleanLine(line.text))
+            if (segs.size in 2..3 && segs.any { isUnlabeledRole(it) || labeledRole.matches(it) }) {
+                for (seg in segs) {
+                    if (isUnlabeledRole(seg) || labeledRole.matches(seg) || isUnlabeledDepartment(seg)) continue
+                    canonicalPlausiblePersonName(seg)?.let(::add)
+                }
+            }
+        }
+        // 4. Unlabeled personal name corroborated by personal email local-part
+        if (personalEmailLocals.isNotEmpty()) {
+            for (line in lines) {
+                if (line.methods.isNotEmpty()) continue
+                val candidate = canonicalPlausiblePersonName(line.text) ?: continue
+                if (matchesPersonalEmail(candidate, personalEmailLocals)) add(candidate)
+            }
+        }
+        // 5. Unlabeled personal name immediately adjacent to a Role/Department line on a contact card
+        if (hasCardSignals) {
+            for ((_, sLines) in sideLines) {
+                for (idx in sLines.indices) {
+                    val item = sLines[idx]
+                    if (item.methods.isNotEmpty()) continue
+                    val candidate = canonicalPlausiblePersonName(item.text) ?: continue
+                    val nearRoleOrDept = listOfNotNull(sLines.getOrNull(idx - 1), sLines.getOrNull(idx + 1))
+                        .any { neighbor ->
+                            val nc = cleanLine(neighbor.text)
+                            neighbor.methods.isEmpty() && (
+                                isUnlabeledRole(nc) || labeledRole.matches(nc) ||
+                                    isUnlabeledDepartment(nc) || labeledDepartment.matches(nc) ||
+                                    splitCompoundSegments(nc).any(::isUnlabeledRole)
+                                )
+                        }
+                    if (nearRoleOrDept) add(candidate)
+                }
+            }
+        }
+    }.distinctBy(::normalize)
+
+    val detectedName: String get() = detectedNames.firstOrNull().orEmpty()
+    val names: List<String> = lines.map { contactDraft(it.text).name.ifEmpty { it.text } }.distinct()
 
     fun suggested(type: ContactType) = suggestions.filter { it.method.type == type }
     fun otherLines(type: ContactType): List<Suggestion> {
         val keys = suggested(type).map { it.method.key }.toSet()
         return lines.filter { line -> line.methods.none { it.type == type } }
-            .map { Suggestion(ContactMethod(type,it.text),it.side) }
+            .map { Suggestion(ContactMethod(type, it.text), it.side) }
             .filter { it.method.key !in keys }.distinctBy { it.method.key }
     }
 }
@@ -445,33 +1002,35 @@ fun contactDraft(vararg sides: String): ContactDraft {
     val possibleNames = mutableListOf<String>()
     var name = ""
     for (side in sides) for (raw in side.lineSequence()) {
-        val line = Normalizer.normalize(raw,Normalizer.Form.NFKC).trim().trim('•','·','|').trim()
+        val line = cleanLine(raw)
+        if (line.isEmpty()) continue
         if (name.isEmpty()) {
-            val candidate = labeledName.matchEntire(line)?.groupValues?.get(1)?.trim()
-            if (candidate != null && candidate.any(Char::isLetter) &&
-                candidate.all { it.isLetter() || it in " .-'·" }) name = candidate
+            extractLabeledName(line)?.let { name = it }
         }
-        bilingualName.matchEntire(line)?.let { possibleNames += line }
-        val fixed = line.replace(fixAt, "@")
-            .replace(fixDot, ".")
-            .replace(fixScheme, "$1://")
-        fields += email.findAll(fixed).map { it.value.trimStart('.') }
-        val withoutEmails = email.replace(fixed,"|")
-        fields += web.findAll(withoutEmails).map { it.value.trimEnd('.') }
-        val remaining = web.replace(withoutEmails, "|")
-        if (remaining.contains(ignoredNumberPrefix)) continue
-        phone.findAll(remaining).forEach {
-            val value = it.value
-            if (!date.matches(value) && value.filter(Char::isDigit).toSet().size >= 3) fields.add(value)
+        if (bilingualNameCjkFirst.matches(line) || bilingualNameLatinFirst.matches(line) || latinPersonalName.matches(line)) {
+            canonicalPlausiblePersonName(line)?.let { possibleNames += it }
+        }
+        for (segment in splitCompoundSegments(line)) {
+            val fixed = fixOcrTokens(segment)
+            fields += email.findAll(fixed).map { it.value.trimStart('.').replace(trailingUrlPunct, "") }
+            val withoutEmails = email.replace(fixed, "|")
+            fields += web.findAll(withoutEmails).map { it.value.replace(trailingUrlPunct, "") }
+            val remaining = web.replace(withoutEmails, "|")
+            if (ignoredNumberPrefix.containsMatchIn(remaining)) continue
+            val withoutPostcodes = jpPostcode.replace(remaining, " ")
+            phone.findAll(withoutPostcodes).forEach {
+                val value = it.value
+                if (!date.matches(value) && value.filter(Char::isDigit).toSet().size >= 3) fields.add(value)
+            }
         }
     }
-    // An unlabeled bilingual heading needs corroboration from a personal email.
+    // An unlabeled heading needs corroboration from a personal email.
     if (name.isEmpty()) {
-        val locals = fields.filter { '@' in it }.map { normalize(it.substringBefore('@')) }
-        name = possibleNames.firstOrNull { line ->
-            line.split(' ').drop(1).filter { it.length >= 3 }.any { token ->
-                locals.any { normalize(token) in it }
-            }
+        val locals = fields.filter { '@' in it }
+            .map { normalize(it.substringBefore('@')) }
+            .filter { it.length >= 3 && it !in genericEmailLocals }
+        name = possibleNames.firstOrNull { candidate ->
+            matchesPersonalEmail(candidate, locals)
         }.orEmpty()
     }
     return ContactDraft(name, fields.distinctBy(::contactKey).take(8))

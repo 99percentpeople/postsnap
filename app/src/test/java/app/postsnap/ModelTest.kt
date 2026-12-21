@@ -870,4 +870,199 @@ class ModelTest {
         assertNull(odd2.matchedPreset)
         assertEquals(2.35, odd2.ratio, 1e-6)
     }
+
+    @Test fun selectBestLibraryMatchMatchesBackSideAndDeduplicatesSameCard() {
+        val backText = "Ocean Mail\nNina Park\nnina@example.org"
+        val card1 = Card(
+            id = 1L,
+            created = 1L,
+            front = Side("f1.jpg", raw = "Kyoto Temple Autumn", state = "ready"),
+            back = Side("b1.jpg", raw = backText, state = "ready"),
+            signature = sig,
+            backSignature = sig
+        )
+        val card2 = Card(
+            id = 2L,
+            created = 2L,
+            front = Side("f2.jpg", raw = "Different Card\nother@example.org", state = "ready"),
+            back = Side("b2.jpg", raw = "Other back notes", state = "ready"),
+            signature = sig,
+            backSignature = sig
+        )
+
+        // Matches card1's back side cleanly and marks isBack = true
+        val matchedBack = selectBestLibraryMatch(
+            liveRaw = backText,
+            candidates = listOf(
+                MatchCandidate(card1, isBack = false, side = card1.front, visual = 0.72f),
+                MatchCandidate(card1, isBack = true, side = requireNotNull(card1.back), visual = 0.91f),
+                MatchCandidate(card2, isBack = true, side = requireNotNull(card2.back), visual = 0.85f)
+            )
+        )
+        assertEquals(LibraryMatch(card1, isBack = true), matchedBack)
+
+        // Same card matching on both front and back collapses to its stronger side instead of failing as ambiguous
+        val symmetric = card1.copy(front = Side("f1.jpg", raw = backText, state = "ready"))
+        val collapsed = selectBestLibraryMatch(
+            liveRaw = backText,
+            candidates = listOf(
+                MatchCandidate(symmetric, isBack = false, side = symmetric.front, visual = 0.86f),
+                MatchCandidate(symmetric, isBack = true, side = requireNotNull(symmetric.back), visual = 0.88f)
+            )
+        )
+        assertEquals(LibraryMatch(symmetric, isBack = true), collapsed)
+
+        // Two distinct cards with nearly identical back scores still return null (ambiguous)
+        val twin = card1.copy(id = 3L)
+        val ambiguous = selectBestLibraryMatch(
+            liveRaw = backText,
+            candidates = listOf(
+                MatchCandidate(card1, isBack = true, side = requireNotNull(card1.back), visual = 0.90f),
+                MatchCandidate(twin, isBack = true, side = requireNotNull(twin.back), visual = 0.89f)
+            )
+        )
+        assertNull(ambiguous)
+    }
+
+    @Test fun autoRecognitionExtractsUnlabeledBusinessCardAndPostcardDetails() {
+        // 1. Typical unlabeled Chinese business card with spaced name, inline role/dept, company, multi-line address, space socials & fax
+        val cnCard = ContactOptions(
+            front = """
+                星辰科技有限公司
+                林 小 明
+                视觉设计部 · 高级设计师
+                微信 lin_design  手机：(+86) 138 0013 8000
+                Tel: 010-88888888 | Fax: 010-88889999
+                QQ 123456789
+                北京市朝阳区建国路88号
+                SOHO现代城A座1201室
+            """.trimIndent(),
+            back = ""
+        )
+        assertEquals("林小明", cnCard.detectedName)
+        assertEquals(listOf("高级设计师"), cnCard.roles)
+        assertEquals(listOf("视觉设计部"), cnCard.departments)
+        assertEquals(listOf("星辰科技有限公司"), cnCard.companies)
+        assertTrue(cnCard.suggested(ContactType.WECHAT).any { it.method.value == "lin_design" })
+        assertTrue(cnCard.suggestions.any { it.method.platform == "QQ" && it.method.value == "123456789" })
+        val cnPhones = cleanMethods(cnCard.suggested(ContactType.PHONE).map { it.method }).map { it.value }
+        assertTrue("Expected mobile in $cnPhones", "+86 138 0013 8000" in cnPhones)
+        assertTrue("Expected landline in $cnPhones", "010 8888 8888" in cnPhones)
+        // Fax and QQ must NEVER leak into Phone
+        assertFalse("Fax leaked into phones: $cnPhones", cnPhones.any { "9999" in it })
+        assertFalse("QQ leaked into phones: $cnPhones", cnPhones.any { "123456789" in it })
+        assertEquals(
+            listOf("北京市朝阳区建国路88号SOHO现代城A座1201室"),
+            cnCard.suggested(ContactType.ADDRESS).map { it.method.value }
+        )
+
+        // 2. Typical English studio postcard with inline Name · Role, unlabeled company, social URLs, multi-line US address
+        val enCard = ContactOptions(
+            front = """
+                Nori Print Studio
+                Alice Chen · Creative Director
+                alice.chen@nori.art
+                https://instagram.com/nori.art
+                https://github.com/alicechen
+                WhatsApp +852 9999 7654
+                123 Market St, Suite 400
+                San Francisco, CA 94105
+            """.trimIndent(),
+            back = ""
+        )
+        assertEquals("Alice Chen", enCard.detectedName)
+        assertEquals(listOf("Creative Director"), enCard.roles)
+        assertEquals(listOf("Nori Print Studio"), enCard.companies)
+        assertTrue(enCard.suggestions.any { it.method.platform == "Instagram" && it.method.value == "@nori.art" })
+        assertTrue(enCard.suggestions.any { it.method.platform == "GitHub" && it.method.value == "alicechen" })
+        assertTrue(enCard.suggestions.any { it.method.platform == "WhatsApp" && it.method.value == "+852 9999 7654" })
+        assertEquals(
+            listOf("123 Market St, Suite 400, San Francisco, CA 94105"),
+            enCard.suggested(ContactType.ADDRESS).map { it.method.value }
+        )
+
+        // 3. Japanese card with 〒 postcode (must NOT become a phone number!) and 株式会社 company
+        val jpCard = ContactOptions(
+            front = """
+                株式会社カモプレス
+                〒150-0001 東京都渋谷区神宮前1-2-3
+                hello@kamopress.jp
+            """.trimIndent(),
+            back = ""
+        )
+        assertEquals(listOf("株式会社カモプレス"), jpCard.companies)
+        assertTrue(jpCard.suggested(ContactType.PHONE).isEmpty())
+        assertEquals(
+            listOf("〒150-0001 東京都渋谷区神宮前1-2-3"),
+            jpCard.suggested(ContactType.ADDRESS).map { it.method.value }
+        )
+    }
+
+    @Test fun scriptBonusPreventsKatakanaLookalikesFromBeatingChineseAndOrderHandlesBanner() {
+        // Single katakana lookalike 'ロ' misread in Hanzi text must not grant Japanese bonus over Chinese
+        assertEquals(0f, scriptNativeBonus(2, "北京市入ロ"), 1e-4f)
+        assertTrue(scriptNativeBonus(1, "北京市入口") > scriptNativeBonus(2, "北京市入ロ"))
+        // Genuine Japanese hiragana or clear katakana still wins
+        assertTrue(scriptNativeBonus(2, "こんにちは") > scriptNativeBonus(1, "你好世界"))
+        assertTrue(scriptNativeBonus(2, "デザインスタジオ") > scriptNativeBonus(1, "设计工作室"))
+
+        // Two-column layout with a full-width header banner keeps header first, then left column, then right column
+        val bannerTwoCol = listOf(
+            TextBox("POSTCARD HEADER BANNER", left = 80, top = 20, right = 920, bottom = 70),
+            TextBox("Right 1", left = 600, top = 140, right = 920, bottom = 180),
+            TextBox("Left 1", left = 60, top = 140, right = 400, bottom = 180),
+            TextBox("Right 2", left = 600, top = 220, right = 920, bottom = 260),
+            TextBox("Left 2", left = 60, top = 220, right = 400, bottom = 260)
+        )
+        assertEquals(
+            listOf("POSTCARD HEADER BANNER", "Left 1", "Left 2", "Right 1", "Right 2"),
+            orderTextBoxes(bannerTwoCol, pageWidth = 1000).map { it.text }
+        )
+    }
+
+    @Test fun forcedAspectRatioWithPreserveOrientationRescuesSquashedCards() {
+        // Suppose a portrait postcard was squashed into a slightly wide saved image (1050x1000, ratio 1.05).
+        val squashedWideQuad = fullFrameQuad
+        val defaultSize = CardGeometry.size(
+            squashedWideQuad, width = 1050, height = 1000, limit = 1480,
+            optics = null, forcedRatio = 100.0 / 148.0, preserveForcedOrientation = false
+        )
+        // Without preserveForcedOrientation, legacy behavior follows the image's wide fallback (>= 1.0).
+        assertTrue("Default preserves source orientation", defaultSize.first > defaultSize.second)
+
+        val rescuedPortrait = CardGeometry.size(
+            squashedWideQuad, width = 1050, height = 1000, limit = 1480,
+            optics = null, forcedRatio = 100.0 / 148.0, preserveForcedOrientation = true
+        )
+        assertTrue("Portrait rescue must yield height > width: $rescuedPortrait", rescuedPortrait.second > rescuedPortrait.first)
+        assertEquals(100.0 / 148.0, rescuedPortrait.first.toDouble() / rescuedPortrait.second.toDouble(), 0.01)
+
+        // Conversely, a landscape postcard squashed tall (950x1000) can be rescued to 148x100 landscape.
+        val rescuedLandscape = CardGeometry.size(
+            squashedWideQuad, width = 950, height = 1000, limit = 1480,
+            optics = null, forcedRatio = 148.0 / 100.0, preserveForcedOrientation = true
+        )
+        assertTrue("Landscape rescue must yield width > height: $rescuedLandscape", rescuedLandscape.first > rescuedLandscape.second)
+        assertEquals(148.0 / 100.0, rescuedLandscape.first.toDouble() / rescuedLandscape.second.toDouble(), 0.01)
+
+        // Full-frame quad helper recognizes exact and near-exact full-frame quads, rejects trimmed quads.
+        assertTrue(isFullFrameQuad(fullFrameQuad))
+        assertTrue(isFullFrameQuad(Quad(listOf(PointF(0.001f, 0.002f), PointF(0.999f, 0.001f), PointF(0.998f, 0.999f), PointF(0.002f, 0.998f)))))
+        assertFalse(isFullFrameQuad(Quad(listOf(PointF(0.05f, 0f), PointF(1f, 0f), PointF(1f, 1f), PointF(0f, 1f)))))
+
+        // Preview pan clamping returns Zero at 1x and bounds pan cleanly to zoomed overflow.
+        val zeroPan = clampPreviewPan(
+            pan = androidx.compose.ui.geometry.Offset(120f, -80f),
+            zoom = 1f, fitWidth = 900f, fitHeight = 600f, viewportWidth = 1000f, viewportHeight = 1400f
+        )
+        assertEquals(0f, zeroPan.x, 1e-3f)
+        assertEquals(0f, zeroPan.y, 1e-3f)
+        val clampedPan = clampPreviewPan(
+            pan = androidx.compose.ui.geometry.Offset(900f, -900f),
+            zoom = 2f, fitWidth = 900f, fitHeight = 600f, viewportWidth = 1000f, viewportHeight = 1400f
+        )
+        // Horizontally: 900*2 = 1800 > 1000 => maxX = 400. Vertically: 600*2 = 1200 < 1400 => maxY = 0.
+        assertEquals(400f, clampedPan.x, 1e-3f)
+        assertEquals(0f, clampedPan.y, 1e-3f)
+    }
 }

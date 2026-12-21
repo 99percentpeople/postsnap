@@ -479,11 +479,14 @@ class FlowTest {
                 rule.onNodeWithText("Retake back").performClick()
                 rule.onNodeWithText("Tap the new back").assertExists()
                 rule.onRoot().performTouchInput { click(percentOffset(.5f,.4f)) }
-                rule.onNodeWithText("Current").assertExists()
-                rule.onNodeWithText("New").assertExists()
+                rule.waitUntil(5000) {
+                    rule.onAllNodesWithText("Replace back").fetchSemanticsNodes().isNotEmpty()
+                }
+                rule.onNodeWithText("Corners").assertExists()
+                rule.onNodeWithText("Preview").assertExists()
             }
             retake()
-            rule.onNodeWithText("Try again").performClick()
+            rule.onNodeWithContentDescription("Cancel crop").performClick()
             rule.onNodeWithText("Cancel").performClick()
             assertEquals(original.back,shelf.cards.value.single().back)
             retake()

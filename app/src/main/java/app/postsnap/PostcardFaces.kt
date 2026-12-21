@@ -320,7 +320,7 @@ internal fun PostcardFaces(
 internal fun PostcardEditSheet(
     card: Card,
     album: Album,
-    activeBack: Boolean = false,
+    onEditPhoto: (Boolean) -> Unit,
     onEditTitle: (() -> Unit)? = null,
     onScanBack: () -> Unit,
     onRetake: (Boolean) -> Unit,
@@ -330,33 +330,8 @@ internal fun PostcardEditSheet(
     val haptic = LocalHapticFeedback.current
     val scope = rememberCoroutineScope()
     val latestCard by rememberUpdatedState(card)
-    val latestActiveBack by rememberUpdatedState(activeBack && card.back != null)
     var busy by remember { mutableStateOf(false) }
     var confirmDelete by remember { mutableStateOf(false) }
-    val rotateIconAngle = remember { Animatable(0f) }
-
-    fun triggerRotate() {
-        if (busy) return
-        haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
-        scope.launch {
-            rotateIconAngle.animateTo(
-                rotateIconAngle.value + 90f,
-                spring(dampingRatio = 0.72f, stiffness = 360f)
-            )
-        }
-        busy = true
-        val targetCard = latestCard
-        val targetBack = latestActiveBack
-        scope.launch {
-            try {
-                album.rotate(targetCard, targetBack, 1)
-            } catch (_: Exception) {
-                album.message("Couldn't rotate photo. Please try again.")
-            } finally {
-                busy = false
-            }
-        }
-    }
 
     if (confirmDelete) {
         AlertDialog(
@@ -436,14 +411,24 @@ internal fun PostcardEditSheet(
             }
 
             CardActionGroup {
-                CardAction(
-                    "Rotate 90°",
-                    icon = {
-                        RotateRightIcon(Modifier.size(19.dp).graphicsLayer { rotationZ = rotateIconAngle.value })
-                    },
-                    enabled = !busy
-                ) {
-                    triggerRotate()
+                if (card.back != null) {
+                    CardSplitActionRow(
+                        leftLabel = "Edit front",
+                        leftIcon = { CropEditIcon(Modifier.size(18.dp)) },
+                        onLeft = { onDismiss(); onEditPhoto(false) },
+                        rightLabel = "Edit back",
+                        rightIcon = { CropEditIcon(Modifier.size(18.dp)) },
+                        onRight = { onDismiss(); onEditPhoto(true) },
+                        enabled = !busy
+                    )
+                } else {
+                    CardAction(
+                        "Edit photo",
+                        icon = { CropEditIcon(Modifier.size(19.dp)) },
+                        enabled = !busy
+                    ) {
+                        onDismiss(); onEditPhoto(false)
+                    }
                 }
                 HorizontalDivider(
                     Modifier.padding(horizontal = 14.dp),
