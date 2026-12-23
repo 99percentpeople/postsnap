@@ -230,6 +230,8 @@ class Album(application: Application, val shelf: Shelf) : AndroidViewModel(appli
         catch (e: CancellationException) { throw e }
         catch (_: Exception) { message("Couldn't save. Please try again.") }
     }
+    fun <T> launchAsync(block: suspend CoroutineScope.() -> T): Deferred<T> =
+        viewModelScope.async(block = block)
     fun open(id: Long, back: Boolean = false) {
         selected = id
         showBack = back

@@ -33,26 +33,32 @@ private val leadingDecorations = Regex("""^[\s•·▪▫▸►▶◆◇★☆�
 private val trailingUrlPunct = Regex("""[.,;:!?)\]}>。，；：）】]+$""")
 
 private val labeledFieldColon = Regex(
-    """(?i)^(wechat|weixin|wx|vx|v信|微信号|微信號|微信|微訊|address|addr\.?|add\.?|location|office|venue|地址|办公地址|辦公地址|公司地址|联系地址|聯繫地址|通讯地址|通訊地址|邮寄地址|郵寄地址|住所|所在地|주소|web(?:site)?|url|site|homepage|w|网站|網站|网址|網址|官网|官網|主页|主頁)\s*[:：]\s*(.+)$"""
+    """(?i)^(wechat(?:\s*id)?|weixin|wx|vx|v信|微信号|微信號|微信id|微信|微訊|address|addr\.?|add\.?|location|office|venue|地址|办公地址|辦公地址|公司地址|联系地址|聯繫地址|通讯地址|通訊地址|邮寄地址|郵寄地址|住所|所在地|주소|web(?:site)?|url|site|homepage|w|网站|網站|网址|網址|官方网址|官方網站|官网|官網|主页|主頁)\s*[:：]\s*(.+)$"""
+)
+private val labeledFieldDot = Regex(
+    """(?i)^(a|w|wx|vx|addr|add|web)\.\s+(.+)$"""
 )
 private val labeledFieldSpace = Regex(
-    """(?i)^(wechat|weixin|wx|vx|v信|微信号|微信號|微信|微訊|address|addr\.?|add\.?|地址|办公地址|辦公地址|公司地址|联系地址|聯繫地址|通讯地址|通訊地址|邮寄地址|郵寄地址|住所|所在地|주소|website|网址|網址|网站|網站|官网|官網)\s+(.+)$"""
+    """(?i)^(wechat(?:\s*id)?|weixin|wx|vx|v信|微信号|微信號|微信id|微信|微訊|address|addr\.?|add\.?|地址|办公地址|辦公地址|公司地址|联系地址|聯繫地址|通讯地址|通訊地址|邮寄地址|郵寄地址|住所|所在地|주소|website|网址|網址|官方网址|官方網站|网站|網站|官网|官網)\s+(.+)$"""
 )
 private val labeledSocialColon = Regex(
-    """(?i)^(instagram|ig|ins|twitter|x|youtube|yt|telegram|tg|whatsapp|wa|line|linkedin|领英|領英|github|threads|xiaohongshu|xhs|red|小红书|小紅書|bilibili|b站|哔哩哔哩|嗶哩嗶哩|douyin|抖音|tiktok|weibo|微博|facebook|fb|bluesky|bsky|behance|dribbble|qq)\s*[:：]\s*(.+)$"""
+    """(?i)^(instagram|ig|ins|twitter|x|youtube|yt|telegram|tg|whatsapp|wa|line|linkedin|领英|領英|github|threads|xiaohongshu|xhs|red|小红书号|小紅書號|小红书|小紅書|bilibili|b站uid|b站|哔哩哔哩|嗶哩嗶哩|douyin|抖音号|抖音號|抖音|tiktok|weibo|微博|facebook|fb|bluesky|bsky|behance|dribbble|qq)\s*[:：]\s*(.+)$"""
 )
 private val labeledSocialSpace = Regex(
-    """(?i)^(instagram|ig|ins|twitter|youtube|yt|telegram|tg|whatsapp|wa|linkedin|领英|領英|github|threads|xiaohongshu|xhs|小红书|小紅書|bilibili|b站|哔哩哔哩|嗶哩嗶哩|douyin|抖音|tiktok|weibo|微博|behance|dribbble|qq)\s+(.+)$"""
+    """(?i)^(instagram|ig\.?|ins\.?|twitter|youtube|yt|telegram|tg|whatsapp|wa|linkedin|领英|領英|github|threads|xiaohongshu|xhs|小红书号|小紅書號|小红书|小紅書|bilibili|b站uid|b站|哔哩哔哩|嗶哩嗶哩|douyin|抖音号|抖音號|抖音|tiktok|weibo|微博|behance|dribbble|qq)\s+(.+)$"""
 )
 private val labeledPhonePrefix = Regex(
-    """(?i)^(?:t|m|p|tel\.?|phone|mob(?:ile)?|cell|mp|电话|電話|手机|手機|座机|座機|直线|直線|热线|熱線|联系|聯絡)(?:\s*[:：]\s*|\s+)(.+)$"""
+    """(?i)^(?:t\.?|m\.?|p\.?|tel\.?|phone|mob(?:ile)?|cell|mp|电话|電話|手机|手機|座机|座機|移动电话|移動電話|联系电话|聯繫電話|直线|直線|热线|熱線|联系|聯絡)(?:\s*[:：]\s*|\s+)(.+)$"""
 )
 private val labeledEmailPrefix = Regex(
-    """(?i)^(?:e|email|e-mail|mail|邮箱|郵箱|电邮|電郵)(?:\s*[:：]\s*|\s+)(.+)$"""
+    """(?i)^(?:e\.?|email|e-mail|mail|邮箱|郵箱|企业邮箱|企業郵箱|工作邮箱|工作郵箱|电邮|電郵)(?:\s*[:：]\s*|\s+)(.+)$"""
 )
+private val unicodeDashes = Regex("""[‐‑–—−]""")
 
 private val phone = Regex("""(?<!\d)(?:\+?\(?|\(\+)\d(?:[ \u00a0().-]*\d){6,14}(?![ ().-]*\d)""")
-private val date = Regex("""(?:\d{4}[-./ ]\d{1,2}[-./ ]\d{1,2}|\d{1,2}[-./ ]\d{1,2}[-./ ]\d{4})""")
+private val date = Regex("""(?:\d{4}[-./ ]\d{1,2}[-./ ]\d{1,2}(?:\s+\d{1,2}:\d{2}(?::\d{2})?)?|\d{1,2}[-./ ]\d{1,2}[-./ ]\d{4})""")
+private val isbnDigits = Regex("""^97[89]\d{10}$""")
+private val dimensionOrPrice = Regex("""(?i)(?:[¥$€£]\s*\d|\b(?:rmb|cny|usd|eur|gbp|hkd|jpy)\s*\d|\d+\s*[×xX]\s*\d+)""")
 private val jpPostcode = Regex("""〒\s*\d{3}-?\d{4}""")
 
 private val recipientLine = Regex("""(?i)^(?:to|recipient|attn\.?|收件人|收信人|宛名|받는\s*사람)\s*[:：\s]""")
@@ -63,13 +69,13 @@ private val labeledNameSpace = Regex(
     """(?i)^(?:name|sender|姓名|寄件人|寄信人|联系人|聯絡人|差出人|氏名|お名前|이름|성명)\s+(.{2,48})$"""
 )
 private val labeledRole = Regex(
-    """(?i)^(?:(?:role|position|job(?:\s*title)?|title)\s*[:：]\s*|(?:职位|職位|职务|職務|职称|職稱|头衔|頭銜|役職|직책|직함)(?:\s*[:：]\s*|\s+))(.{2,56})$"""
+    """(?i)^(?:(?:role|position|job(?:\s*title)?|title)\s*[:：]\s*|(?:职位|職位|职务|職務|职称|職稱|岗位|崗位|头衔|頭銜|役職|직책|직함)(?:\s*[:：]\s*|\s+))(.{2,56})$"""
 )
 private val labeledDepartment = Regex(
-    """(?i)^(?:(?:dept\.?|department|division|team)\s*[:：]\s*|(?:部门|部門|事业部|事業部|科室|部署|부서)(?:\s*[:：]\s*|\s+))(.{2,56})$"""
+    """(?i)^(?:(?:dept\.?|department|division|team)\s*[:：]\s*|(?:部门|部門|所在部门|所在部門|事业部|事業部|科室|部署|부서)(?:\s*[:：]\s*|\s+))(.{2,56})$"""
 )
 private val labeledCompany = Regex(
-    """(?i)^(?:company|org(?:anization)?|firm|studio|shop|gallery|museum|brand|agency|公司|机构|機構|单位|單位|工作室|企业|企業|品牌|社名|会社名|회사)\s*[:：]\s*(.{2,64})$"""
+    """(?i)^(?:company|org(?:anization)?|firm|studio|shop|gallery|museum|brand|agency|公司|公司名称|公司名稱|机构|機構|单位|單位|工作室|企业|企業|品牌|社名|会社名|회사)\s*[:：]\s*(.{2,64})$"""
 )
 
 private val roleTitleKeyword = Regex(
@@ -146,17 +152,25 @@ private val nonNamePhrasesCjk = setOf(
     "工作室", "有限公司", "有限责任公司", "股份有限公司", "研究院", "博物馆", "美术馆", "出版社"
 )
 
-private val fixAt = Regex("""\s*@\s*""")
+private val fixAt = Regex("""\s*(?:@|©|\(a\)|\(at\))\s*""", RegexOption.IGNORE_CASE)
 private val fixDot = Regex("""\s*\.\s*(?=[A-Za-z])""")
-private val fixScheme = Regex("""(?i)(https?)\s*:\s*/\s*/\s*""")
+private val fixEmailComma = Regex("""(@[A-Za-z0-9-]+),([A-Za-z0-9]{2,12}\b)""")
+private val fixTldZero = Regex("""(?i)(@[A-Za-z0-9.-]+)\.(c0m|0rg|c0)\b""")
+private val fixScheme = Regex("""(?i)(https?)\s*[:;]\s*/\s*/\s*""")
+private val fixWwwComma = Regex("""(?i)\bwww\s*,\s*""")
 private val ignoredNumberPrefix = Regex(
-    """(?i)^\s*(?:f|fax|传真|傳真|tax\s*id|税号|稅號|invoice|order|tracking|zip|postal|postcode|邮编|郵編|邮政编码|郵政編碼|日期|编号|編號|qq)\s*(?:[:：.]|\s+(?=\d))"""
+    """(?i)^\s*(?:f|fax|传真|傳真|isbn|issn|icp|tax\s*id|税号|稅號|统一社会信用代码|invoice|order|tracking|zip|postal|postcode|邮编|郵編|邮政编码|郵政編碼|日期|编号|編號|no\.|id|sn|ref|code|尺寸|size|qq)\s*(?:[:：.]|\s+(?=\d))"""
 )
 private val segmentSplit = Regex("""(?:\s*[/|·•、;；,，]\s*|\s{2,})""")
 private val compoundSplit = Regex("""(?:\s+/\s+|\s*[|·•;；—]\s*|\s{2,})""")
 private val inlineNextContactLabel = Regex(
-    """(?i)\s+(?=(?:tel\.?|phone|mob(?:ile)?|cell|fax|e-?mail|web(?:site)?|url|wechat|weixin|wx|vx|whatsapp|wa|instagram|ig|ins|telegram|tg|youtube|yt|line|linkedin|github|threads|xiaohongshu|xhs|bilibili|b站|douyin|qq|电话|電話|手机|手機|传真|傳真|邮箱|郵箱|网址|網址|微信|微信号|微信號|小红书|小紅書|抖音|地址)\s*[:：])"""
+    """(?i)\s+(?=(?:t\.|m\.|e\.|w\.|a\.|tel\.?|phone|mob(?:ile)?|cell|fax|e-?mail|web(?:site)?|url|wechat(?:\s*id)?|weixin|wx|vx|whatsapp|wa|instagram|ig|ins|telegram|tg|youtube|yt|line|linkedin|github|threads|xiaohongshu|xhs|bilibili|b站|douyin|qq|电话|電話|手机|手機|传真|傳真|邮箱|郵箱|网址|網址|微信|微信号|微信號|小红书号|小红书|小紅書|抖音号|抖音|地址)\s*(?:[:：]|\s))"""
 )
+private val proseSentenceHints = Regex(
+    """(?i)(?:\b(?:visit|welcome|please|thank(?:s|\s+you)?|dear|enjoy|written\s+by|meet\s+our|open\s+daily|free\s+admission|every\s+(?:day|week|weekend|month)|today|tomorrow|we\s+are|you\s+can|follow\s+us|scan\s+to)\b|欢迎光临|歡迎光臨|欢迎参观|歡迎參觀|感谢|感謝|谢谢|謝謝|祝您|请扫码|請掃碼|扫码关注|掃碼關注|长按识别|長按識別|关注我们|關注我們|开放时间|開放時間|免费参观|免費參觀|活动时间|活動時間|敬上|此致)"""
+)
+private val legalSuffixEnd = Regex("""(?i)\b(?:inc|ltd|llc|llp|corp|co|st|rd|ave|dr|blvd|ste|rm|fl|no)\.$""")
+private val phoneConfusableInDigits = Regex("""(?<=[\d\s().+-])[OoIl|](?=[\d\s().+-]*\d)|(?<=\d)[OoIl|](?=[\d\s().+-])""")
 
 private fun cleanLine(raw: String): String =
     Normalizer.normalize(raw, Normalizer.Form.NFKC)
@@ -164,10 +178,64 @@ private fun cleanLine(raw: String): String =
         .replace(leadingDecorations, "")
         .trim()
 
+private fun normalizePhoneDashes(text: String): String = text.replace(unicodeDashes, "-")
+
+// Repair common OCR digit confusables (O->0, l/I/|->1) strictly inside phone-like digit clusters.
+internal fun repairPhoneOcr(raw: String): String {
+    val dashed = normalizePhoneDashes(raw)
+    val digits = dashed.count(Char::isDigit)
+    val letters = dashed.count(Char::isLetter)
+    if (digits < 5 || letters > 3) return dashed
+    return phoneConfusableInDigits.replace(dashed) { m ->
+        when (m.value[0]) {
+            'O', 'o' -> "0"
+            'I', 'l', '|' -> "1"
+            else -> m.value
+        }
+    }
+}
+
+private fun isPlausiblePhoneNumber(raw: String): Boolean {
+    val clean = normalizePhoneDashes(raw).trim()
+    if (date.containsMatchIn(clean) || jpPostcode.containsMatchIn(clean)) return false
+    if (dimensionOrPrice.containsMatchIn(clean)) return false
+    val digits = clean.filter(Char::isDigit)
+    if (digits.length !in 7..15) return false
+    if (digits.toSet().size < 3) return false
+    if (isbnDigits.matches(digits)) return false
+    if (digits.length == 8 && (digits.startsWith("19") || digits.startsWith("20"))) {
+        val month = digits.substring(4, 6).toIntOrNull() ?: 0
+        val day = digits.substring(6, 8).toIntOrNull() ?: 0
+        if (month in 1..12 && day in 1..31 && !clean.startsWith("+")) return false
+    }
+    return true
+}
+
+private fun looksLikeProseSentence(seg: String): Boolean {
+    val t = seg.trim()
+    if (t.isEmpty()) return false
+    if (proseSentenceHints.containsMatchIn(t)) return true
+    val last = t.last()
+    if (last in "!！?？。；;") return true
+    if (last == '.' && !legalSuffixEnd.containsMatchIn(t) && t.count { it == ' ' } >= 3) return true
+    return false
+}
+
 private fun fixOcrTokens(line: String): String = line
     .replace(fixAt, "@")
+    .replace(fixEmailComma, "$1.$2")
+    .replace(fixTldZero) { m ->
+        val tld = when (m.groupValues[2].lowercase(Locale.ROOT)) {
+            "c0m" -> "com"
+            "0rg" -> "org"
+            "c0" -> "co"
+            else -> m.groupValues[2]
+        }
+        "${m.groupValues[1]}.$tld"
+    }
     .replace(fixDot, ".")
     .replace(fixScheme, "$1://")
+    .replace(fixWwwComma, "www.")
 
 private fun isBareDomain(value: String): Boolean {
     val clean = value.trim().replace(trailingUrlPunct, "")
@@ -179,7 +247,7 @@ private fun isBareDomain(value: String): Boolean {
     return hasPath || tld in commonTlds
 }
 
-private fun canonicalSocialPlatform(rawLabel: String): String = when (rawLabel.trim().lowercase(Locale.ROOT)) {
+private fun canonicalSocialPlatform(rawLabel: String): String = when (rawLabel.trim().lowercase(Locale.ROOT).trimEnd('.')) {
     "instagram", "ig", "ins" -> "Instagram"
     "twitter", "x" -> "X"
     "youtube", "yt" -> "YouTube"
@@ -189,9 +257,9 @@ private fun canonicalSocialPlatform(rawLabel: String): String = when (rawLabel.t
     "linkedin", "领英", "領英" -> "LinkedIn"
     "github" -> "GitHub"
     "threads" -> "Threads"
-    "xiaohongshu", "xhs", "red", "小红书", "小紅書" -> "Xiaohongshu"
-    "bilibili", "b站", "哔哩哔哩", "嗶哩嗶哩" -> "Bilibili"
-    "douyin", "抖音" -> "Douyin"
+    "xiaohongshu", "xhs", "red", "小红书", "小紅書", "小红书号", "小紅書號" -> "Xiaohongshu"
+    "bilibili", "b站", "b站uid", "哔哩哔哩", "嗶哩嗶哩" -> "Bilibili"
+    "douyin", "抖音", "抖音号", "抖音號" -> "Douyin"
     "tiktok" -> "TikTok"
     "weibo", "微博" -> "Weibo"
     "facebook", "fb" -> "Facebook"
@@ -321,13 +389,13 @@ fun parseMethod(value: String): ContactMethod {
     val normalized = cleanLine(raw)
     val fixed = fixOcrTokens(normalized)
 
-    val labeledColon = labeledFieldColon.matchEntire(normalized)
+    val labeledColon = labeledFieldColon.matchEntire(normalized) ?: labeledFieldDot.matchEntire(normalized)
     if (labeledColon != null) {
-        val key = labeledColon.groupValues[1].lowercase(Locale.ROOT).trimEnd('.')
+        val key = labeledColon.groupValues[1].lowercase(Locale.ROOT).trimEnd('.').replace(Regex("\\s+"), "")
         val body = labeledColon.groupValues[2].trim()
         return when (key) {
-            "wechat", "weixin", "wx", "vx", "v信", "微信", "微信号", "微信號", "微訊" -> ContactMethod(ContactType.WECHAT, body)
-            "address", "addr", "add", "location", "office", "venue",
+            "wechat", "wechatid", "weixin", "wx", "vx", "v信", "微信", "微信号", "微信號", "微信id", "微訊" -> ContactMethod(ContactType.WECHAT, body)
+            "address", "addr", "add", "a", "location", "office", "venue",
             "地址", "办公地址", "辦公地址", "公司地址", "联系地址", "聯繫地址", "通讯地址", "通訊地址", "邮寄地址", "郵寄地址", "住所", "所在地", "주소" ->
                 ContactMethod(ContactType.ADDRESS, body)
             else -> classifyUrlOrWebsite(fixOcrTokens(body))
@@ -342,10 +410,10 @@ fun parseMethod(value: String): ContactMethod {
 
     val labeledSpace = labeledFieldSpace.matchEntire(normalized)
     if (labeledSpace != null) {
-        val key = labeledSpace.groupValues[1].lowercase(Locale.ROOT).trimEnd('.')
+        val key = labeledSpace.groupValues[1].lowercase(Locale.ROOT).trimEnd('.').replace(Regex("\\s+"), "")
         val body = labeledSpace.groupValues[2].trim()
         when (key) {
-            "wechat", "weixin", "wx", "vx", "v信", "微信", "微信号", "微信號", "微訊" ->
+            "wechat", "wechatid", "weixin", "wx", "vx", "v信", "微信", "微信号", "微信號", "微信id", "微訊" ->
                 if (isValidSpaceSocialValue("WeChat", body)) return ContactMethod(ContactType.WECHAT, body)
             "address", "addr", "add",
             "地址", "办公地址", "辦公地址", "公司地址", "联系地址", "聯繫地址", "通讯地址", "通訊地址", "邮寄地址", "郵寄地址", "住所", "所在地", "주소" ->
@@ -368,8 +436,8 @@ fun parseMethod(value: String): ContactMethod {
 
     val phonePref = labeledPhonePrefix.matchEntire(normalized)
     if (phonePref != null) {
-        val body = phonePref.groupValues[1].trim()
-        if (phone.matches(body) && !date.matches(body)) return ContactMethod(ContactType.PHONE, body)
+        val body = repairPhoneOcr(phonePref.groupValues[1].trim())
+        if (phone.matches(body) && isPlausiblePhoneNumber(body)) return ContactMethod(ContactType.PHONE, body)
     }
     val emailPref = labeledEmailPrefix.matchEntire(normalized)
     if (emailPref != null) {
@@ -377,11 +445,12 @@ fun parseMethod(value: String): ContactMethod {
         if (email.matches(body)) return ContactMethod(ContactType.EMAIL, body)
     }
 
+    val repairedPhone = repairPhoneOcr(normalized)
     return when {
         email.matches(fixed) -> ContactMethod(ContactType.EMAIL, fixed)
         web.matches(fixed) || isBareDomain(fixed) -> classifyUrlOrWebsite(fixed)
-        phone.matches(normalized) && !date.matches(normalized) && !jpPostcode.matches(normalized) ->
-            ContactMethod(ContactType.PHONE, raw)
+        phone.matches(repairedPhone) && isPlausiblePhoneNumber(repairedPhone) ->
+            ContactMethod(ContactType.PHONE, if (repairedPhone != normalized) repairedPhone else raw)
         looksLikeUnlabeledAddress(normalized) -> ContactMethod(ContactType.ADDRESS, normalized)
         else -> ContactMethod(ContactType.OTHER, raw)
     }
@@ -538,6 +607,7 @@ private fun parseSingleSegment(segment: String): List<ContactMethod> {
     val method = parseMethod(clean)
     return when {
         method.type == ContactType.WECHAT || method.type == ContactType.ADDRESS -> listOf(method)
+        method.type == ContactType.EMAIL || method.type == ContactType.PHONE -> listOf(method)
         method.type == ContactType.OTHER && method.label.isNotBlank() -> listOf(method)
         method.type == ContactType.WEBSITE -> listOf(method)
         else -> contactsIn(clean).map(::parseMethod)
@@ -737,13 +807,14 @@ private fun hasOtherExplicitLabel(seg: String): Boolean =
 
 private fun isUnlabeledCompany(seg: String): Boolean {
     if (seg.length !in 3..64) return false
-    if ('@' in seg || web.containsMatchIn(seg) || phone.matches(seg)) return false
+    if ('@' in seg || web.containsMatchIn(seg) || phone.matches(normalizePhoneDashes(seg))) return false
     if (hasOtherExplicitLabel(seg)) return false
+    if (looksLikeProseSentence(seg)) return false
     if (looksLikeUnlabeledAddress(seg)) return false
     if (isUnlabeledDepartment(seg)) return false
+    if (seg.split(Regex("\\s+")).size > 7) return false
+    if (seg.count { it in '\u3400'..'\u9fff' } > 28) return false
     if (roleTitleKeyword.containsMatchIn(seg) && !cjkCompanyPattern.containsMatchIn(seg)) {
-        // Reject job titles like "Creative Director", "Lead Architect", "Studio Manager",
-        // while still allowing legal entity names like "Studio Architects LLP".
         if (!Regex("""(?i)\b(?:Inc\.?|Ltd\.?|LLC|LLP|Corp\.?|Corporation|Co\.?,?\s*Ltd\.?|GmbH)\b""").containsMatchIn(seg)) {
             return false
         }
@@ -751,10 +822,16 @@ private fun isUnlabeledCompany(seg: String): Boolean {
     return cjkCompanyPattern.containsMatchIn(seg) || enCompanyPattern.containsMatchIn(seg)
 }
 
+private fun isStrongLegalCompany(seg: String): Boolean =
+    cjkCompanyPattern.containsMatchIn(seg) ||
+        Regex("""(?i)\b(?:Inc\.?|Ltd\.?|LLC|LLP|Corp\.?|Corporation|Co\.?,?\s*Ltd\.?|Company|GmbH|Pte\.?\s*Ltd\.?|Pty\.?\s*Ltd\.?)\b""")
+            .containsMatchIn(seg)
+
 private fun isUnlabeledDepartment(seg: String): Boolean {
     if (seg.length !in 2..44) return false
-    if ('@' in seg || web.containsMatchIn(seg) || phone.matches(seg)) return false
+    if ('@' in seg || web.containsMatchIn(seg) || phone.matches(normalizePhoneDashes(seg))) return false
     if (hasOtherExplicitLabel(seg)) return false
+    if (looksLikeProseSentence(seg)) return false
     if (looksLikeUnlabeledAddress(seg)) return false
     if (roleTitleKeyword.containsMatchIn(seg)) return false
     if (cjkCompanyPattern.containsMatchIn(seg)) return false
@@ -764,19 +841,22 @@ private fun isUnlabeledDepartment(seg: String): Boolean {
 
 private fun isUnlabeledRole(seg: String): Boolean {
     if (seg.length !in 2..48) return false
-    if ('@' in seg || web.containsMatchIn(seg) || phone.matches(seg)) return false
+    if ('@' in seg || web.containsMatchIn(seg) || phone.matches(normalizePhoneDashes(seg))) return false
     if (hasOtherExplicitLabel(seg)) return false
-    if (seg.split(Regex("\\s+")).size > 7) return false
+    if (looksLikeProseSentence(seg)) return false
+    if (seg.any(Char::isDigit)) return false
+    if (seg.split(Regex("\\s+")).size > 5) return false
+    if (seg.count { it in '\u3400'..'\u9fff' } > 20) return false
     if (looksLikeUnlabeledAddress(seg)) return false
     if (cjkCompanyPattern.containsMatchIn(seg)) return false
     return roleTitleKeyword.containsMatchIn(seg)
 }
 
-private fun canonicalPlausiblePersonName(raw: String): String? {
+private fun canonicalPlausiblePersonName(raw: String, requireKnownCnSurname: Boolean = false): String? {
     val seg = cleanLine(raw)
     if (seg.length !in 2..40) return null
-    if (seg.any { it.isDigit() || it in "@:/：;；,，!?！？" }) return null
-    if (recipientLine.containsMatchIn(seg)) return null
+    if (seg.any { it.isDigit() || it in "@:/：;；,，!?！？。¥$€£" }) return null
+    if (recipientLine.containsMatchIn(seg) || looksLikeProseSentence(seg)) return null
     if (isUnlabeledRole(seg) || isUnlabeledDepartment(seg) || isUnlabeledCompany(seg) || looksLikeUnlabeledAddress(seg)) return null
 
     bilingualNameCjkFirst.matchEntire(seg)?.let { m ->
@@ -794,11 +874,15 @@ private fun canonicalPlausiblePersonName(raw: String): String? {
         }
     }
     if (cjkPersonalName.matches(seg)) {
-        return if (seg in nonNamePhrasesCjk) null else seg
+        if (seg in nonNamePhrasesCjk) return null
+        if (requireKnownCnSurname && !PinyinHelper.isLikelyChineseSurname(seg)) return null
+        return seg
     }
     spacedCjkPersonalName.matchEntire(seg)?.let { m ->
         val collapsed = m.groupValues[1] + m.groupValues[2] + m.groupValues[3]
-        return if (collapsed in nonNamePhrasesCjk) null else collapsed
+        if (collapsed in nonNamePhrasesCjk) return null
+        if (requireKnownCnSurname && !PinyinHelper.isLikelyChineseSurname(collapsed)) return null
+        return collapsed
     }
     if (koreanPersonalName.matches(seg)) return seg
     if (jpSpacedPersonalName.matches(seg)) return seg
@@ -815,38 +899,250 @@ private fun matchesPersonalEmail(name: String, emailLocals: List<String>): Boole
     val tokens = name.split(Regex("""[\s'-]+"""))
         .map { normalize(it.trimEnd('.')) }
         .filter { it.length >= 3 && it.all { ch -> ch in 'a'..'z' } }
-    if (tokens.isEmpty()) return false
-    return tokens.any { token -> emailLocals.any { local -> token in local } }
+    if (tokens.any { token -> emailLocals.any { local -> token in local } }) return true
+    val cjkPart = name.filter { it in '\u3400'..'\u9fff' }
+    if (cjkPart.length in 2..4 && PinyinHelper.matchesChineseEmail(cjkPart, emailLocals)) return true
+    return false
 }
 
-// Parse once per OCR change. Each section can also pick unrecognised text by hand.
-internal class ContactOptions(front: String, back: String) {
-    private data class Line(val text: String, val side: String, val methods: List<ContactMethod>)
+internal data class QrContactInfo(
+    val name: String = "",
+    val role: String = "",
+    val department: String = "",
+    val company: String = "",
+    val methods: List<ContactMethod> = emptyList(),
+    val notes: String = ""
+)
+
+private fun decodeQuotedPrintable(input: String): String {
+    val bytes = java.io.ByteArrayOutputStream()
+    var i = 0
+    while (i < input.length) {
+        val c = input[i]
+        if (c == '=' && i + 2 < input.length) {
+            val hex = input.substring(i + 1, i + 3)
+            val v = hex.toIntOrNull(16)
+            if (v != null) {
+                bytes.write(v)
+                i += 3
+                continue
+            }
+        }
+        bytes.write(c.toString().toByteArray(Charsets.UTF_8))
+        i++
+    }
+    return bytes.toString(Charsets.UTF_8.name())
+}
+
+// Offline parser for vCard (2.1/3.0/4.0), MECARD, mailto:, tel:, and URL/social QR payloads.
+internal fun parseQrPayload(raw: String): QrContactInfo? {
+    val trimmed = raw.trim()
+    if (trimmed.isEmpty()) return null
+
+    if (trimmed.startsWith("BEGIN:VCARD", ignoreCase = true)) {
+        val unfolded = trimmed
+            .replace("=\r\n", "")
+            .replace("=\n", "")
+            .replace(Regex("""\r?\n[ \t]"""), "")
+        var fn = ""
+        var nField = ""
+        var orgCompany = ""
+        var orgDept = ""
+        var title = ""
+        var note = ""
+        val methods = mutableListOf<ContactMethod>()
+        for (rawLine in unfolded.lineSequence()) {
+            val idx = rawLine.indexOf(':')
+            if (idx <= 0) continue
+            val head = rawLine.substring(0, idx).uppercase(Locale.ROOT)
+            val rawVal = rawLine.substring(idx + 1).trim()
+            if (rawVal.isEmpty()) continue
+            val isQp = "QUOTED-PRINTABLE" in head
+            val value = (if (isQp) runCatching { decodeQuotedPrintable(rawVal) }.getOrDefault(rawVal) else rawVal)
+                .replace("\\,", ",").replace("\\;", ";").replace("\\n", " ").trim()
+            val key = head.substringBefore(';').substringAfterLast('.')
+            when (key) {
+                "FN" -> if (fn.isBlank()) fn = value
+                "N" -> if (nField.isBlank()) {
+                    val parts = value.split(';').map(String::trim)
+                    val family = parts.getOrNull(0).orEmpty()
+                    val given = parts.getOrNull(1).orEmpty()
+                    nField = if (family.any { it in '\u3400'..'\u9fff' } || given.any { it in '\u3400'..'\u9fff' }) {
+                        "$family$given"
+                    } else listOf(given, family).filter(String::isNotBlank).joinToString(" ")
+                }
+                "ORG" -> {
+                    val parts = value.split(';').map(String::trim).filter(String::isNotEmpty)
+                    if (orgCompany.isBlank() && parts.isNotEmpty()) orgCompany = parts[0]
+                    if (orgDept.isBlank() && parts.size >= 2) orgDept = parts[1]
+                }
+                "TITLE" -> if (title.isBlank()) title = value
+                "TEL" -> if ("FAX" !in head) methods += ContactMethod(ContactType.PHONE, value)
+                "EMAIL" -> methods += ContactMethod(ContactType.EMAIL, value)
+                "URL" -> methods += classifyUrlOrWebsite(value)
+                "ADR" -> {
+                    val addr = value.split(';').map(String::trim).filter(String::isNotEmpty).joinToString(", ")
+                    if (addr.isNotBlank()) methods += ContactMethod(ContactType.ADDRESS, addr)
+                }
+                "X-WECHAT" -> methods += ContactMethod(ContactType.WECHAT, value)
+                "NOTE" -> if (note.isBlank()) note = value
+            }
+        }
+        val name = fn.ifBlank { nField }
+        return QrContactInfo(name, title, orgDept, orgCompany, cleanMethods(methods), note)
+            .takeIf { it.name.isNotBlank() || it.company.isNotBlank() || it.methods.isNotEmpty() }
+    }
+
+    if (trimmed.startsWith("MECARD:", ignoreCase = true)) {
+        val body = trimmed.substring(7).trimEnd(';')
+        val fields = mutableListOf<Pair<String, String>>()
+        val cur = StringBuilder()
+        var escaped = false
+        for (ch in body) {
+            if (escaped) { cur.append(ch); escaped = false }
+            else if (ch == '\\') { escaped = true }
+            else if (ch == ';') {
+                val part = cur.toString()
+                val sep = part.indexOf(':')
+                if (sep > 0) fields += part.substring(0, sep).uppercase(Locale.ROOT) to part.substring(sep + 1).trim()
+                cur.clear()
+            } else cur.append(ch)
+        }
+        if (cur.isNotEmpty()) {
+            val part = cur.toString()
+            val sep = part.indexOf(':')
+            if (sep > 0) fields += part.substring(0, sep).uppercase(Locale.ROOT) to part.substring(sep + 1).trim()
+        }
+        var name = ""
+        var org = ""
+        var title = ""
+        var note = ""
+        val methods = mutableListOf<ContactMethod>()
+        for ((k, v) in fields) {
+            if (v.isEmpty()) continue
+            when (k) {
+                "N" -> {
+                    val parts = v.split(',').map(String::trim)
+                    name = if (parts.size >= 2) {
+                        if (parts[0].any { it in '\u3400'..'\u9fff' }) "${parts[0]}${parts[1]}"
+                        else "${parts[1]} ${parts[0]}"
+                    } else v
+                }
+                "ORG" -> if (org.isBlank()) org = v
+                "TITLE" -> if (title.isBlank()) title = v
+                "TEL" -> methods += ContactMethod(ContactType.PHONE, v)
+                "EMAIL" -> methods += ContactMethod(ContactType.EMAIL, v)
+                "URL" -> methods += classifyUrlOrWebsite(v)
+                "ADR" -> methods += ContactMethod(ContactType.ADDRESS, v.split(',').map(String::trim).filter(String::isNotEmpty).joinToString(", "))
+                "NOTE" -> if (note.isBlank()) note = v
+            }
+        }
+        return QrContactInfo(name, title, "", org, cleanMethods(methods), note)
+            .takeIf { it.name.isNotBlank() || it.company.isNotBlank() || it.methods.isNotEmpty() }
+    }
+
+    if (trimmed.startsWith("mailto:", ignoreCase = true)) {
+        val addr = trimmed.substring(7).substringBefore('?').trim()
+        if (email.matches(addr)) return QrContactInfo(methods = listOf(ContactMethod(ContactType.EMAIL, addr)))
+    }
+    if (trimmed.startsWith("tel:", ignoreCase = true)) {
+        val num = trimmed.substring(4).trim()
+        if (isPlausiblePhoneNumber(num)) return QrContactInfo(methods = cleanMethods(listOf(ContactMethod(ContactType.PHONE, num))))
+    }
+    if (trimmed.startsWith("http://", ignoreCase = true) || trimmed.startsWith("https://", ignoreCase = true)) {
+        return QrContactInfo(methods = listOf(classifyUrlOrWebsite(trimmed)))
+    }
+    return null
+}
+
+// Layout-aware & QR-assisted contact/card extractor.
+// Uses optional 2D OCR bounding boxes (relative font size + spatial grouping) when available,
+// while staying 100% compatible with plain-text callers and card-type agnostic.
+internal class ContactOptions(
+    front: String,
+    back: String,
+    frontBoxes: List<TextBox> = emptyList(),
+    backBoxes: List<TextBox> = emptyList(),
+    qrPayloads: List<String> = emptyList()
+) {
+    private data class Line(
+        val text: String,
+        val side: String,
+        val methods: List<ContactMethod>,
+        val box: TextBox? = null,
+        val fontScale: Float = 1f
+    )
     private val sideLines: List<Pair<String, List<Line>>>
     private val lines: List<Line>
+    private val qrInfos: List<QrContactInfo> = qrPayloads.mapNotNull(::parseQrPayload)
+
+    private fun areSpatiallyAdjacent(a: Line, b: Line): Boolean {
+        val ba = a.box ?: return true
+        val bb = b.box ?: return true
+        val avgH = (ba.height + bb.height) * 0.5f
+        val vGap = bb.top - ba.bottom
+        if (vGap < -avgH * 0.4f || vGap > avgH * 2.4f) return false
+        val hOverlap = (minOf(ba.right, bb.right) - maxOf(ba.left, bb.left)).toFloat()
+        val alignedLeft = kotlin.math.abs(ba.left - bb.left) <= maxOf(ba.width, bb.width) * 0.45f
+        return hOverlap > -avgH * 1.2f || alignedLeft
+    }
 
     init {
-        val parsedSides = listOf("Back" to back, "Front" to front).map { (source, text) ->
+        val sideInputs = listOf(
+            Triple("Back", back, backBoxes),
+            Triple("Front", front, frontBoxes)
+        )
+        val parsedSides = sideInputs.map { (source, text, boxes) ->
             val rawLines = text.lineSequence().map(String::trim).filter(String::isNotEmpty).toList()
+            val medianH = boxes.map { it.height }.sorted().let { if (it.isEmpty()) 0f else it[it.size / 2].toFloat() }
+            var boxCursor = 0
+            val matchedBoxes = rawLines.map { lineText ->
+                var found: TextBox? = null
+                for (k in boxCursor until minOf(boxes.size, boxCursor + 4)) {
+                    if (boxes[k].text.trim() == lineText) {
+                        found = boxes[k]
+                        boxCursor = k + 1
+                        break
+                    }
+                }
+                found
+            }
             val built = mutableListOf<Line>()
             var i = 0
             while (i < rawLines.size) {
                 val cur = rawLines[i]
+                val curBox = matchedBoxes[i]
+                val curScale = if (curBox != null && medianH > 1f) curBox.height / medianH else 1f
                 val curMethods = parseLine(cur).toMutableList()
                 val addrIdx = curMethods.indexOfFirst { it.type == ContactType.ADDRESS }
-                if (addrIdx >= 0 && i + 1 < rawLines.size && looksLikeAddressContinuation(rawLines[i + 1])) {
-                    val nextRaw = cleanLine(rawLines[i + 1])
-                    val base = curMethods[addrIdx].value.trim()
-                    val joiner = if (base.any { it in '\u3400'..'\u9fff' || it in '\u3040'..'\u30ff' } &&
-                        nextRaw.any { it in '\u3400'..'\u9fff' || it in '\u3040'..'\u30ff' }
-                    ) "" else ", "
-                    curMethods[addrIdx] = curMethods[addrIdx].copy(value = "$base$joiner$nextRaw")
-                    built += Line(cur, source, curMethods)
-                    built += Line(rawLines[i + 1], source, emptyList())
-                    i += 2
+                if (addrIdx >= 0) {
+                    var mergedAddr = curMethods[addrIdx].value.trim()
+                    val consumed = mutableListOf<Line>()
+                    var prevLine = Line(cur, source, emptyList(), curBox, curScale)
+                    var step = 1
+                    // Merge up to 3 continuation lines (4-line addresses total) when spatially grouped.
+                    while (step <= 3 && i + step < rawLines.size && looksLikeAddressContinuation(rawLines[i + step])) {
+                        val nextText = rawLines[i + step]
+                        val nextBox = matchedBoxes[i + step]
+                        val nextScale = if (nextBox != null && medianH > 1f) nextBox.height / medianH else 1f
+                        val nextLine = Line(nextText, source, emptyList(), nextBox, nextScale)
+                        if (!areSpatiallyAdjacent(prevLine, nextLine)) break
+                        val nextClean = cleanLine(nextText)
+                        val joiner = if (mergedAddr.any { it in '\u3400'..'\u9fff' || it in '\u3040'..'\u30ff' } &&
+                            nextClean.any { it in '\u3400'..'\u9fff' || it in '\u3040'..'\u30ff' }
+                        ) "" else ", "
+                        mergedAddr = "$mergedAddr$joiner$nextClean"
+                        consumed += nextLine
+                        prevLine = nextLine
+                        step++
+                    }
+                    curMethods[addrIdx] = curMethods[addrIdx].copy(value = mergedAddr)
+                    built += Line(cur, source, curMethods, curBox, curScale)
+                    built += consumed
+                    i += 1 + consumed.size
                     continue
                 }
-                built += Line(cur, source, curMethods)
+                built += Line(cur, source, curMethods, curBox, curScale)
                 i++
             }
             source to built
@@ -856,16 +1152,29 @@ internal class ContactOptions(front: String, back: String) {
     }
 
     val allLines: List<Pair<String, String>> = lines.map { it.side to it.text }
-    val suggestions: List<Suggestion> = lines
-        .flatMap { line -> line.methods.map { Suggestion(it, line.side) } }
-        .distinctBy { it.method.key }
+    val suggestions: List<Suggestion> = buildList {
+        for (qr in qrInfos) {
+            for (method in qr.methods) add(Suggestion(method, "QR"))
+        }
+        for (line in lines) {
+            for (method in line.methods) add(Suggestion(method, line.side))
+        }
+    }.distinctBy { it.method.key }
 
-    val roles: List<String> = buildList {
+    private fun rankCandidates(scored: List<Pair<Int, String>>): List<String> =
+        scored
+            .filter { it.second.isNotBlank() }
+            .sortedByDescending { it.first }
+            .map { it.second }
+            .distinctBy(::normalize)
+
+    val roles: List<String> = rankCandidates(buildList {
+        for (qr in qrInfos) if (qr.role.isNotBlank()) add(120 to qr.role)
         for (line in lines) {
             val normalized = cleanLine(line.text)
             val labeled = labeledRole.matchEntire(normalized)?.groupValues?.get(1)?.trim()
             if (!labeled.isNullOrEmpty()) {
-                add(labeled)
+                add(100 to labeled)
                 continue
             }
             if (line.methods.isNotEmpty()) continue
@@ -874,22 +1183,24 @@ internal class ContactOptions(front: String, back: String) {
                 for (seg in segs) {
                     val segLabeled = labeledRole.matchEntire(seg)?.groupValues?.get(1)?.trim()
                     when {
-                        !segLabeled.isNullOrEmpty() -> add(segLabeled)
-                        isUnlabeledRole(seg) -> add(seg)
+                        !segLabeled.isNullOrEmpty() -> add(95 to segLabeled)
+                        isUnlabeledRole(seg) -> add(70 to seg)
                     }
                 }
             } else if (isUnlabeledRole(normalized)) {
-                add(normalized)
+                val baseScore = if (normalized.split(Regex("\\s+")).size <= 3) 65 else 50
+                add(baseScore to normalized)
             }
         }
-    }.distinct()
+    })
 
-    val departments: List<String> = buildList {
+    val departments: List<String> = rankCandidates(buildList {
+        for (qr in qrInfos) if (qr.department.isNotBlank()) add(120 to qr.department)
         for (line in lines) {
             val normalized = cleanLine(line.text)
             val labeled = labeledDepartment.matchEntire(normalized)?.groupValues?.get(1)?.trim()
             if (!labeled.isNullOrEmpty()) {
-                add(labeled)
+                add(100 to labeled)
                 continue
             }
             if (line.methods.isNotEmpty()) continue
@@ -898,30 +1209,37 @@ internal class ContactOptions(front: String, back: String) {
                 for (seg in segs) {
                     val segLabeled = labeledDepartment.matchEntire(seg)?.groupValues?.get(1)?.trim()
                     when {
-                        !segLabeled.isNullOrEmpty() -> add(segLabeled)
-                        isUnlabeledDepartment(seg) -> add(seg)
+                        !segLabeled.isNullOrEmpty() -> add(95 to segLabeled)
+                        isUnlabeledDepartment(seg) -> add(70 to seg)
                     }
                 }
             } else if (isUnlabeledDepartment(normalized)) {
-                add(normalized)
+                add(65 to normalized)
             }
         }
-    }.distinct()
+    })
 
-    val companies: List<String> = buildList {
+    val companies: List<String> = rankCandidates(buildList {
+        for (qr in qrInfos) if (qr.company.isNotBlank()) add(120 to qr.company)
         for (line in lines) {
             val normalized = cleanLine(line.text)
             val labeled = labeledCompany.matchEntire(normalized)?.groupValues?.get(1)?.trim()
             if (!labeled.isNullOrEmpty()) {
-                add(labeled)
+                add(100 to labeled)
                 continue
             }
             if (line.methods.isNotEmpty()) continue
-            if (isUnlabeledCompany(normalized)) add(normalized)
+            if (isUnlabeledCompany(normalized)) {
+                var score = if (isStrongLegalCompany(normalized)) 82 else 60
+                if (line.fontScale >= 1.25f) score += 10
+                add(score to normalized)
+            }
         }
-    }.distinct()
+    })
 
-    val detectedNames: List<String> = buildList {
+    val detectedNames: List<String> = rankCandidates(buildList {
+        for (qr in qrInfos) if (qr.name.isNotBlank()) add(120 to qr.name)
+
         val personalEmailLocals = suggestions
             .asSequence()
             .filter { it.method.type == ContactType.EMAIL }
@@ -929,10 +1247,11 @@ internal class ContactOptions(front: String, back: String) {
             .filter { it.length >= 3 && it !in genericEmailLocals }
             .toList()
         val hasCardSignals = suggestions.isNotEmpty() || roles.isNotEmpty() || companies.isNotEmpty() || departments.isNotEmpty()
+        val companyKeys = companies.mapTo(HashSet(), ::normalize)
 
         // 1. Explicitly labeled sender/contact name
         for (line in lines) {
-            extractLabeledName(cleanLine(line.text))?.let(::add)
+            extractLabeledName(cleanLine(line.text))?.let { add(100 to it) }
         }
         // 2. Bilingual name (CJK + Latin in either order)
         for (line in lines) {
@@ -940,7 +1259,10 @@ internal class ContactOptions(front: String, back: String) {
             val clean = cleanLine(line.text)
             val isBilingual = bilingualNameCjkFirst.matches(clean) || bilingualNameLatinFirst.matches(clean)
             if (isBilingual && (matchesPersonalEmail(clean, personalEmailLocals) || hasCardSignals)) {
-                canonicalPlausiblePersonName(clean)?.let(::add)
+                canonicalPlausiblePersonName(clean)?.let {
+                    val bonus = if (line.fontScale >= 1.22f) 6 else 0
+                    add((88 + bonus) to it)
+                }
             }
         }
         // 3. Inline "Name | Role" or "Name · Role" pairs on the same line
@@ -950,39 +1272,60 @@ internal class ContactOptions(front: String, back: String) {
             if (segs.size in 2..3 && segs.any { isUnlabeledRole(it) || labeledRole.matches(it) }) {
                 for (seg in segs) {
                     if (isUnlabeledRole(seg) || labeledRole.matches(seg) || isUnlabeledDepartment(seg)) continue
-                    canonicalPlausiblePersonName(seg)?.let(::add)
+                    canonicalPlausiblePersonName(seg)?.let { add(84 to it) }
                 }
             }
         }
-        // 4. Unlabeled personal name corroborated by personal email local-part
+        // 4. Unlabeled personal name corroborated by personal email local-part (Latin OR Chinese Pinyin)
         if (personalEmailLocals.isNotEmpty()) {
             for (line in lines) {
                 if (line.methods.isNotEmpty()) continue
                 val candidate = canonicalPlausiblePersonName(line.text) ?: continue
-                if (matchesPersonalEmail(candidate, personalEmailLocals)) add(candidate)
+                if (normalize(candidate) in companyKeys) continue
+                if (matchesPersonalEmail(candidate, personalEmailLocals)) {
+                    val bonus = if (line.fontScale >= 1.22f) 6 else 0
+                    add((86 + bonus) to candidate)
+                }
             }
         }
-        // 5. Unlabeled personal name immediately adjacent to a Role/Department line on a contact card
+        // 5. Unlabeled personal name spatially adjacent to a Role/Department line on a card with signals
         if (hasCardSignals) {
             for ((_, sLines) in sideLines) {
                 for (idx in sLines.indices) {
                     val item = sLines[idx]
                     if (item.methods.isNotEmpty()) continue
                     val candidate = canonicalPlausiblePersonName(item.text) ?: continue
-                    val nearRoleOrDept = listOfNotNull(sLines.getOrNull(idx - 1), sLines.getOrNull(idx + 1))
-                        .any { neighbor ->
-                            val nc = cleanLine(neighbor.text)
-                            neighbor.methods.isEmpty() && (
-                                isUnlabeledRole(nc) || labeledRole.matches(nc) ||
-                                    isUnlabeledDepartment(nc) || labeledDepartment.matches(nc) ||
-                                    splitCompoundSegments(nc).any(::isUnlabeledRole)
-                                )
-                        }
-                    if (nearRoleOrDept) add(candidate)
+                    if (normalize(candidate) in companyKeys) continue
+                    val prev = sLines.getOrNull(idx - 1)
+                    val next = sLines.getOrNull(idx + 1)
+                    val nearRoleOrDept = listOfNotNull(
+                        prev?.takeIf { areSpatiallyAdjacent(it, item) },
+                        next?.takeIf { areSpatiallyAdjacent(item, it) }
+                    ).any { neighbor ->
+                        val nc = cleanLine(neighbor.text)
+                        neighbor.methods.isEmpty() && (
+                            isUnlabeledRole(nc) || labeledRole.matches(nc) ||
+                                isUnlabeledDepartment(nc) || labeledDepartment.matches(nc) ||
+                                splitCompoundSegments(nc).any(::isUnlabeledRole)
+                            )
+                    }
+                    if (nearRoleOrDept) {
+                        val bonus = if (item.fontScale >= 1.22f) 8 else 0
+                        add((74 + bonus) to candidate)
+                    }
                 }
             }
         }
-    }.distinctBy(::normalize)
+        // 6. Prominent large-font personal name (layout-aware) with verified Chinese surname or clean Latin name
+        if (hasCardSignals) {
+            for (line in lines) {
+                if (line.methods.isNotEmpty() || line.fontScale < 1.28f) continue
+                val candidate = canonicalPlausiblePersonName(line.text, requireKnownCnSurname = true) ?: continue
+                if (normalize(candidate) in companyKeys) continue
+                add(68 to candidate)
+            }
+        }
+    })
 
     val detectedName: String get() = detectedNames.firstOrNull().orEmpty()
     val names: List<String> = lines.map { contactDraft(it.text).name.ifEmpty { it.text } }.distinct()
@@ -1007,7 +1350,9 @@ fun contactDraft(vararg sides: String): ContactDraft {
         if (name.isEmpty()) {
             extractLabeledName(line)?.let { name = it }
         }
-        if (bilingualNameCjkFirst.matches(line) || bilingualNameLatinFirst.matches(line) || latinPersonalName.matches(line)) {
+        if (bilingualNameCjkFirst.matches(line) || bilingualNameLatinFirst.matches(line) ||
+            latinPersonalName.matches(line) || cjkPersonalName.matches(line) || spacedCjkPersonalName.matches(line)
+        ) {
             canonicalPlausiblePersonName(line)?.let { possibleNames += it }
         }
         for (segment in splitCompoundSegments(line)) {
@@ -1015,16 +1360,26 @@ fun contactDraft(vararg sides: String): ContactDraft {
             fields += email.findAll(fixed).map { it.value.trimStart('.').replace(trailingUrlPunct, "") }
             val withoutEmails = email.replace(fixed, "|")
             fields += web.findAll(withoutEmails).map { it.value.replace(trailingUrlPunct, "") }
-            val remaining = web.replace(withoutEmails, "|")
+            val withoutWeb = web.replace(withoutEmails, "|")
+            val remaining = domain.replace(withoutWeb) { m ->
+                val cand = m.value.replace(trailingUrlPunct, "")
+                if (isBareDomain(cand)) {
+                    fields += cand
+                    "|"
+                } else m.value
+            }
             if (ignoredNumberPrefix.containsMatchIn(remaining)) continue
             val withoutPostcodes = jpPostcode.replace(remaining, " ")
-            phone.findAll(withoutPostcodes).forEach {
+            val withoutDates = date.replace(withoutPostcodes, " ")
+            val withoutPrices = dimensionOrPrice.replace(withoutDates, " ")
+            val phoneReady = repairPhoneOcr(withoutPrices)
+            phone.findAll(phoneReady).forEach {
                 val value = it.value
-                if (!date.matches(value) && value.filter(Char::isDigit).toSet().size >= 3) fields.add(value)
+                if (isPlausiblePhoneNumber(value)) fields.add(value)
             }
         }
     }
-    // An unlabeled heading needs corroboration from a personal email.
+    // An unlabeled heading needs corroboration from a personal email (Latin or Chinese Pinyin).
     if (name.isEmpty()) {
         val locals = fields.filter { '@' in it }
             .map { normalize(it.substringBefore('@')) }

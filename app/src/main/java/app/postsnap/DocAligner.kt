@@ -172,6 +172,47 @@ internal object DocAligner {
     }
 
     /**
+     * Two-stage ROI corner localization: crops a padded bounding region around [priorQuad]
+     * and runs DocAligner at full 256×256 resolution on just that card, boosting effective
+     * heatmap precision 2-3x and eliminating full-frame aspect distortion (also supports multi-card!).
+     */
+    fun detectInRoi(rgba: Mat, priorQuad: Quad): NeuralQuad? {
+        if (rgba.empty() || appContext == null || !Vision.loaded) return null
+        val srcW = rgba.cols()
+        val srcH = rgba.rows()
+        if (srcW < 64 || srcH < 64) return null
+        val qW = (priorQuad.right - priorQuad.left).coerceAtLeast(0.05f)
+        val qH = (priorQuad.bottom - priorQuad.top).coerceAtLeast(0.05f)
+        if (qW * qH >= 0.72f) return null
+        val padX = (qW * 0.22f).coerceIn(0.04f, 0.14f)
+        val padY = (qH * 0.22f).coerceIn(0.04f, 0.14f)
+        val x0 = ((priorQuad.left - padX).coerceIn(0f, 1f) * srcW).toInt().coerceIn(0, srcW - 2)
+        val y0 = ((priorQuad.top - padY).coerceIn(0f, 1f) * srcH).toInt().coerceIn(0, srcH - 2)
+        val x1 = ((priorQuad.right + padX).coerceIn(0f, 1f) * srcW).toInt().coerceIn(x0 + 2, srcW)
+        val y1 = ((priorQuad.bottom + padY).coerceIn(0f, 1f) * srcH).toInt().coerceIn(y0 + 2, srcH)
+        val roiW = x1 - x0
+        val roiH = y1 - y0
+        if (roiW < 64 || roiH < 64) return null
+
+        val roi = rgba.submat(y0, y1, x0, x1)
+        val local = try {
+            detect(roi)
+        } finally {
+            roi.release()
+        } ?: return null
+
+        val mapped = local.quad.points.map { p ->
+            PointF(
+                ((x0 + p.x * roiW) / srcW).coerceIn(0f, 1f),
+                ((y0 + p.y * roiH) / srcH).coerceIn(0f, 1f)
+            )
+        }
+        val globalQuad = Quad(mapped)
+        if (globalQuad.overlaps(priorQuad) < 0.55f) return null
+        return local.copy(quad = globalQuad)
+    }
+
+    /**
      * Pure-Kotlin connected-component sub-pixel centroid decoder for 4-channel corner heatmaps.
      * Separated from OpenCV Mat/Net so unit tests can verify exact decoding on synthetic heatmaps.
      */

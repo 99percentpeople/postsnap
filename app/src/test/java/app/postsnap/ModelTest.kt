@@ -1065,4 +1065,319 @@ class ModelTest {
         assertEquals(400f, clampedPan.x, 1e-3f)
         assertEquals(0f, clampedPan.y, 1e-3f)
     }
+
+    @Test fun convexPolygonOverlapSeparatesAdjacentTiltedCardsAndTrackerStabilityTracksSmoothly() {
+        // Two 45°-rotated diamonds placed side-by-side diagonally whose AABBs overlap strongly,
+        // but whose actual polygons do NOT intersect!
+        val diamondA = Quad(
+            listOf(
+                PointF(0.30f, 0.10f),
+                PointF(0.50f, 0.30f),
+                PointF(0.30f, 0.50f),
+                PointF(0.10f, 0.30f)
+            )
+        )
+        val diamondB = Quad(
+            listOf(
+                PointF(0.55f, 0.35f),
+                PointF(0.75f, 0.55f),
+                PointF(0.55f, 0.75f),
+                PointF(0.35f, 0.55f)
+            )
+        )
+        assertEquals(0f, diamondA.overlaps(diamondB), 1e-4f)
+        assertEquals(1f, diamondA.overlaps(diamondA), 1e-4f)
+
+        // Tracker One-Euro filter builds stability while stationary and supports fast track-only frames.
+        val tracker = Tracker()
+        val det = Detection(shape, sig)
+        tracker.update(listOf(det))
+        val locked = tracker.update(listOf(det)).single()
+        var current = locked
+        repeat(4) {
+            val (tracked, lost) = tracker.updateTracked { det }
+            assertFalse(lost)
+            current = tracked.single()
+            assertEquals(locked.id, current.id)
+        }
+        assertTrue("Expected high stability when stationary, got ${current.stability}", current.stability >= 0.75f)
+        // Swapped content during fast track-only frame immediately triggers discovery flag.
+        val (afterSwap, needsDiscovery) = tracker.updateTracked { Detection(shape, Signature(ByteArray(432))) }
+        assertTrue(needsDiscovery)
+        assertTrue(afterSwap.isEmpty())
+    }
+
+    @Test fun aspectRatioToleratesCornerJitterAtTiltAndPreservesNonStandardCards() {
+        // 28° tilted 148x100 postcard with realistic 4.5px corner jitter should stay close to 1.48
+        // instead of cliff-dropping to unrectified 2D pixel ratio (~1.68).
+        val imgW = 1080
+        val imgH = 1920
+        val f = 0.80 * imgH
+        val pitch = Math.toRadians(28.0)
+        val cp = kotlin.math.cos(pitch)
+        val sp = kotlin.math.sin(pitch)
+        val hw = 0.074
+        val hh = 0.050
+        val jitter = listOf(4.5 to -3.0, -4.0 to 3.5, 3.0 to 4.5, -3.5 to -4.0)
+        val pts = listOf(-hw to -hh, hw to -hh, hw to hh, -hw to hh).mapIndexed { idx, (wx, wy) ->
+            val cyCam = cp * wy - sp * 1.0
+            val czCam = sp * wy + cp * 1.0
+            val u = (wx / czCam) * f + imgW * 0.5 + jitter[idx].first
+            val v = (cyCam / czCam) * f + imgH * 0.5 + jitter[idx].second
+            PointF((u / imgW).toFloat(), (v / imgH).toFloat())
+        }
+        val optics = CameraOptics(6.8, 8.0, 6.0, calibratedFocalRatio = 0.80, gravity = Gravity3D(0.0, -sp, cp))
+        val (w, h) = CardGeometry.size(Quad(pts), imgW, imgH, 2400, optics)
+        val ratio = w.toDouble() / h.toDouble()
+        assertEquals("Expected jittered 28° tilted 1.48 card to stay accurate, got $ratio", 1.48, ratio, 0.05)
+
+        // Custom 16:9 card (1.778) must NOT be distorted onto NAME_CARD (1.667) or PANORAMA (2.0).
+        val wide16x9 = Quad(
+            listOf(
+                PointF(0.10f, 0.25f),
+                PointF(0.90f, 0.25f),
+                PointF(0.90f, 0.70f),
+                PointF(0.10f, 0.70f)
+            )
+        )
+        val (w16, h16) = CardGeometry.size(wide16x9, 1000, 1000, 1600, null)
+        assertEquals(16.0 / 9.0, w16.toDouble() / h16.toDouble(), 0.02)
+    }
+
+    @Test fun multiScriptElementFusionMergesMixedLinesAndSuppressesHallucinations() {
+        // Same physical line read by Chinese (good CJK, corrupted email) and Latin (garbled CJK, crisp email).
+        val cnLine = OcrLineCandidate(
+            text = "林小明 alice@nori,c0m",
+            left = 40, top = 100, right = 680, bottom = 150,
+            confidence = 0.84f, scriptIndex = 1,
+            elements = listOf(
+                OcrToken("林小明", 40, 100, 210, 150, 0.94f, 1),
+                OcrToken("alice@nori,c0m", 240, 102, 680, 150, 0.72f, 1)
+            )
+        )
+        val latinLine = OcrLineCandidate(
+            text = "### alice@nori.com",
+            left = 42, top = 101, right = 682, bottom = 149,
+            confidence = 0.74f, scriptIndex = 0,
+            elements = listOf(
+                OcrToken("###", 42, 101, 208, 149, 0.32f, 0),
+                OcrToken("alice@nori.com", 238, 101, 682, 149, 0.96f, 0)
+            )
+        )
+        // Stray single-char Devanagari hallucination overlapping a clean English title on a CJK+Latin card.
+        val enTitle = OcrLineCandidate(
+            text = "NORI STUDIO",
+            left = 40, top = 20, right = 420, bottom = 70,
+            confidence = 0.90f, scriptIndex = 0
+        )
+        val devaNoise = OcrLineCandidate(
+            text = "NORI न STUDIO",
+            left = 40, top = 20, right = 420, bottom = 70,
+            confidence = 0.72f, scriptIndex = 4
+        )
+        val fused = fuseMultiScriptLines(listOf(cnLine, latinLine, enTitle, devaNoise), pageWidth = 800)
+        assertEquals(2, fused.size)
+        assertEquals("NORI STUDIO", fused[0].text)
+        assertEquals("林小明 alice@nori.com", fused[1].text)
+
+        // Two-column ordering ignores thin vertical divider "|" and handles 30/70 asymmetric card splits.
+        val asymmetricWithDivider = listOf(
+            TextBox("NORI", 40, 100, 210, 140),
+            TextBox("STUDIO", 40, 160, 210, 200),
+            TextBox("|", 270, 95, 282, 220),
+            TextBox("Alice Chen", 330, 100, 760, 140),
+            TextBox("alice@nori.art", 330, 160, 760, 200)
+        )
+        assertEquals(
+            listOf("NORI", "STUDIO", "Alice Chen", "alice@nori.art"),
+            orderTextBoxes(asymmetricWithDivider, pageWidth = 800).map { it.text }
+        )
+
+        // Orientation probe scoring strongly favors upright horizontal high-confidence lines.
+        val uprightScore = scoreOrientationProbe(listOf("Alice Chen" to 0.94f, "Studio" to 0.91f), listOf(1.2f, -0.5f))
+        val rotatedScore = scoreOrientationProbe(listOf("Al" to 0.45f), listOf(88f))
+        assertTrue(uprightScore > rotatedScore * 3f)
+    }
+
+    @Test fun autoFillHandlesPinyinEmailsLayoutFontSizesOcrTyposProseRejectionAndQrCodes() {
+        // 1. Chinese name corroborated by Pinyin email + OCR confusables + minimalist dot labels + bare domain
+        val typoCard = ContactOptions(
+            front = """
+                木木视觉设计
+                陈思远
+                T. +86 138 O123 4567
+                M. 139–l234–5678
+                E. sychen©mumu,c0m
+                W. mumu.design
+                小红书号：mumu_xhs
+                ISBN 978-7-115-12345-6
+                ¥1,280,000 · 148×100
+                2026-05-18 14:30
+                Visit our gallery and workshop every weekend!
+                Written by the artist in Kyoto.
+            """.trimIndent(),
+            back = ""
+        )
+        assertEquals("陈思远", typoCard.detectedName)
+        assertTrue(typoCard.suggested(ContactType.EMAIL).any { it.method.value == "sychen@mumu.com" })
+        assertTrue(typoCard.suggested(ContactType.WEBSITE).any { it.method.value == "mumu.design" })
+        assertTrue(typoCard.suggestions.any { it.method.platform == "Xiaohongshu" && it.method.value == "mumu_xhs" })
+        val cleanPhones = cleanMethods(typoCard.suggested(ContactType.PHONE).map { it.method }).map { it.value }
+        assertTrue("Expected repaired mobile 138 0123 4567 in $cleanPhones", "+86 138 0123 4567" in cleanPhones)
+        assertTrue("Expected repaired mobile 139 1234 5678 in $cleanPhones", "139 1234 5678" in cleanPhones)
+        // ISBN, prices, dimensions, timestamps must NOT leak into phones; prose must NOT become company/role!
+        assertEquals(2, cleanPhones.size)
+        assertTrue("Prose leaked into companies: ${typoCard.companies}", typoCard.companies.isEmpty())
+        assertTrue("Prose leaked into roles: ${typoCard.roles}", typoCard.roles.isEmpty())
+
+        // 2. Priority ranking: explicit label beats earlier unlabeled guess; layout font size detects unlabeled Chinese name
+        val boxes = listOf(
+            TextBox("王安然", 60, 80, 320, 160), // height=80 (large headline)
+            TextBox("Studio Guide", 60, 200, 320, 236), // height=36
+            TextBox("公司：木木印社", 60, 250, 360, 286), // height=36 (explicit company)
+            TextBox("职位：主理人", 60, 300, 360, 336), // height=36 (explicit role)
+            TextBox("123 Market St", 60, 360, 360, 396),
+            TextBox("Suite 400", 60, 405, 240, 441),
+            TextBox("San Francisco, CA 94105", 60, 450, 420, 486)
+        )
+        val layoutText = boxes.joinToString("\n") { it.text }
+        val layoutOpts = ContactOptions(layoutText, "", frontBoxes = boxes)
+        assertEquals("王安然", layoutOpts.detectedName)
+        assertEquals("木木印社", layoutOpts.companies.first())
+        assertEquals("主理人", layoutOpts.roles.first())
+        // 3-line address merged cleanly!
+        assertEquals(
+            listOf("123 Market St, Suite 400, San Francisco, CA 94105"),
+            layoutOpts.suggested(ContactType.ADDRESS).map { it.method.value }
+        )
+
+        // 3. Offline QR vCard & MECARD parsing
+        val vcard = """
+            BEGIN:VCARD
+            VERSION:3.0
+            FN:林小明
+            ORG:星辰科技;产品设计部
+            TITLE:设计总监
+            TEL;TYPE=CELL:+86 138 0013 8000
+            TEL;TYPE=FAX:010-88889999
+            EMAIL:lin@star.cn
+            URL:https://github.com/linxm
+            X-WECHAT:lin_wx
+            ADR:;;建国路88号;北京;;100022;中国
+            END:VCARD
+        """.trimIndent()
+        val parsedVcard = requireNotNull(parseQrPayload(vcard))
+        assertEquals("林小明", parsedVcard.name)
+        assertEquals("星辰科技", parsedVcard.company)
+        assertEquals("产品设计部", parsedVcard.department)
+        assertEquals("设计总监", parsedVcard.role)
+        assertTrue(parsedVcard.methods.any { it.type == ContactType.PHONE && it.value == "+86 138 0013 8000" })
+        assertFalse(parsedVcard.methods.any { "9999" in it.value })
+        assertTrue(parsedVcard.methods.any { it.type == ContactType.EMAIL && it.value == "lin@star.cn" })
+        assertTrue(parsedVcard.methods.any { it.platform == "GitHub" && it.value == "linxm" })
+        assertTrue(parsedVcard.methods.any { it.type == ContactType.WECHAT && it.value == "lin_wx" })
+
+        val mecard = requireNotNull(parseQrPayload("MECARD:N:Chen,Alice;ORG:Nori Press;TEL:+85223456789;EMAIL:alice@nori.art;URL:https://instagram.com/nori.art;;"))
+        assertEquals("Alice Chen", mecard.name)
+        assertEquals("Nori Press", mecard.company)
+        assertTrue(mecard.methods.any { it.platform == "Instagram" && it.value == "@nori.art" })
+
+        // QR fields feed cleanly into ContactOptions with highest priority
+        val withQr = ContactOptions("Some blurry text", "", qrPayloads = listOf(vcard))
+        assertEquals("林小明", withQr.detectedName)
+        assertEquals("星辰科技", withQr.companies.first())
+        assertEquals("产品设计部", withQr.departments.first())
+        assertEquals("设计总监", withQr.roles.first())
+    }
+
+    @Test fun backSideDuplicateMatchingHandlesSparseTextCjkBoilerplateAndWideShift() {
+        // 1. Sparse/pale Chinese postcard back matches by distinctive text even when visual pattern is weak/unusable
+        val storedBack = PrintedText("POST CARD\n杭州西湖秋日留念，寄给阿哲，祝一路顺风！\n上海市静安区南京西路1266号\n王明 2026.11")
+        // Live preview with 1-char OCR typo and missing boilerplate header
+        val livePartialBack = PrintedText("杭州西湖秋日留念，寄给阿哲，祝一路顺风\n上海市静安区南京西路1268号")
+        val textPrimaryScore = livePartialBack.score(storedBack, visual = 0f, colorDistance = 12, strictVisual = false, aspectCompatible = true)
+        assertNotNull("Distinctive CJK back should match via text-primary path when visual is weak", textPrimaryScore)
+
+        // 2. Boilerplate-only blank postcard backs MUST NOT false-match even with identical boilerplate text
+        val blankTemplateA = PrintedText("POST CARD\nPLACE STAMP HERE\nPRINTED IN JAPAN\n明信片\n邮政编码\n贴邮票处")
+        val blankTemplateB = PrintedText("POST CARD\nPLACE STAMP HERE\nPRINTED IN JAPAN\n明信片\n邮政编码\n贴邮票处")
+        assertNull(
+            "Blank boilerplate backs must not match via text-primary path",
+            blankTemplateA.score(blankTemplateB, visual = 0.25f, colorDistance = 2, strictVisual = false)
+        )
+        assertNull(
+            "Blank boilerplate backs must not match on moderate visual similarity",
+            blankTemplateA.score(blankTemplateB, visual = 0.78f, colorDistance = 2, strictVisual = true)
+        )
+
+        // 3. Partial live read missing top name line does not self-veto when shared email/text confirms same back
+        val fullBizBack = PrintedText("张伟\n产品总监\n星河科技有限公司\nzhangwei@star.example.cn\n+86 138 0013 8000")
+        val liveClippedBack = PrintedText("产品总监\n星河科技有限公司\nzhangwei@star.example.cn\n+86 138 0013 8000")
+        assertNotNull(
+            "Clipped live preview with same email should not be falsely vetoed by guessed name",
+            liveClippedBack.score(fullBizBack, visual = 0.20f, colorDistance = 18, strictVisual = false)
+        )
+        // Different colleague at same company is still strictly vetoed
+        val colleagueBack = PrintedText("李敏\n产品总监\n星河科技有限公司\nlimin@star.example.cn\n+86 138 0013 9999")
+        assertNull(colleagueBack.score(fullBizBack, visual = 0.92f, colorDistance = 4, strictVisual = true))
+
+        // 4. CardPattern wide ±2 cell shift tolerance recovers shifted backs during library lookup
+        fun shiftedPattern(dx: Int, dy: Int): CardPattern {
+            val gray = ByteArray(48 * 48) { 242.toByte() }
+            for (row in listOf(10, 16, 22, 28, 34)) {
+                val y = row + dy
+                for (x in (8 + dx)..(36 + dx)) {
+                    if (x in 0..47 && y in 0..47) gray[y * 48 + x] = 65
+                }
+            }
+            return CardPattern(gray)
+        }
+        val basePat = shiftedPattern(0, 0)
+        val shifted2 = shiftedPattern(2, -2)
+        assertTrue(basePat.usable && shifted2.usable)
+        val wideAgree = basePat.agreement(shifted2, tracking = false, allowWideShift = true)
+        val narrowAgree = basePat.agreement(shifted2, tracking = false, allowWideShift = false)
+        assertTrue("Wide shift ($wideAgree) should recover shifted back much better than narrow ($narrowAgree)", wideAgree >= 0.85f && wideAgree > narrowAgree + 0.15f)
+
+        // Plain paper still has neither usable nor hasDetail
+        val blankPat = CardPattern(ByteArray(48 * 48) { 240.toByte() })
+        assertFalse(blankPat.usable)
+        assertFalse(blankPat.hasDetail)
+
+        // 5. Tray duplicate detection catches re-scanning an armed front or staged card (visual & text)
+        val traySig1 = Signature(ByteArray(432) { 235.toByte() }, basePat)
+        val traySig2 = Signature(ByteArray(432) { 235.toByte() }, shifted2)
+        val otherGray = ByteArray(48 * 48) { 240.toByte() }
+        for (y in 8..38) for (x in 30..40) otherGray[y * 48 + x] = 50
+        val unrelatedSig = Signature(ByteArray(432) { 120.toByte() }, CardPattern(otherGray))
+
+        val trayProbes = listOf(
+            TrayProbe(id = 10L, signature = traySig1, text = "京都岚山明信片 寄给小王 2026秋", aspect = 1.5f),
+            TrayProbe(id = 20L, signature = unrelatedSig, text = "Berlin Museum Night Exhibition", aspect = 1.5f)
+        )
+        assertEquals(
+            10L,
+            findBestTrayMatch(traySig2, "京都岚山明信片 寄给小王 2026秋", trayProbes, queryAspect = 1.48f)
+        )
+        // Even with weak/blank pattern, distinctive text still finds tray duplicate
+        val weakWhiteSig = Signature(ByteArray(432) { 235.toByte() }, blankPat)
+        assertEquals(
+            10L,
+            findBestTrayMatch(weakWhiteSig, "京都岚山明信片 寄给小王 2026秋", trayProbes, queryAspect = 1.5f)
+        )
+        assertNull(
+            findBestTrayMatch(weakWhiteSig, "完全不相关的另一张明信片内容", trayProbes, queryAspect = 1.5f)
+        )
+
+        // 6. Rotation-invariant aspect ratio compatibility
+        assertTrue(aspectsCompatible(1.5f, 1f / 1.5f))
+        assertTrue(aspectsCompatible(1.5f, 1.42f))
+        assertFalse(aspectsCompatible(1.0f, 2.2f))
+    }
+
+    @Test fun flashModeCyclesOffOnTorch() {
+        assertEquals(FlashMode.ON, FlashMode.OFF.next())
+        assertEquals(FlashMode.TORCH, FlashMode.ON.next())
+        assertEquals(FlashMode.OFF, FlashMode.TORCH.next())
+    }
 }

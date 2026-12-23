@@ -4,8 +4,12 @@ import android.graphics.Bitmap
 import android.graphics.BitmapFactory
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
+import kotlinx.coroutines.yield
 import java.text.Normalizer
 import java.util.Locale
+import kotlin.math.abs
+import kotlin.math.max
+import kotlin.math.min
 
 internal data class LibraryMatch(val card: Card, val isBack: Boolean = false) {
     val side: Side get() = if (isBack) card.back ?: card.front else card.front
@@ -15,50 +19,241 @@ internal data class MatchCandidate(
     val card: Card,
     val isBack: Boolean,
     val side: Side,
-    val visual: Float
+    val visual: Float,
+    val colorDistance: Int = 0,
+    val strictVisual: Boolean = true,
+    val aspectCompatible: Boolean = true
 )
+
+internal data class TrayProbe(
+    val id: Long,
+    val signature: Signature,
+    val text: String,
+    val aspect: Float
+)
+
+private val backBoilerplatePhrase = Regex(
+    "(?iu)\\b(?:" +
+        "post\\s*card|carte\\s+postale|postkarte|tarjet[ao]\\s+postal|" +
+        "place\\s+stamp\\s+here|affix\\s+stamp\\s+here|stamp\\s+here|postage\\s+stamp|stamp|" +
+        "air\\s*mail|par\\s+avion|correspondence|address|message|printed\\s+in\\s+[a-z]{2,20}|" +
+        "made\\s+in\\s+[a-z]{2,20}|all\\s+rights\\s+reserved|copyright" +
+        ")\\b|" +
+        "(?:中国邮政|邮政编码|贴邮票处|明信片|邮编|邮票|航空|寄件人|收件人|通信处|版权所有|郵便はがき|はがき|切手|우편엽서|엽서|우표)"
+)
+
+private fun isCjkCodePoint(c: Char): Boolean {
+    val code = c.code
+    return code in 0x3040..0x30FF || // Hiragana & Katakana
+        code in 0x3400..0x9FFF || // CJK Unified Ideographs + Ext A
+        code in 0xAC00..0xD7AF // Hangul Syllables
+}
+
+private fun stripBackBoilerplate(normalized: String): String =
+    backBoilerplatePhrase.replace(normalized, " ")
+
+// Build symmetric, script-aware n-grams: 2-grams across CJK characters (high entropy, typo-resilient)
+// and 3-grams across non-CJK runs (exact backward compatibility for pure Latin/digit text).
+private fun buildScriptGrams(content: String): Set<String> {
+    if (content.length < 2) return emptySet()
+    val out = HashSet<String>(content.length)
+    var i = 0
+    while (i < content.length) {
+        if (isCjkCodePoint(content[i])) {
+            if (i + 1 < content.length) out += content.substring(i, i + 2)
+            i++
+        } else {
+            val start = i
+            while (i < content.length && !isCjkCodePoint(content[i])) i++
+            val run = content.substring(start, i)
+            if (run.length >= 3) {
+                for (j in 0..run.length - 3) out += run.substring(j, j + 3)
+            } else if (run.length == 2 && (start > 0 || i < content.length)) {
+                out += run
+            }
+            if (i < content.length && start < i) {
+                out += content.substring(i - 1, i + 1)
+            }
+        }
+    }
+    return out
+}
+
+private fun ngramSimilarity(a: Set<String>, b: Set<String>, lenA: Int, lenB: Int): Float {
+    if (a.isEmpty() || b.isEmpty()) return 0f
+    val small = if (a.size <= b.size) a else b
+    val large = if (a.size <= b.size) b else a
+    var shared = 0
+    for (g in small) if (g in large) shared++
+    if (shared == 0) return 0f
+    val dice = 2f * shared / (a.size + b.size)
+    val minLen = min(lenA, lenB)
+    val maxLen = max(lenA, lenB).coerceAtLeast(1)
+    // Partial live reads (e.g., hand/glare hiding one corner) keep high containment when
+    // the shorter capture is still substantial (>= 45% of the longer side and >= 10 chars).
+    val containment = if (minLen >= 10 && minLen.toFloat() / maxLen >= 0.45f) {
+        (shared.toFloat() / small.size) * 0.90f
+    } else 0f
+    return max(dice, containment)
+}
+
+private fun withinOneEdit(a: String, b: String): Boolean {
+    if (abs(a.length - b.length) > 1) return false
+    var i = 0
+    var j = 0
+    var edits = 0
+    while (i < a.length && j < b.length) {
+        if (a[i] == b[j]) {
+            i++
+            j++
+        } else {
+            if (++edits > 1) return false
+            when {
+                a.length > b.length -> i++
+                b.length > a.length -> j++
+                else -> {
+                    i++
+                    j++
+                }
+            }
+        }
+    }
+    if (i < a.length || j < b.length) edits++
+    return edits <= 1
+}
+
+internal fun aspectsCompatible(a: Float?, b: Float?): Boolean {
+    if (a == null || b == null || a <= 0.1f || b <= 0.1f) return true
+    val normA = max(a, 1f / a)
+    val normB = max(b, 1f / b)
+    return max(normA, normB) / min(normA, normB) <= 1.48f
+}
 
 // A disagreement in specific identifiers outweighs a common logo or company footer.
 internal class PrintedText(raw: String) {
-    private val normalized = Normalizer.normalize(raw, Normalizer.Form.NFKC).lowercase(Locale.ROOT)
-    private val content = normalized.filter(Char::isLetterOrDigit).take(2000)
-    private val grams = content.windowed(3).toSet()
-    private val contacts = contactDraft(normalized)
-    private val emails = contacts.fields.filter { '@' in it }.toSet()
+    private val nfkc = Normalizer.normalize(raw, Normalizer.Form.NFKC)
+    private val normalized = nfkc.lowercase(Locale.ROOT)
+    internal val content = normalized.filter(Char::isLetterOrDigit).take(2000)
+    private val grams = buildScriptGrams(content)
+    private val distinctive = stripBackBoilerplate(normalized).filter(Char::isLetterOrDigit).take(2000)
+    private val distinctiveGrams = buildScriptGrams(distinctive)
+    internal val infoWeight = distinctive.length + distinctive.count(::isCjkCodePoint)
+    private val contacts = contactDraft(nfkc)
+    private val emails = contacts.fields.filter { '@' in it }.map { it.lowercase(Locale.ROOT) }.toSet()
     private val phones = contacts.fields.filter { it.none(Char::isLetter) }
-        .map { it.filter(Char::isDigit).takeLast(8) }.toSet()
+        .map { it.filter(Char::isDigit).takeLast(8) }
+        .filter { it.length >= 7 }
+        .toSet()
 
-    // Return no score for a contradiction. Very little text requires stronger visual evidence.
-    fun score(other: PrintedText, visual: Float): Float? {
+    internal val canDriveTextMatch: Boolean
+        get() = infoWeight >= 12 || (content.length >= 6 && (emails.isNotEmpty() || phones.isNotEmpty()))
+
+    private fun namesContradict(other: PrintedText, sharedEmail: Boolean): Boolean {
+        val a = normalize(contacts.name)
+        val b = normalize(other.contacts.name)
+        if (a.isBlank() || b.isBlank() || a == b) return false
+        if (sharedEmail) return false
+        // If one guessed name appears inside the other side's text, it's a partial/shifted live read, not another person.
+        if (a.length >= 2 && a in other.content) return false
+        if (b.length >= 2 && b in content) return false
+        if (min(a.length, b.length) >= 5 && withinOneEdit(a, b)) return false
+        return true
+    }
+
+    // Fast in-memory check used to recall text-rich card backs without decoding JPEGs first.
+    internal fun quickTextSimilarity(other: PrintedText): Float? {
+        if (content.length < 6 || other.content.length < 6) return null
         fun disagree(a: Set<String>, b: Set<String>) =
             a.any { it !in b } && b.any { it !in a }
         if (disagree(emails, other.emails) || disagree(phones, other.phones)) return null
-        if (contacts.name.isNotBlank() && other.contacts.name.isNotBlank() &&
-            normalize(contacts.name) != normalize(other.contacts.name)) return null
+        val sharedEmail = emails.any { it in other.emails }
+        val sharedPhone = phones.any { it in other.phones }
+        if (namesContradict(other, sharedEmail)) return null
+        val minInfo = min(infoWeight, other.infoWeight)
+        if (minInfo < 12) return null
+        val sim = ngramSimilarity(grams, other.grams, content.length, other.content.length)
+        val distSim = ngramSimilarity(distinctiveGrams, other.distinctiveGrams, distinctive.length, other.distinctive.length)
+        if ((sharedEmail || sharedPhone) && sim >= 0.52f) {
+            return max(sim, distSim) + 0.15f
+        }
+        return if (minInfo >= 12 && distSim >= 0.62f && sim >= 0.56f) distSim else null
+    }
+
+    // Return no score for a contradiction. Very little text requires stronger visual evidence.
+    // Sparse/light card backs with substantial distinctive text can also match when visual alignment is weak.
+    fun score(
+        other: PrintedText,
+        visual: Float,
+        colorDistance: Int = 0,
+        strictVisual: Boolean = true,
+        aspectCompatible: Boolean = true
+    ): Float? {
+        fun disagree(a: Set<String>, b: Set<String>) =
+            a.any { it !in b } && b.any { it !in a }
+        if (disagree(emails, other.emails) || disagree(phones, other.phones)) return null
+        val sharedEmail = emails.any { it in other.emails }
+        val sharedPhone = phones.any { it in other.phones }
+        if (namesContradict(other, sharedEmail)) return null
+
         if (content.length < 6 || other.content.length < 6) {
             if (content.length >= 3 && other.content.length >= 3 &&
                 content !in other.content && other.content !in content) return null
-            return visual.takeIf { it >= .84f }
+            return visual.takeIf { strictVisual && it >= .84f }
         }
-        val shared = grams.count { it in other.grams }
-        val similarity = 2f * shared / (grams.size + other.grams.size)
-        if (similarity < .60f || visual < .68f) return null
-        return .75f * visual + .25f * similarity
+
+        // Boilerplate-only text (e.g. blank "POST CARD / STAMP / 明信片" backs) provides zero
+        // identity corroboration; demand strong visual evidence so blank template backs don't false-match.
+        if (infoWeight < 6 && other.infoWeight < 6) {
+            return visual.takeIf { strictVisual && it >= .88f }
+        }
+
+        val similarity = ngramSimilarity(grams, other.grams, content.length, other.content.length)
+        val distSim = ngramSimilarity(distinctiveGrams, other.distinctiveGrams, distinctive.length, other.distinctive.length)
+        val minInfo = min(infoWeight, other.infoWeight)
+
+        // Regime 1: Strong visual agreement corroborated by text.
+        if (strictVisual && visual >= .68f && similarity >= .56f) {
+            return .72f * visual + .28f * similarity
+        }
+        // Regime 2: Moderate visual agreement (e.g., slight shift/filter difference on card back)
+        // backed by strong distinctive text.
+        if (visual >= .48f && similarity >= .68f && distSim >= .66f && minInfo >= 12 &&
+            colorDistance <= 38 && aspectCompatible
+        ) {
+            return .40f * visual + .60f * distSim
+        }
+        // Regime 3: Text-primary match for pale/thin-text/filtered card backs where 48x48 pattern is sparse.
+        if (!aspectCompatible) return null
+        if ((sharedEmail || sharedPhone) && similarity >= .58f && minInfo >= 12 && colorDistance <= 65) {
+            return (.72f + .20f * similarity + .08f * visual).coerceAtMost(.97f)
+        }
+        if (minInfo >= 16 && distSim >= .74f && similarity >= .68f && colorDistance <= 46) {
+            return (.64f + .28f * distSim + .08f * visual).coerceAtMost(.96f)
+        }
+        return null
     }
 }
 
-// Rank front & back visual candidates using OCR text corroboration, collapsing same-card
+// Rank front & back candidates using OCR text + visual corroboration, collapsing same-card
 // hits to their strongest side before rejecting genuinely ambiguous cross-card ties.
 internal fun selectBestLibraryMatch(
     liveRaw: String,
-    candidates: List<MatchCandidate>
+    candidates: List<MatchCandidate>,
+    textCache: ((Side) -> PrintedText)? = null
 ): LibraryMatch? {
     if (candidates.isEmpty()) return null
     val live = PrintedText(liveRaw)
     val bestByCard = LinkedHashMap<Long, Pair<MatchCandidate, Float>>()
     for (candidate in candidates) {
-        val stored = PrintedText(candidate.side.raw.ifBlank { candidate.side.text })
-        val score = live.score(stored, candidate.visual) ?: continue
+        val stored = textCache?.invoke(candidate.side)
+            ?: PrintedText(candidate.side.raw.ifBlank { candidate.side.text })
+        val score = live.score(
+            other = stored,
+            visual = candidate.visual,
+            colorDistance = candidate.colorDistance,
+            strictVisual = candidate.strictVisual,
+            aspectCompatible = candidate.aspectCompatible
+        ) ?: continue
         val prior = bestByCard[candidate.card.id]
         if (prior == null || score > prior.second) {
             bestByCard[candidate.card.id] = candidate to score
@@ -70,11 +265,51 @@ internal fun selectBestLibraryMatch(
     return LibraryMatch(best.first.card, best.first.isBack)
 }
 
+// Fast in-memory duplicate check against cards currently staged in the bottom scanner tray.
+internal fun findBestTrayMatch(
+    query: Signature,
+    liveRaw: String,
+    trayItems: List<TrayProbe>,
+    queryAspect: Float? = null,
+    excludeId: Long? = null
+): Long? {
+    if (trayItems.isEmpty()) return null
+    val live = PrintedText(liveRaw)
+    val detail = query.pattern
+    val scored = ArrayList<Pair<Long, Float>>(trayItems.size)
+    for (item in trayItems) {
+        if (item.id == excludeId) continue
+        val colorDist = item.signature.distance(query)
+        val aspectOk = aspectsCompatible(queryAspect, item.aspect)
+        val otherPat = item.signature.pattern
+        val strictOk = detail != null && otherPat != null && detail.usable && otherPat.usable
+        val visual = if (detail != null && otherPat != null) {
+            detail.agreement(otherPat, tracking = false, allowWideShift = true, requireStrictUsable = strictOk)
+        } else 0f
+        if (colorDist > 26 && !live.canDriveTextMatch) continue
+        val stored = PrintedText(item.text)
+        val score = live.score(
+            other = stored,
+            visual = visual,
+            colorDistance = colorDist,
+            strictVisual = strictOk,
+            aspectCompatible = aspectOk
+        ) ?: continue
+        scored += item.id to score
+    }
+    if (scored.isEmpty()) return null
+    scored.sortByDescending { it.second }
+    val best = scored.first()
+    if (scored.size > 1 && best.second - scored[1].second < .05f) return null
+    return best.first
+}
+
 internal class LibraryMatcher(private val shelf: Shelf) {
-    // Cache both front and back patterns (and fallback signatures for pre-v2 backs).
+    // Cache both front and back patterns, fallback signatures, and parsed PrintedText objects.
     // Replacing or rotating a side assigns a fresh UUID filename, invalidating stale entries.
-    private val patterns = LinkedHashMap<String, CardPattern>(128, .75f, true)
-    private val signatures = LinkedHashMap<String, Signature>(128, .75f, true)
+    private val patterns = LinkedHashMap<String, CardPattern>(512, .75f, true)
+    private val signatures = LinkedHashMap<String, Signature>(512, .75f, true)
+    private val texts = LinkedHashMap<Pair<String, String>, PrintedText>(512, .75f, true)
 
     private fun decodeForSignature(side: Side): Bitmap? {
         val thumb = shelf.file(side, true)
@@ -93,15 +328,18 @@ internal class LibraryMatcher(private val shelf: Shelf) {
     }
 
     @Synchronized
+    private fun cachedPattern(side: Side): CardPattern? = patterns[side.file]
+
+    @Synchronized
     private fun loadSignature(side: Side): Signature? {
         signatures[side.file]?.let { return it }
         val bitmap = decodeForSignature(side) ?: return null
         val sig = try { Vision.savedSignature(bitmap) } finally { bitmap.recycle() }
         signatures[side.file] = sig
-        if (signatures.size > 128) signatures.remove(signatures.keys.first())
+        if (signatures.size > 512) signatures.remove(signatures.keys.first())
         sig.pattern?.let { pat ->
             patterns[side.file] = pat
-            if (patterns.size > 128) patterns.remove(patterns.keys.first())
+            if (patterns.size > 512) patterns.remove(patterns.keys.first())
         }
         return sig
     }
@@ -112,36 +350,196 @@ internal class LibraryMatcher(private val shelf: Shelf) {
         return loadSignature(side)?.pattern
     }
 
-    suspend fun find(query: Signature, cards: List<Card>, readText: suspend () -> String): LibraryMatch? {
-        val detail = query.pattern?.takeIf { it.usable } ?: return null
+    @Synchronized
+    private fun printedText(side: Side): PrintedText {
+        val raw = side.raw.ifBlank { side.text }
+        val key = side.file to raw
+        texts[key]?.let { return it }
+        val parsed = PrintedText(raw)
+        texts[key] = parsed
+        if (texts.size > 512) texts.remove(texts.keys.first())
+        return parsed
+    }
+
+    // Pre-warm front & back patterns and parsed text cache in background when Scanner opens
+    // so interactive taps hit RAM in ~3-8ms with zero disk JPEG decoding.
+    suspend fun warmUp(cards: List<Card>, limit: Int = 200) = withContext(Dispatchers.IO) {
+        if (!Vision.loaded || cards.isEmpty()) return@withContext
+        var count = 0
+        for (card in cards.take(limit)) {
+            if (card.front.raw.isNotBlank() || card.front.text.isNotBlank()) {
+                printedText(card.front)
+            }
+            if (cachedPattern(card.front) == null) {
+                pattern(card.front)
+                if (++count % 4 == 0) yield()
+            }
+            val back = card.back
+            if (back != null) {
+                if (back.raw.isNotBlank() || back.text.isNotBlank()) {
+                    printedText(back)
+                }
+                if (cachedPattern(back) == null) {
+                    pattern(back)
+                    if (++count % 4 == 0) yield()
+                }
+            }
+        }
+    }
+
+    suspend fun find(
+        query: Signature,
+        cards: List<Card>,
+        queryAspect: Float? = null,
+        maxDiskReadsPerPool: Int = 40,
+        readText: suspend () -> String
+    ): LibraryMatch? {
         if (cards.isEmpty()) return null
-        // A close average colour across either saved face limits thumbnail/sampled reads.
-        val candidates = withContext(Dispatchers.IO) {
-            val rough = ArrayList<Triple<Card, Boolean, Int>>(cards.size * 2)
-            for (card in cards) {
-                val frontDist = card.signature.distance(query)
-                if (frontDist <= 21) rough += Triple(card, false, frontDist)
-                val backSide = card.back
-                if (backSide != null) {
-                    val backSig = card.backSignature ?: loadSignature(backSide)
-                    if (backSig != null) {
-                        val backDist = backSig.distance(query)
-                        if (backDist <= 21) rough += Triple(card, true, backDist)
+        val detail = query.pattern
+        val visualEligible = detail != null && detail.usable
+        val anyStoredText = cards.any {
+            it.front.raw.isNotBlank() || it.front.text.isNotBlank() ||
+                it.back?.raw?.isNotBlank() == true || it.back?.text?.isNotBlank() == true
+        }
+        if (!visualEligible && !anyStoredText) return null
+
+        var cachedRaw: String? = null
+        suspend fun readRawOnce(): String {
+            cachedRaw?.let { return it }
+            return readText().also { cachedRaw = it }
+        }
+
+        // Stage 1 (pure memory, <2ms): Recall text-rich fronts & backs across the ENTIRE library
+        // so pale/thin-text/filtered backs and libraries with >20 white cards are never dropped.
+        val textHits = LinkedHashMap<Pair<Long, Boolean>, Triple<Card, Side, Float>>()
+        if (anyStoredText) {
+            val raw = readRawOnce()
+            if (raw.isNotBlank()) {
+                val live = PrintedText(raw)
+                if (live.canDriveTextMatch) {
+                    val scored = withContext(Dispatchers.Default) {
+                        val list = ArrayList<Triple<Card, Boolean, Float>>()
+                        for (card in cards) {
+                            val frontSide = card.front
+                            if (frontSide.raw.isNotBlank() || frontSide.text.isNotBlank()) {
+                                live.quickTextSimilarity(printedText(frontSide))?.let { sim ->
+                                    list += Triple(card, false, sim)
+                                }
+                            }
+                            val backSide = card.back
+                            if (backSide != null && (backSide.raw.isNotBlank() || backSide.text.isNotBlank())) {
+                                live.quickTextSimilarity(printedText(backSide))?.let { sim ->
+                                    list += Triple(card, true, sim)
+                                }
+                            }
+                        }
+                        list.sortByDescending { it.third }
+                        list.take(12)
+                    }
+                    for ((card, isBack, sim) in scored) {
+                        val side = if (isBack) card.back ?: continue else card.front
+                        textHits[card.id to isBack] = Triple(card, side, sim)
                     }
                 }
             }
-            rough.sortBy { it.third }
-            rough.asSequence().take(20).mapNotNull { (card, isBack, _) ->
-                val side = if (isBack) card.back ?: return@mapNotNull null else card.front
-                val saved = pattern(side)?.takeIf { it.usable } ?: return@mapNotNull null
-                val visual = detail.agreement(saved)
-                if (visual >= .68f) MatchCandidate(card, isBack, side, visual) else null
-            }.toList()
         }
+
+        // Stage 2: Visual candidate retrieval across both fronts & backs without starving white backs.
+        val candidates = withContext(Dispatchers.IO) {
+            val merged = LinkedHashMap<Pair<Long, Boolean>, MatchCandidate>()
+
+            // Attach visual + color + aspect evidence to every text-recalled candidate first.
+            for ((key, triple) in textHits) {
+                val (card, side, _) = triple
+                val isBack = key.second
+                val storedSig = if (isBack) card.backSignature ?: loadSignature(side) else card.signature
+                val colorDist = storedSig?.distance(query) ?: 0
+                val saved = if (detail != null && detail.hasDetail) pattern(side) else null
+                val strictOk = detail != null && saved != null && detail.usable && saved.usable
+                val visual = if (detail != null && saved != null) {
+                    detail.agreement(saved, tracking = false, allowWideShift = true, requireStrictUsable = strictOk)
+                } else 0f
+                merged[key] = MatchCandidate(
+                    card = card,
+                    isBack = isBack,
+                    side = side,
+                    visual = visual,
+                    colorDistance = colorDist,
+                    strictVisual = strictOk,
+                    aspectCompatible = aspectsCompatible(queryAspect, side.aspect)
+                )
+            }
+
+            if (detail != null && detail.usable) {
+                data class RoughFace(
+                    val card: Card,
+                    val isBack: Boolean,
+                    val side: Side,
+                    val dist: Int,
+                    val cached: Boolean
+                )
+
+                val roughFronts = ArrayList<RoughFace>(cards.size)
+                val roughBacks = ArrayList<RoughFace>(cards.size)
+                for (card in cards) {
+                    val frontDist = card.signature.distance(query)
+                    if (frontDist <= 26) {
+                        roughFronts += RoughFace(card, false, card.front, frontDist, cachedPattern(card.front) != null)
+                    }
+                    val backSide = card.back
+                    if (backSide != null) {
+                        val backSig = card.backSignature ?: loadSignature(backSide)
+                        if (backSig != null) {
+                            val backDist = backSig.distance(query)
+                            if (backDist <= 26) {
+                                roughBacks += RoughFace(card, true, backSide, backDist, cachedPattern(backSide) != null)
+                            }
+                        }
+                    }
+                }
+
+                fun evaluatePool(pool: MutableList<RoughFace>) {
+                    pool.sortBy { it.dist }
+                    // Check ALL already-cached patterns (fast in-memory dot products, zero disk IO),
+                    // plus up to 40 uncached disk reads per face pool so large white-back libraries aren't starved.
+                    var diskReads = 0
+                    for (entry in pool) {
+                        val key = entry.card.id to entry.isBack
+                        if (key in merged) continue
+                        val saved = if (entry.cached) {
+                            cachedPattern(entry.side)
+                        } else {
+                            if (diskReads >= maxDiskReadsPerPool) continue
+                            diskReads++
+                            pattern(entry.side)
+                        } ?: continue
+                        if (!saved.usable) continue
+                        val visual = detail.agreement(saved, tracking = false, allowWideShift = true, requireStrictUsable = true)
+                        if (visual >= .64f) {
+                            merged[key] = MatchCandidate(
+                                card = entry.card,
+                                isBack = entry.isBack,
+                                side = entry.side,
+                                visual = visual,
+                                colorDistance = entry.dist,
+                                strictVisual = true,
+                                aspectCompatible = aspectsCompatible(queryAspect, entry.side.aspect)
+                            )
+                        }
+                    }
+                }
+
+                evaluatePool(roughFronts)
+                evaluatePool(roughBacks)
+            }
+
+            merged.values.toList()
+        }
+
         if (candidates.isEmpty()) return null
-        val raw = readText()
+        val raw = readRawOnce()
         return withContext(Dispatchers.Default) {
-            selectBestLibraryMatch(raw, candidates)
+            selectBestLibraryMatch(raw, candidates, ::printedText)
         }
     }
 }

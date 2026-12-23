@@ -32,7 +32,8 @@ internal data class ImportedCard(
     val sourceFile: File? = null,
     val cropQuad: Quad = fullFrameQuad,
     val rotationSteps: Int = 0,
-    val filter: PhotoFilter = PhotoFilter.ORIGINAL
+    val filter: PhotoFilter = PhotoFilter.ORIGINAL,
+    val optics: CameraOptics? = null
 ) {
     fun toSide() = StagedSide(staged.file, staged.aspect, signature, preview)
 }
@@ -66,6 +67,20 @@ private fun readExifOrientation(context: Context, uri: Uri): Int = runCatching {
         ExifInterface(stream).getAttributeInt(ExifInterface.TAG_ORIENTATION, ExifInterface.ORIENTATION_NORMAL)
     } ?: ExifInterface.ORIENTATION_NORMAL
 }.getOrDefault(ExifInterface.ORIENTATION_NORMAL)
+
+// Extract 35mm-equivalent focal ratio from EXIF so imported tilted photos (wide 24mm vs tele 50/77mm)
+// recover accurate physical card aspect ratio without guessing a fixed wide-lens focal length.
+internal fun readExifOptics(context: Context, uri: Uri): CameraOptics? = runCatching {
+    context.contentResolver.openInputStream(uri)?.use { stream ->
+        val exif = ExifInterface(stream)
+        val focal35 = exif.getAttributeInt(ExifInterface.TAG_FOCAL_LENGTH_IN_35MM_FILM, 0)
+        if (focal35 in 12..240) {
+            val ratio = (focal35.toDouble() / 36.0).takeIf { it in 0.30..6.5 }
+            if (ratio != null) return@use CameraOptics(focal35.toDouble(), 36.0, 24.0, calibratedFocalRatio = ratio)
+        }
+        null
+    }
+}.getOrNull()
 
 private fun applyExifOrientation(bitmap: Bitmap, orientation: Int): Bitmap {
     val matrix = Matrix()
@@ -156,7 +171,8 @@ internal suspend fun prepareImportedBitmap(
     shelf: Shelf,
     allowMultiple: Boolean = true,
     recycleInput: Boolean = false,
-    filter: PhotoFilter = PhotoFilter.DEFAULT
+    filter: PhotoFilter = PhotoFilter.DEFAULT,
+    optics: CameraOptics? = null
 ): ImportedSource = withContext(Dispatchers.Default) {
     val stagedFiles = mutableListOf<File>()
     try {
@@ -182,7 +198,8 @@ internal suspend fun prepareImportedBitmap(
 
                 for (detection in selected) {
                     coroutineContext.ensureActive()
-                    val croppedBmp = Vision.crop(mat, detection.quad, maxSize = 3840)
+                    val polishedQuad = Vision.polishQuadForCrop(mat, detection.quad)
+                    val croppedBmp = Vision.crop(mat, polishedQuad, maxSize = 3840, optics = optics)
                     var filteredBmp: Bitmap? = null
                     try {
                         val sig = Vision.savedSignature(croppedBmp)
@@ -195,8 +212,9 @@ internal suspend fun prepareImportedBitmap(
                             preview = preview,
                             signature = sig,
                             sourceFile = rawOriginalStaged.file,
-                            cropQuad = detection.quad,
-                            filter = filter
+                            cropQuad = polishedQuad,
+                            filter = filter,
+                            optics = optics
                         )
                     } finally {
                         if (filteredBmp != null && filteredBmp !== croppedBmp && !filteredBmp.isRecycled) {
@@ -221,7 +239,8 @@ internal suspend fun prepareImportedBitmap(
                     signature = originalSig,
                     sourceFile = rawOriginalStaged.file,
                     cropQuad = fullFrameQuad,
-                    filter = filter
+                    filter = filter,
+                    optics = optics
                 )
             } finally {
                 if (filteredOriginal !== bitmap && !filteredOriginal.isRecycled) filteredOriginal.recycle()
@@ -234,7 +253,8 @@ internal suspend fun prepareImportedBitmap(
                 signature = originalSig,
                 sourceFile = rawOriginalStaged.file,
                 cropQuad = fullFrameQuad,
-                filter = PhotoFilter.ORIGINAL
+                filter = PhotoFilter.ORIGINAL,
+                optics = optics
             )
         }
 
@@ -265,7 +285,15 @@ internal suspend fun prepareImportedUris(
         for (uri in uris) {
             coroutineContext.ensureActive()
             val decoded = runCatching { decodeImportedBitmap(context, uri) }.getOrNull() ?: continue
-            sources += prepareImportedBitmap(decoded, shelf, allowMultiple = allowMultiple, recycleInput = true, filter = filter)
+            val optics = readExifOptics(context, uri)
+            sources += prepareImportedBitmap(
+                decoded,
+                shelf,
+                allowMultiple = allowMultiple,
+                recycleInput = true,
+                filter = filter,
+                optics = optics
+            )
         }
         sources
     } catch (t: Throwable) {

@@ -58,6 +58,7 @@ import androidx.compose.ui.unit.IntSize
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.viewinterop.AndroidView
+import com.google.common.util.concurrent.ListenableFuture
 import androidx.core.content.ContextCompat
 import androidx.core.view.WindowCompat
 import androidx.core.view.WindowInsetsCompat
@@ -75,6 +76,18 @@ import java.util.concurrent.Executors
 import java.util.concurrent.TimeUnit
 import kotlin.math.roundToInt
 import kotlin.math.sqrt
+
+enum class FlashMode {
+    OFF,
+    ON,
+    TORCH;
+
+    fun next(): FlashMode = when (this) {
+        OFF -> ON
+        ON -> TORCH
+        TORCH -> OFF
+    }
+}
 
 @Composable
 fun FullScreenPreview() {
@@ -120,17 +133,26 @@ class CameraControls(val camera: Camera, private val preview: PreviewView, val b
             activeW.toDouble() / cropW.toDouble()
         } else 1.0
         val zoomFactor = controlZoom?.toDouble()?.takeIf { it in 0.4..12.0 } ?: zoomRatio.toDouble()
-        val effectiveZoom = if (cropScale > 1.02) cropScale else zoomFactor
+        val effectiveZoom = if (cropScale > 1.02 && cropScale >= zoomFactor * 0.96) cropScale else zoomFactor
 
-        // Prefer factory-calibrated LENS_INTRINSIC_CALIBRATION scaled to active zoom / crop region when valid.
-        val calibratedRatio = intrinsics?.takeIf { it.size >= 2 && it[0] > 0f && it[1] > 0f }?.let { cal ->
+        val dimensions = sensor
+        val focal = currentFocal ?: defaultFocal
+        val physicalRatio = if (dimensions != null && focal != null && dimensions.width > 0f && dimensions.height > 0f) {
+            (focal.toDouble() / maxOf(dimensions.width, dimensions.height).toDouble()) * effectiveZoom
+        } else null
+
+        // Prefer factory-calibrated LENS_INTRINSIC_CALIBRATION scaled to active zoom / crop region,
+        // but cross-validate against physical focal/sensor ratio so Quad-Bayer binning or logical
+        // multi-camera metadata mismatches (often off by 2x) can never poison aspect rectification.
+        val rawCalibrated = intrinsics?.takeIf { it.size >= 2 && it[0] > 0f && it[1] > 0f }?.let { cal ->
             val refW = (preCorrectionArray?.width() ?: activeW)?.takeIf { it > 0 } ?: return@let null
             val fx = (cal[0] + cal[1]) * 0.5
             ((fx / refW.toDouble()) * effectiveZoom).takeIf { it in 0.28..6.5 }
         }
+        val calibratedRatio = if (rawCalibrated != null && physicalRatio != null && physicalRatio > 0.1) {
+            rawCalibrated.takeIf { (it / physicalRatio) in 0.78..1.28 }
+        } else rawCalibrated
 
-        val dimensions = sensor
-        val focal = currentFocal ?: defaultFocal
         return when {
             dimensions != null && focal != null -> CameraOptics(
                 focalMm = focal.toDouble() * effectiveZoom,
@@ -144,6 +166,7 @@ class CameraControls(val camera: Camera, private val preview: PreviewView, val b
     }
     private val lockSupported = camera2.getCameraCharacteristic(CameraCharacteristics.CONTROL_AWB_LOCK_AVAILABLE) == true
     private var lockRequested = false
+    private var currentFlashMode = FlashMode.OFF
     private var converged = false
     private var lastChange = SystemClock.elapsedRealtime()
     private var lastCard = 0L
@@ -200,9 +223,14 @@ class CameraControls(val camera: Camera, private val preview: PreviewView, val b
         lockRequested = hold
         lastChange = SystemClock.elapsedRealtime()
         lightChanged = 0
-        val options = CaptureRequestOptions.Builder()
-            .setCaptureRequestOption(CaptureRequest.CONTROL_AWB_LOCK,hold).build()
-        Camera2CameraControl.from(camera.cameraControl).addCaptureRequestOptions(options)
+        if (hold) {
+            val options = CaptureRequestOptions.Builder()
+                .setCaptureRequestOption(CaptureRequest.CONTROL_AWB_LOCK, true).build()
+            Camera2CameraControl.from(camera.cameraControl).addCaptureRequestOptions(options)
+        } else {
+            // Clear custom AWB lock so HAL returns to AWB_STATE_CONVERGED (required by CameraX flash 3A check).
+            Camera2CameraControl.from(camera.cameraControl).clearCaptureRequestOptions()
+        }
     }
 
     fun resetColors() {
@@ -212,10 +240,27 @@ class CameraControls(val camera: Camera, private val preview: PreviewView, val b
         lastCard = 0L
     }
 
-    // Never lock white balance while the camera is finding a neutral point.
+    fun setFlashMode(mode: FlashMode): ListenableFuture<Void> {
+        currentFlashMode = mode
+        resetColors()
+        // Use true hardware strobe flash (FLASH_MODE_ON) when ON; AWB lock is disabled in ON mode
+        // so CameraX ConvergenceUtils.is3AConverged (which excludes AwbState.LOCKED) never stalls for 5s.
+        capture?.flashMode = if (mode == FlashMode.ON) {
+            ImageCapture.FLASH_MODE_ON
+        } else {
+            ImageCapture.FLASH_MODE_OFF
+        }
+        return camera.cameraControl.enableTorch(mode == FlashMode.TORCH)
+    }
+
+    fun prepareFlashCapture() {
+        if (lockRequested) resetColors()
+    }
+
+    // Never lock white balance while the camera is finding a neutral point or when strobe flash is armed.
     // Short tracking gaps and changes in card ordering must not toggle the lock.
     fun meter(frame: Frame) {
-        if (!lockSupported) return
+        if (!lockSupported || currentFlashMode == FlashMode.ON) return
         val stable = frame.targets.any { it.hits >= 4 }
         if (stable) lastCard = frame.time
         if (lockRequested) {
@@ -513,10 +558,14 @@ fun CameraStream(
 }
 
 // Only a tap requests a full-sized image. No file or gallery entry is created here.
-internal suspend fun <T> ImageCapture.readOnce(read: (ImageProxy) -> T): T? =
+internal suspend fun <T> ImageCapture.readOnce(
+    onCaptured: (() -> Unit)? = null,
+    read: (ImageProxy) -> T
+): T? =
     suspendCancellableCoroutine { continuation ->
         takePicture(Dispatchers.Default.asExecutor(), object : ImageCapture.OnImageCapturedCallback() {
             override fun onCaptureSuccess(image: ImageProxy) {
+                onCaptured?.invoke()
                 val value = try {
                     if (continuation.isActive) read(image) else null
                 } catch (error: Exception) {
@@ -526,6 +575,7 @@ internal suspend fun <T> ImageCapture.readOnce(read: (ImageProxy) -> T): T? =
                 if (continuation.isActive) continuation.resume(value)
             }
             override fun onError(exception: ImageCaptureException) {
+                onCaptured?.invoke()
                 android.util.Log.w("PostSnapCamera","Cannot acquire selected frame",exception)
                 if (continuation.isActive) continuation.resume(null)
             }

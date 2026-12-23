@@ -88,15 +88,20 @@ private data class Shot(
     val source: Bitmap? = null,
     val cropQuad: Quad = fullFrameQuad,
     val filter: PhotoFilter = PhotoFilter.DEFAULT,
-    val optics: CameraOptics? = null
+    val optics: CameraOptics? = null,
+    val signature: Signature = target.signature,
+    val previewText: String = "",
+    val needsFilter: Boolean = false
 )
 private sealed interface ReviewKind {
     data class Duplicate(val matchedBack: Boolean) : ReviewKind
     data class DuplicateForTrayBack(val armed: StagedCard, val matchedBack: Boolean) : ReviewKind
     data class DuplicateForExistingBack(val pairTarget: Card, val matchedBack: Boolean) : ReviewKind
+    data class DuplicateOfTray(val matched: StagedCard) : ReviewKind
+    data class DuplicateOfTrayForBack(val armed: StagedCard, val matched: StagedCard) : ReviewKind
 }
 
-private data class Review(val shot: Shot, val card: Card, val kind: ReviewKind)
+private data class Review(val shot: Shot, val card: Card?, val kind: ReviewKind)
 private data class StagedCard(
     val id: Long,
     val trackId: Long,
@@ -111,7 +116,8 @@ private data class StagedCard(
     val rotationSteps: Int = 0,
     val needsCropHint: Boolean = false,
     val filter: PhotoFilter = PhotoFilter.DEFAULT,
-    val optics: CameraOptics? = null
+    val optics: CameraOptics? = null,
+    val previewText: String = ""
 ) {
     fun toSide() = StagedSide(file, aspect, signature, preview)
 }
@@ -215,7 +221,12 @@ private sealed interface CardMotion {
     ) : CardMotion
 }
 
-private class Readout(val signature: Signature, val text: String) {
+private class Readout(
+    val signature: Signature,
+    val text: String,
+    val aspect: Float = 1.5f,
+    val settled: Boolean = false
+) {
     val label = contactsIn(text).firstOrNull()
         ?: text.lineSequence().firstOrNull { it.trim().length >= 3 }.orEmpty().take(60)
 }
@@ -255,18 +266,23 @@ fun Scanner(album: Album, cards: List<Card>) {
             FrameAnalyzer({ next -> main.execute { frame = next; controls?.meter(next); error = false } }, { main.execute { error = true } })
         }
         DisposableEffect(analyzer) { onDispose { analyzer.close() } }
-        var torch by remember { mutableStateOf(false) }
-        fun toggle(on: Boolean) {
-            val current = controls?.camera ?: return
-            controls?.resetColors()
-            val result = current.cameraControl.enableTorch(on)
-            torch = on
+        var flashMode by remember { mutableStateOf(FlashMode.OFF) }
+        fun setFlash(next: FlashMode) {
+            val current = controls ?: return
+            val targetMode = if (next == FlashMode.ON && current.capture == null) FlashMode.TORCH else next
+            val result = current.setFlashMode(targetMode)
+            flashMode = targetMode
             result.addListener({
-                if (current == controls?.camera && torch == on && runCatching { result.get() }.isFailure) {
-                    torch = false
-                    if (on) album.message("Couldn't turn on the flash")
+                if (current == controls && flashMode == targetMode && runCatching { result.get() }.isFailure) {
+                    flashMode = FlashMode.OFF
+                    current.setFlashMode(FlashMode.OFF)
+                    if (targetMode != FlashMode.OFF) album.message("Couldn't turn on the flash")
                 }
             }, main)
+        }
+        LaunchedEffect(controls) {
+            val current = controls ?: return@LaunchedEffect
+            if (flashMode != FlashMode.OFF) setFlash(flashMode)
         }
         LaunchedEffect(Unit) {
             while (true) {
@@ -276,23 +292,30 @@ fun Scanner(album: Album, cards: List<Card>) {
         }
         Box(Modifier.fillMaxSize().background(Color.Black)) {
             CameraStream(analyzer, { controls = it }, { error = true }, {
-                if (torch) toggle(false)
+                if (flashMode == FlashMode.TORCH) setFlash(FlashMode.OFF)
                 frame = Frame()
             })
             key(album.retake) {
                 ScanSurface(album, cards, frame.targets, analyzer::take, ::leave,
-                    controls?.camera?.cameraInfo?.hasFlashUnit() == true, torch, { toggle(!torch) }, error, controls,
+                    controls?.camera?.cameraInfo?.hasFlashUnit() == true, flashMode, { setFlash(flashMode.next()) }, error, controls,
                     ownsBitmaps = true,
                     captureCard = { selected ->
                         val target = analyzer.latest(selected)
-                        val camera = controls?.capture
+                        val activeControls = controls
+                        val camera = activeControls?.capture
+                        val strobeFlash = flashMode == FlashMode.ON &&
+                            activeControls?.camera?.cameraInfo?.hasFlashUnit() == true
                         when {
                             target == null -> null
                             camera == null -> withContext(Dispatchers.Default) { analyzer.takeWithSource(target, 1280) }
-                            else -> camera.readOnce { Vision.selectedCapture(it, target, analyzer.optics) }
-                                ?: withContext(Dispatchers.Default) {
+                            else -> {
+                                if (strobeFlash) activeControls.prepareFlashCapture()
+                                camera.readOnce {
+                                    Vision.selectedCapture(it, target, analyzer.optics, flashLit = strobeFlash)
+                                } ?: withContext(Dispatchers.Default) {
                                     analyzer.latest(selected)?.takeIf { it.hits >= 4 }?.let { analyzer.takeWithSource(it, 1280) }
                                 }
+                            }
                         }
                     })
             }
@@ -303,7 +326,7 @@ fun Scanner(album: Album, cards: List<Card>) {
 @Composable
 internal fun ScanSurface(
     album: Album, cards: List<Card>, targets: List<Target>, take: (Target, Int) -> Bitmap?,
-    leave: () -> Unit, hasFlash: Boolean = false, torch: Boolean = false,
+    leave: () -> Unit, hasFlash: Boolean = false, flashMode: FlashMode = FlashMode.OFF,
     toggleFlash: () -> Unit = {}, error: Boolean = false, controls: CameraControls? = null,
     ownsBitmaps: Boolean = false,
     capture: suspend (Target) -> Bitmap? = { take(it, 1280) },
@@ -366,11 +389,16 @@ internal fun ScanSurface(
     var busyCommit by remember { mutableStateOf(false) }
     val busy = remember { mutableStateMapOf<Long, Boolean>() }
     val stagedTracks = remember { mutableStateMapOf<Long, Long>() }
+    val pendingStages = remember { mutableMapOf<Long, Deferred<Boolean>>() }
     val saved = remember { mutableStateMapOf<Long, Long>() }
     val used = remember { mutableStateMapOf<Long, Long>() }
     val previews = remember { mutableStateMapOf<Long, Readout>() }
     val matcher = remember(album.shelf) { LibraryMatcher(album.shelf) }
     var matches by remember { mutableStateOf<Map<Long, LibraryMatch>>(emptyMap()) }
+    var trayMatches by remember { mutableStateOf<Map<Long, Long>>(emptyMap()) }
+    LaunchedEffect(cards) {
+        if (cards.isNotEmpty()) matcher.warmUp(cards)
+    }
     var review by remember { mutableStateOf<Review?>(null) }
     var replacing by remember { mutableStateOf(false) }
     var choosing by remember { mutableStateOf(false) }
@@ -437,6 +465,18 @@ internal fun ScanSurface(
         statusToast = StatusToast(nextEffectId++, text, accent)
     }
 
+    var announcedFlashMode by remember { mutableStateOf(flashMode) }
+    LaunchedEffect(flashMode) {
+        if (flashMode != announcedFlashMode) {
+            announcedFlashMode = flashMode
+            when (flashMode) {
+                FlashMode.OFF -> showToast("Flash off", Color.White)
+                FlashMode.ON -> showToast("Flash on", gold)
+                FlashMode.TORCH -> showToast("Flash always on", gold)
+            }
+        }
+    }
+
     fun hideCardTemporarily(cardId: Long) {
         hiddenCardIds[cardId] = (hiddenCardIds[cardId] ?: 0) + 1
     }
@@ -482,20 +522,42 @@ internal fun ScanSurface(
     fun activeMatch(id: Long): LibraryMatch? =
         if (id in saved || id in used || id in stagedTracks) null else matches[id]
 
+    fun activeTrayMatch(id: Long): StagedCard? {
+        if (id in saved || id in used || id in stagedTracks) return null
+        val matchedId = trayMatches[id] ?: return null
+        return tray.firstOrNull { it.id == matchedId }
+    }
+
     LaunchedEffect(cards, request) {
         if (request != null) {
             matches = emptyMap()
+            trayMatches = emptyMap()
             return@LaunchedEffect
         }
-        snapshotFlow { previews.toMap() to (saved.keys.toSet() + used.keys.toSet() + stagedTracks.keys.toSet()) }
-            .collectLatest { (snapshot, excluded) ->
-                val confirmed = mutableMapOf<Long, LibraryMatch>()
-                for ((id, probe) in snapshot) {
-                    if (id in excluded) continue
-                    matcher.find(probe.signature, cards) { probe.text }?.let { confirmed[id] = it }
+        snapshotFlow {
+            Triple(
+                previews.toMap(),
+                saved.keys.toSet() + used.keys.toSet() + stagedTracks.keys.toSet(),
+                tray.map { TrayProbe(it.id, it.signature, it.previewText, it.aspect) }
+            )
+        }.collectLatest { (snapshot, excluded, trayProbes) ->
+            val confirmed = mutableMapOf<Long, LibraryMatch>()
+            val confirmedTray = mutableMapOf<Long, Long>()
+            for ((id, probe) in snapshot) {
+                if (id in excluded) continue
+                val libMatch = matcher.find(probe.signature, cards, probe.aspect) { probe.text }
+                if (libMatch != null) {
+                    confirmed[id] = libMatch
+                } else if (trayProbes.isNotEmpty()) {
+                    val trayHit = withContext(Dispatchers.Default) {
+                        findBestTrayMatch(probe.signature, probe.text, trayProbes, probe.aspect)
+                    }
+                    if (trayHit != null) confirmedTray[id] = trayHit
                 }
-                matches = confirmed
             }
+            matches = confirmed
+            trayMatches = confirmedTray
+        }
     }
     LaunchedEffect(ids) {
         val activeIds = ids.toSet()
@@ -506,16 +568,26 @@ internal fun ScanSurface(
     }
     LaunchedEffect(Unit) {
         while (true) {
-            delay(230)
-            val target = latest.firstOrNull { it.id !in previews && it.hits >= 4 } ?: continue
+            delay(120)
+            val target = latest.firstOrNull { it.id !in previews && it.hits >= 3 }
+                ?: latest.firstOrNull { t -> previews[t.id]?.settled == false && t.stability >= 0.72f }
+                ?: continue
+            val prior = previews[target.id]
             val preview = withContext(Dispatchers.Default) { take(target, 660) } ?: continue
-            val text = try {
-                runCatching { album.reader.preview(preview) }.getOrDefault("")
+            val (sharpSig, aspect, text) = try {
+                val sig = withContext(Dispatchers.Default) {
+                    if (Vision.loaded) Vision.savedSignature(preview) else target.signature
+                }
+                val asp = preview.width.toFloat() / preview.height.coerceAtLeast(1)
+                val ocr = runCatching { album.reader.preview(preview) }.getOrDefault("")
+                Triple(sig, asp, ocr)
             } finally {
                 if (ownsBitmaps) preview.recycle()
             }
             if (latest.any { it.id == target.id && it.signature.sameTrack(target.signature) }) {
-                previews[target.id] = Readout(target.signature, text)
+                val mergedText = if (text.isNotBlank()) text else prior?.text.orEmpty()
+                val isSettled = target.stability >= 0.72f || prior != null
+                previews[target.id] = Readout(sharpSig, mergedText, aspect, settled = isSettled)
             }
         }
     }
@@ -533,6 +605,23 @@ internal fun ScanSurface(
         if (ownsBitmaps && shot.source != null && shot.source !== shot.image && shot.source !== shot.preview && !shot.source.isRecycled) {
             shot.source.recycle()
         }
+    }
+
+    suspend fun resolveFilteredCrop(shot: Shot): Bitmap {
+        if (!shot.needsFilter || shot.filter == PhotoFilter.ORIGINAL) return shot.image
+        return withContext(Dispatchers.Default) { PhotoFilters.apply(shot.image, shot.filter) }
+    }
+
+    suspend fun awaitStaged(cardId: Long) {
+        val job = pendingStages[cardId] ?: return
+        val ok = runCatching { job.await() }.getOrDefault(false)
+        pendingStages.remove(cardId)
+        check(ok) { "Couldn't finish saving staged card" }
+    }
+
+    suspend fun finishPendingStageBeforeDelete(cardId: Long) {
+        val job = pendingStages.remove(cardId) ?: return
+        runCatching { job.join() }
     }
 
     fun flipTrayCard(cardId: Long) {
@@ -581,6 +670,7 @@ internal fun ScanSurface(
         haptic.performHapticFeedback(HapticFeedbackType.LongPress)
         showToast("Discarded", danger)
         album.run {
+            finishPendingStageBeforeDelete(item.id)
             album.shelf.discardStaged(item.file)
             val src = item.sourceFile
             if (src != null && src != item.file && tray.none { it.sourceFile == src }) {
@@ -617,6 +707,7 @@ internal fun ScanSurface(
         if (stagedTracks[item.trackId] == item.id) stagedTracks.remove(item.trackId)
         album.run {
             try {
+                awaitStaged(item.id)
                 val (albumId, _) = album.shelf.commitStaged(item.toSide())
                 if (album.scanning) album.added += albumId
                 saved[item.trackId] = albumId
@@ -663,6 +754,8 @@ internal fun ScanSurface(
         if (stagedTracks[backItem.trackId] == backItem.id) stagedTracks.remove(backItem.trackId)
         album.run {
             try {
+                awaitStaged(frontItem.id)
+                awaitStaged(backItem.id)
                 val (albumId, _) = album.shelf.commitStaged(frontItem.toSide(), backItem.toSide())
                 if (album.scanning) album.added += albumId
                 saved[frontItem.trackId] = albumId
@@ -724,6 +817,7 @@ internal fun ScanSurface(
             try {
                 val committed = mutableListOf<Pair<Long, StagedCard>>()
                 for (item in remaining) {
+                    awaitStaged(item.id)
                     val (albumId, _) = album.shelf.commitStaged(item.toSide())
                     if (album.scanning) album.added += albumId
                     saved[item.trackId] = albumId
@@ -786,6 +880,7 @@ internal fun ScanSurface(
                             tray.remove(item)
                             cardBounds.remove(item.id)
                             if (stagedTracks[item.trackId] == item.id) stagedTracks.remove(item.trackId)
+                            finishPendingStageBeforeDelete(item.id)
                             album.shelf.discardStaged(item.file)
                             val src = item.sourceFile
                             if (src != null && src != item.file && tray.none { it.sourceFile == src }) {
@@ -817,6 +912,7 @@ internal fun ScanSurface(
                             tray.remove(item)
                             cardBounds.remove(item.id)
                             if (stagedTracks[item.trackId] == item.id) stagedTracks.remove(item.trackId)
+                            finishPendingStageBeforeDelete(item.id)
                             album.shelf.discardStaged(item.file)
                             val src = item.sourceFile
                             if (src != null && src != item.file && tray.none { it.sourceFile == src }) {
@@ -917,54 +1013,77 @@ internal fun ScanSurface(
 
     fun stageNewFront(shot: Shot) {
         val id = shot.target.id
-        busy[id] = true
         val startRect = quadRectInRoot(shot.target.quad)
-        album.run {
-            try {
-                val (stagedFile, sourceStaged) = coroutineScope {
-                    val imgJob = async { album.shelf.stage(shot.image) }
-                    val srcJob = if (shot.source != null && shot.source !== shot.image && !shot.source.isRecycled) {
-                        async { runCatching { album.shelf.stage(shot.source).file }.getOrNull() }
-                    } else null
-                    imgJob.await() to srcJob?.await()
-                }
-                val item = StagedCard(
-                    id = nextTrayId++,
-                    trackId = id,
-                    file = stagedFile.file,
-                    aspect = stagedFile.aspect,
-                    signature = shot.target.signature,
-                    preview = shot.preview,
-                    flipped = false,
-                    sourceFile = sourceStaged,
-                    cropQuad = if (sourceStaged != null) shot.cropQuad else fullFrameQuad,
-                    autoQuad = if (sourceStaged != null) shot.cropQuad else null,
-                    filter = shot.filter,
-                    optics = if (sourceStaged != null) shot.optics else null
+        val hasDistinctSource = shot.source != null && shot.source !== shot.image && !shot.source.isRecycled
+        val imgFile = album.shelf.allocateStagedFile()
+        val srcFile = if (hasDistinctSource) album.shelf.allocateStagedFile() else null
+        val aspect = shot.image.width.toFloat() / shot.image.height.coerceAtLeast(1)
+        val trayId = nextTrayId++
+        val item = StagedCard(
+            id = trayId,
+            trackId = id,
+            file = imgFile,
+            aspect = aspect,
+            signature = shot.signature,
+            preview = shot.preview,
+            flipped = false,
+            sourceFile = srcFile,
+            cropQuad = if (srcFile != null) shot.cropQuad else fullFrameQuad,
+            autoQuad = if (srcFile != null) shot.cropQuad else null,
+            filter = shot.filter,
+            optics = if (srcFile != null) shot.optics else null,
+            previewText = shot.previewText
+        )
+        // Optimistically insert into tray & launch fly animation immediately (~0ms wait!),
+        // while full-HD photo filtering and JPEG staging finish asynchronously in the background.
+        val endRect = expectedTraySlotRect(item.aspect)
+        tray += item
+        stagedTracks[id] = item.id
+        undoStack += TrayUndo.Staged(item.id)
+        if (startRect != null && endRect != null) {
+            launchMotion(
+                CardMotion.Fly(
+                    id = nextEffectId++,
+                    preview = item.preview,
+                    start = startRect,
+                    end = endRect,
+                    arcLiftPx = with(density) { 26.dp.toPx() },
+                    durationMs = 340,
+                    borderColor = mint,
+                    targetCardId = item.id
                 )
-                val endRect = expectedTraySlotRect(item.aspect)
-                tray += item
-                stagedTracks[id] = item.id
-                undoStack += TrayUndo.Staged(item.id)
-                if (startRect != null && endRect != null) {
-                    launchMotion(
-                        CardMotion.Fly(
-                            id = nextEffectId++,
-                            preview = item.preview,
-                            start = startRect,
-                            end = endRect,
-                            arcLiftPx = with(density) { 26.dp.toPx() },
-                            durationMs = 340,
-                            borderColor = mint,
-                            targetCardId = item.id
-                        )
-                    )
+            )
+        }
+        haptic.performHapticFeedback(HapticFeedbackType.LongPress)
+
+        val stageJob = album.launchAsync {
+            var filtered: Bitmap? = null
+            try {
+                filtered = resolveFilteredCrop(shot)
+                val readyCrop = filtered
+                coroutineScope {
+                    val imgJob = async { album.shelf.writeStagedFile(readyCrop, imgFile, quality = 93) }
+                    val srcJob = if (srcFile != null && shot.source != null && !shot.source.isRecycled) {
+                        async { runCatching { album.shelf.writeStagedFile(shot.source, srcFile, quality = 90) } }
+                    } else null
+                    imgJob.await()
+                    srcJob?.await()
                 }
-                haptic.performHapticFeedback(HapticFeedbackType.LongPress)
+                true
+            } catch (e: CancellationException) {
+                throw e
+            } catch (_: Exception) {
+                false
             } finally {
+                if (filtered != null && filtered !== shot.image && filtered !== shot.preview && !filtered.isRecycled) {
+                    filtered.recycle()
+                }
                 releaseShot(shot)
-                busy.remove(id)
             }
+        }
+        pendingStages[trayId] = stageJob
+        stageJob.invokeOnCompletion {
+            if (pendingStages[trayId] === stageJob) pendingStages.remove(trayId)
         }
     }
 
@@ -996,9 +1115,12 @@ internal fun ScanSurface(
         cardBounds.remove(armed.id)
         if (stagedTracks[armed.trackId] == armed.id) stagedTracks.remove(armed.trackId)
         album.run {
+            var filtered: Bitmap? = null
             try {
-                val backFile = album.shelf.stage(shot.image)
-                val backSide = StagedSide(backFile.file, backFile.aspect, shot.target.signature, shot.preview)
+                awaitStaged(armed.id)
+                filtered = resolveFilteredCrop(shot)
+                val backFile = album.shelf.stage(filtered)
+                val backSide = StagedSide(backFile.file, backFile.aspect, shot.signature, shot.preview)
                 val (albumId, _) = album.shelf.commitStaged(armed.toSide(), backSide)
                 if (album.scanning) album.added += albumId
                 saved[armed.trackId] = albumId
@@ -1011,6 +1133,9 @@ internal fun ScanSurface(
                 stagedTracks[armed.trackId] = armed.id
                 throw e
             } finally {
+                if (filtered != null && filtered !== shot.image && filtered !== shot.preview && !filtered.isRecycled) {
+                    filtered.recycle()
+                }
                 releaseShot(shot)
                 busy.remove(id)
                 busyCommit = false
@@ -1038,13 +1163,18 @@ internal fun ScanSurface(
             )
         }
         album.run {
+            var filtered: Bitmap? = null
             try {
-                val (cardId, file) = album.shelf.save(shot.image, shot.target.signature, card.id)
+                filtered = resolveFilteredCrop(shot)
+                val (cardId, file) = album.shelf.save(filtered, shot.signature, card.id)
                 haptic.performHapticFeedback(HapticFeedbackType.LongPress)
                 used[id] = cardId
                 undoStack += TrayUndo.PairedExisting(cardId, file, id)
                 if (album.pairing == card.id) album.finishPair(true)
             } finally {
+                if (filtered != null && filtered !== shot.image && filtered !== shot.preview && !filtered.isRecycled) {
+                    filtered.recycle()
+                }
                 releaseShot(shot)
                 busy.remove(id)
             }
@@ -1084,6 +1214,7 @@ internal fun ScanSurface(
         if (stagedTracks[armed.trackId] == armed.id) stagedTracks.remove(armed.trackId)
         album.run {
             try {
+                awaitStaged(armed.id)
                 cleanupUnusedImportFiles(allSources, album.shelf, keepFiles)
                 val (albumId, _) = album.shelf.commitStaged(armed.toSide(), backCard.toSide())
                 if (album.scanning) album.added += albumId
@@ -1101,25 +1232,50 @@ internal fun ScanSurface(
         }
     }
 
-    suspend fun findDuplicateForFile(signature: Signature, imageFile: File): LibraryMatch? {
+    suspend fun readPreviewTextForFile(imageFile: File): String {
+        val probe = withContext(Dispatchers.IO) {
+            val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+            BitmapFactory.decodeFile(imageFile.path, bounds)
+            if (bounds.outWidth <= 0 || bounds.outHeight <= 0) return@withContext null
+            val longest = maxOf(bounds.outWidth, bounds.outHeight)
+            var sample = 1
+            while (longest / (sample * 2) >= 720) sample *= 2
+            BitmapFactory.decodeFile(imageFile.path, BitmapFactory.Options().apply { inSampleSize = sample })
+        } ?: return ""
+        return try {
+            runCatching { album.reader.preview(probe) }.getOrDefault("")
+        } finally {
+            probe.recycle()
+        }
+    }
+
+    suspend fun findDuplicateForFile(
+        signature: Signature,
+        imageFile: File,
+        aspect: Float? = null,
+        preReadText: String? = null
+    ): LibraryMatch? {
         val currentCards = album.shelf.cards.value.ifEmpty { cards }
         if (currentCards.isEmpty()) return null
-        return matcher.find(signature, currentCards) {
-            val probe = withContext(Dispatchers.IO) {
-                val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
-                BitmapFactory.decodeFile(imageFile.path, bounds)
-                if (bounds.outWidth <= 0 || bounds.outHeight <= 0) return@withContext null
-                val longest = maxOf(bounds.outWidth, bounds.outHeight)
-                var sample = 1
-                while (longest / (sample * 2) >= 720) sample *= 2
-                BitmapFactory.decodeFile(imageFile.path, BitmapFactory.Options().apply { inSampleSize = sample })
-            } ?: return@find ""
-            try {
-                runCatching { album.reader.preview(probe) }.getOrDefault("")
-            } finally {
-                probe.recycle()
-            }
+        return matcher.find(signature, currentCards, aspect) {
+            preReadText ?: readPreviewTextForFile(imageFile)
         }
+    }
+
+    suspend fun findTrayDuplicateForFile(
+        signature: Signature,
+        imageFile: File,
+        aspect: Float? = null,
+        preReadText: String? = null
+    ): StagedCard? {
+        val currentTray = tray.toList()
+        if (currentTray.isEmpty()) return null
+        val probes = currentTray.map { TrayProbe(it.id, it.signature, it.previewText, it.aspect) }
+        val text = preReadText ?: readPreviewTextForFile(imageFile)
+        val matchedId = withContext(Dispatchers.Default) {
+            findBestTrayMatch(signature, text, probes, aspect)
+        } ?: return null
+        return currentTray.firstOrNull { it.id == matchedId }
     }
 
     // Route imported photos straight into the shared Scanner staging tray (zero intermediate dialog!)
@@ -1153,7 +1309,8 @@ internal fun ScanSurface(
                 autoQuad = if (hasDistinctAuto) card.cropQuad else null,
                 rotationSteps = card.rotationSteps,
                 needsCropHint = uncropped,
-                filter = card.filter
+                filter = card.filter,
+                optics = card.optics
             )
             val endRect = expectedTraySlotRect(item.aspect)
             tray += item
@@ -1242,16 +1399,24 @@ internal fun ScanSurface(
                             stageImportedDirectly(prepared)
                         } else if (src.hasCrop) {
                             val chosen = src.activeCards.first()
-                            val dupMatch = findDuplicateForFile(chosen.signature, chosen.staged.file)
-                            if (dupMatch != null) {
+                            val fileText = readPreviewTextForFile(chosen.staged.file)
+                            val dupMatch = findDuplicateForFile(chosen.signature, chosen.staged.file, chosen.staged.aspect, fileText)
+                            val trayDup = if (dupMatch == null) {
+                                findTrayDuplicateForFile(chosen.signature, chosen.staged.file, chosen.staged.aspect, fileText)
+                            } else null
+                            if (dupMatch != null || trayDup != null) {
                                 val bmp = withContext(Dispatchers.IO) { BitmapFactory.decodeFile(chosen.staged.file.path) }
                                 album.run { cleanupUnusedImportFiles(prepared, album.shelf) }
                                 if (bmp == null) {
                                     showToast("Couldn't read selected photo", danger)
                                 } else {
                                     val dummyTarget = Target(-chosen.id, Detection(chosen.cropQuad, chosen.signature), 5)
-                                    val shot = Shot(dummyTarget, bmp, chosen.preview, filter = chosen.filter)
-                                    review = Review(shot, dupMatch.card, ReviewKind.DuplicateForTrayBack(stillArmed, dupMatch.isBack))
+                                    val shot = Shot(dummyTarget, bmp, chosen.preview, filter = chosen.filter, signature = chosen.signature, previewText = fileText)
+                                    review = if (dupMatch != null) {
+                                        Review(shot, dupMatch.card, ReviewKind.DuplicateForTrayBack(stillArmed, dupMatch.isBack))
+                                    } else {
+                                        Review(shot, null, ReviewKind.DuplicateOfTrayForBack(stillArmed, requireNotNull(trayDup)))
+                                    }
                                 }
                             } else {
                                 attachImportedBackToArmed(stillArmed, chosen, prepared)
@@ -1297,7 +1462,16 @@ internal fun ScanSurface(
     fun openCropEditor(item: StagedCard) {
         if (busyCommit || acquiring || importing || replacing || draggingCard != null || croppingCard != null || directCropTask != null) return
         haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
-        croppingCard = item
+        val pending = pendingStages[item.id]
+        if (pending == null || pending.isCompleted) {
+            croppingCard = item
+        } else {
+            scope.launch {
+                runCatching { awaitStaged(item.id) }
+                val latestItem = tray.firstOrNull { it.id == item.id } ?: return@launch
+                if (croppingCard == null && directCropTask == null) croppingCard = latestItem
+            }
+        }
     }
 
     fun applyCropToTrayCard(target: StagedCard, spec: PhotoEditSpec) {
@@ -1410,7 +1584,7 @@ internal fun ScanSurface(
                             album.message("Card changed. Please try again.")
                             return@run
                         }
-                        val dupMatch = findDuplicateForFile(result.signature, result.staged.file)
+                        val dupMatch = findDuplicateForFile(result.signature, result.staged.file, result.staged.aspect)
                         directCropTask = null
                         if (dupMatch != null) {
                             val bmp = withContext(Dispatchers.IO) { BitmapFactory.decodeFile(result.staged.file.path) }
@@ -1421,7 +1595,7 @@ internal fun ScanSurface(
                                 return@run
                             }
                             val dummyTarget = Target(task.trackId ?: -(nextEffectId++), Detection(result.quad, result.signature), 5)
-                            val shot = Shot(dummyTarget, bmp, result.preview, filter = result.filter)
+                            val shot = Shot(dummyTarget, bmp, result.preview, filter = result.filter, signature = result.signature)
                             review = Review(shot, dupMatch.card, ReviewKind.DuplicateForExistingBack(currentCard, dupMatch.isBack))
                         } else {
                             val (cardId, fileName) = album.shelf.saveBackStaged(
@@ -1444,9 +1618,13 @@ internal fun ScanSurface(
                             cleanupDirectCropTask(task)
                             return@run
                         }
-                        val dupMatch = findDuplicateForFile(result.signature, result.staged.file)
+                        val fileText = readPreviewTextForFile(result.staged.file)
+                        val dupMatch = findDuplicateForFile(result.signature, result.staged.file, result.staged.aspect, fileText)
+                        val trayDup = if (dupMatch == null) {
+                            findTrayDuplicateForFile(result.signature, result.staged.file, result.staged.aspect, fileText)
+                        } else null
                         directCropTask = null
-                        if (dupMatch != null) {
+                        if (dupMatch != null || trayDup != null) {
                             val bmp = withContext(Dispatchers.IO) { BitmapFactory.decodeFile(result.staged.file.path) }
                             album.shelf.discardStaged(result.staged.file)
                             cleanupDirectCropTask(task)
@@ -1455,8 +1633,12 @@ internal fun ScanSurface(
                                 return@run
                             }
                             val dummyTarget = Target(-(nextEffectId++), Detection(result.quad, result.signature), 5)
-                            val shot = Shot(dummyTarget, bmp, result.preview, filter = result.filter)
-                            review = Review(shot, dupMatch.card, ReviewKind.DuplicateForTrayBack(stillArmed, dupMatch.isBack))
+                            val shot = Shot(dummyTarget, bmp, result.preview, filter = result.filter, signature = result.signature, previewText = fileText)
+                            review = if (dupMatch != null) {
+                                Review(shot, dupMatch.card, ReviewKind.DuplicateForTrayBack(stillArmed, dupMatch.isBack))
+                            } else {
+                                Review(shot, null, ReviewKind.DuplicateOfTrayForBack(stillArmed, requireNotNull(trayDup)))
+                            }
                         } else {
                             val card = ImportedCard(
                                 id = nextEffectId++,
@@ -1508,13 +1690,16 @@ internal fun ScanSurface(
         haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
         quadFlashes += QuadFlash(nextEffectId++, target.quad, mint)
         val candidate = if (request != null) null else activeMatch(target.id)
-        if (selectedExisting != null || request != null || candidate != null) choosing = true
+        val trayCandidate = if (request != null) null else activeTrayMatch(target.id)
+        if (selectedExisting != null || request != null || candidate != null || trayCandidate != null) choosing = true
         var submitted = false
         busy[target.id] = true
         acquiring = true
         scope.launch {
             try {
+                val tTap = SystemClock.elapsedRealtime()
                 val captured = captureCard(target)
+                val tCap = SystemClock.elapsedRealtime() - tTap
                 if (captured == null) {
                     album.message("Couldn't confirm the card. Tap again.")
                     return@launch
@@ -1575,30 +1760,74 @@ internal fun ScanSurface(
                     }
                     return@launch
                 }
-                val match = if (cards.isEmpty()) null else {
-                    val probe = withContext(Dispatchers.Default) { scalePreview(rawCrop, 720) }
-                    try {
-                        val signature = withContext(Dispatchers.Default) { Vision.savedSignature(probe) }
-                        matcher.find(signature, cards) {
-                            runCatching { album.reader.preview(probe) }.getOrDefault("")
-                        }
-                    } finally { if (probe !== rawCrop) probe.recycle() }
-                }
+                val tCheckStart = SystemClock.elapsedRealtime()
+                val cropAspect = rawCrop.width.toFloat() / rawCrop.height.coerceAtLeast(1)
                 val activeFilter = album.scanFilter
-                val bitmap = withContext(Dispatchers.Default) {
-                    val filtered = PhotoFilters.apply(rawCrop, activeFilter)
-                    if (ownsBitmaps && filtered !== rawCrop && rawCrop !== sourceBmp && !rawCrop.isRecycled) {
-                        rawCrop.recycle()
+                val probe480 = withContext(Dispatchers.Default) { scalePreview(rawCrop, 480) }
+                val liveProbe = previews[target.id]
+                val (displayPreview, checkTriple) = try {
+                    coroutineScope {
+                        val previewJob = async(Dispatchers.Default) {
+                            PhotoFilters.apply(probe480, activeFilter)
+                        }
+                        val matchJob = async(Dispatchers.Default) {
+                            val cropSig = if (Vision.loaded) Vision.savedSignature(probe480) else target.signature
+                            var cachedProbeText: String? = liveProbe?.text
+                            suspend fun readProbeTextOnce(): String {
+                                cachedProbeText?.let { return it }
+                                val ocr = withTimeoutOrNull(180) {
+                                    runCatching { album.reader.preview(probe480, fast = true) }.getOrDefault("")
+                                }.orEmpty()
+                                cachedProbeText = ocr
+                                return ocr
+                            }
+                            val libMatch = if (cards.isEmpty()) null else {
+                                matcher.find(cropSig, cards, cropAspect, maxDiskReadsPerPool = 12) { readProbeTextOnce() }
+                            }
+                            val currentTray = tray.toList()
+                            val trayHit = if (libMatch != null || currentTray.isEmpty()) null else {
+                                val probes = currentTray.map { TrayProbe(it.id, it.signature, it.previewText, it.aspect) }
+                                val liveText = readProbeTextOnce()
+                                val hitId = findBestTrayMatch(cropSig, liveText, probes, cropAspect)
+                                currentTray.firstOrNull { it.id == hitId }
+                            }
+                            Triple(cropSig, cachedProbeText.orEmpty(), libMatch to trayHit)
+                        }
+                        previewJob.await() to matchJob.await()
                     }
-                    filtered
+                } catch (e: Throwable) {
+                    if (probe480 !== rawCrop && !probe480.isRecycled) probe480.recycle()
+                    throw e
                 }
-                val displayPreview = withContext(Dispatchers.Default) { scalePreview(bitmap, 480) }
-                val shot = Shot(target, bitmap, displayPreview, sourceBmp, captured.quad, activeFilter, captured.optics)
+                if (probe480 !== rawCrop && probe480 !== displayPreview && !probe480.isRecycled) {
+                    probe480.recycle()
+                }
+                val (cropSignature, capturedText, matchPair) = checkTriple
+                val (match, trayMatch) = matchPair
+                val tCheck = SystemClock.elapsedRealtime() - tCheckStart
+                android.util.Log.i(
+                    "PostSnapPerf",
+                    "tap->ready total=${SystemClock.elapsedRealtime() - tTap}ms capture=${tCap}ms check+preview=${tCheck}ms reusedLiveOcr=${liveProbe != null}"
+                )
+                val shot = Shot(
+                    target = target,
+                    image = rawCrop,
+                    preview = displayPreview,
+                    source = sourceBmp,
+                    cropQuad = captured.quad,
+                    filter = activeFilter,
+                    optics = captured.optics,
+                    signature = cropSignature,
+                    previewText = capturedText,
+                    needsFilter = activeFilter != PhotoFilter.ORIGINAL
+                )
                 when {
                     armed != null && match != null -> review = Review(shot, match.card, ReviewKind.DuplicateForTrayBack(armed, match.isBack))
+                    armed != null && trayMatch != null -> review = Review(shot, null, ReviewKind.DuplicateOfTrayForBack(armed, trayMatch))
                     armed != null -> { submitted = true; attachBackToTrayCard(armed, shot) }
                     match != null -> review = Review(shot, match.card, ReviewKind.Duplicate(match.isBack))
-                    else -> { submitted = true; stageNewFront(shot) }
+                    trayMatch != null -> review = Review(shot, null, ReviewKind.DuplicateOfTray(trayMatch))
+                    else -> stageNewFront(shot)
                 }
             } finally {
                 acquiring = false
@@ -1704,7 +1933,7 @@ internal fun ScanSurface(
         existingPairing != null -> if (targets.isEmpty()) "Show the back" else "Tap the matching back"
         armedTrayCard != null -> if (targets.isEmpty()) "Show the back" else "Tap the back to attach"
         targets.isEmpty() -> "Point at a postcard"
-        targets.any { !saved.containsKey(it.id) && !stagedTracks.containsKey(it.id) && activeMatch(it.id) == null } -> "Tap a card to add it"
+        targets.any { !saved.containsKey(it.id) && !stagedTracks.containsKey(it.id) && activeMatch(it.id) == null && activeTrayMatch(it.id) == null } -> "Tap a card to add it"
         targets.any { !saved.containsKey(it.id) && !stagedTracks.containsKey(it.id) } -> "Tap to compare"
         else -> "Ready for more"
     }
@@ -1727,8 +1956,53 @@ internal fun ScanSurface(
         fun color(t: Target) = when {
             used.containsKey(t.id) -> Color.LightGray
             saved.containsKey(t.id) || stagedTracks.containsKey(t.id) -> sky
-            activeMatch(t.id) != null -> gold
+            activeMatch(t.id) != null || activeTrayMatch(t.id) != null -> gold
             else -> mint
+        }
+
+        // 60fps display interpolation of tracked quads so wireframe glides seamlessly between
+        // analyzer frames without discrete stepping or visible tremor.
+        val displayedQuads = remember { mutableStateMapOf<Long, Quad>() }
+        LaunchedEffect(Unit) {
+            var lastNanos = 0L
+            while (true) {
+                withFrameNanos { frameNanos ->
+                    val dt = if (lastNanos == 0L) 0.016f
+                    else ((frameNanos - lastNanos) * 1e-9f).coerceIn(0.004f, 0.05f)
+                    lastNanos = frameNanos
+                    val current = latest
+                    if (current.isEmpty()) {
+                        if (displayedQuads.isNotEmpty()) displayedQuads.clear()
+                    } else {
+                        val activeIds = HashSet<Long>(current.size)
+                        val blend = 1f - exp(-dt * 24f)
+                        for (t in current) {
+                            activeIds += t.id
+                            val prev = displayedQuads[t.id]
+                            if (prev == null) {
+                                displayedQuads[t.id] = t.quad
+                            } else {
+                                // Align corner permutation so cyclic shifts never twist the wireframe.
+                                val shift = (0..3).minBy { off ->
+                                    prev.points.indices.sumOf { i ->
+                                        prev.points[i].distance(t.quad.points[(i + off) % 4]).toDouble()
+                                    }
+                                }
+                                var maxDelta = 0f
+                                val nextPts = List(4) { i ->
+                                    val a = prev.points[i]
+                                    val b = t.quad.points[(i + shift) % 4]
+                                    val d = a.distance(b)
+                                    if (d > maxDelta) maxDelta = d
+                                    if (d < 0.0005f) b else PointF(a.x + (b.x - a.x) * blend, a.y + (b.y - a.y) * blend)
+                                }
+                                if (maxDelta >= 0.0005f) displayedQuads[t.id] = Quad(nextPts)
+                            }
+                        }
+                        displayedQuads.keys.retainAll(activeIds)
+                    }
+                }
+            }
         }
 
         // 1. Viewfinder overlay (quads, corner dots, shutter flash, tap-to-capture, tap-empty-to-focus)
@@ -1741,7 +2015,7 @@ internal fun ScanSurface(
             Canvas(Modifier.fillMaxSize().pointerInput(controls) {
                 fun hit(pos: Offset): Target? {
                     val point = PointF(pos.x / size.width, pos.y / size.height)
-                    return latest.firstOrNull { it.quad.contains(point) }
+                    return latest.firstOrNull { (displayedQuads[it.id] ?: it.quad).contains(point) }
                 }
                 awaitEachGesture {
                     val down = awaitFirstDown()
@@ -1793,17 +2067,24 @@ internal fun ScanSurface(
                 }
             }) {
                 for (target in targets) {
-                    val points = target.quad.points.map { Offset(it.x * size.width, it.y * size.height) }
+                    val quad = displayedQuads[target.id] ?: target.quad
+                    val points = quad.points.map { Offset(it.x * size.width, it.y * size.height) }
+                    val locked = target.stability >= 0.72f
+                    val frameStroke = if (locked) stroke * 1.18f else stroke
+                    val baseColor = color(target)
                     val path = Path().apply {
                         moveTo(points.first().x, points.first().y)
                         points.drop(1).forEach { lineTo(it.x, it.y) }
                         close()
                     }
-                    drawPath(path, Color.Black.copy(alpha = .35f), style = Stroke(stroke * 2))
-                    drawPath(path, color(target), style = Stroke(stroke))
+                    if (locked) {
+                        drawPath(path, baseColor.copy(alpha = 0.08f))
+                    }
+                    drawPath(path, Color.Black.copy(alpha = .35f), style = Stroke(frameStroke * 2))
+                    drawPath(path, baseColor, style = Stroke(frameStroke, join = StrokeJoin.Round))
                     for (point in points) {
-                        drawCircle(Color.White, stroke * 2.6f, point)
-                        drawCircle(color(target), stroke * 1.9f, point)
+                        drawCircle(Color.White, frameStroke * 2.5f, point)
+                        drawCircle(baseColor, frameStroke * 1.85f, point)
                     }
                 }
                 focusAt?.let { at ->
@@ -1819,6 +2100,7 @@ internal fun ScanSurface(
                 val existing = cards.firstOrNull { it.id == saved[target.id] }
                 val inTray = stagedTracks.containsKey(target.id)
                 val match = activeMatch(target.id)
+                val trayMatch = activeTrayMatch(target.id)
                 val paired = used.containsKey(target.id)
                 val readout = previews[target.id]?.label.orEmpty()
                 val meta = when {
@@ -1826,6 +2108,7 @@ internal fun ScanSurface(
                     existing != null -> if (existing.back != null) "Both sides" else "Added"
                     inTray -> "In tray"
                     match != null -> (if (match.isBack) "Library back · " else "Library · ") + match.card.label
+                    trayMatch != null -> if (armedTrayCard != null && trayMatch.id == armedTrayCard.id) "Same as front" else "Already in tray"
                     else -> ""
                 }
                 val label = listOf(readout, meta).filter(String::isNotEmpty).distinct().joinToString("\n")
@@ -1839,7 +2122,7 @@ internal fun ScanSurface(
                     existingPairing != null || armedTrayCard != null -> "Choose back"
                     existing != null -> "View saved postcard"
                     inTray -> "Flip staged postcard"
-                    match != null -> "Compare postcard"
+                    match != null || trayMatch != null -> "Compare postcard"
                     else -> "Add postcard"
                 }
                 Box(Modifier.offset(width * q.left, top).size(width * (q.right - q.left), bottom - top)
@@ -2409,16 +2692,34 @@ internal fun ScanSurface(
                             horizontalArrangement = Arrangement.spacedBy(8.dp)
                         ) {
                             if (hasFlash) {
+                                val flashBg = when (flashMode) {
+                                    FlashMode.OFF -> ink
+                                    FlashMode.ON -> gold
+                                    FlashMode.TORCH -> Color(0xfffff4cc)
+                                }
+                                val flashFg = if (flashMode == FlashMode.OFF) Color.White else Color.Black
+                                val flashDesc = when (flashMode) {
+                                    FlashMode.OFF -> "Turn flash on"
+                                    FlashMode.ON -> "Flash on, switch to always on"
+                                    FlashMode.TORCH -> "Turn flash off"
+                                }
                                 IconButton(
-                                    onClick = toggleFlash,
-                                    modifier = Modifier.size(44.dp).semantics {
-                                        contentDescription = if (torch) "Turn flash off" else "Turn flash on"
+                                    onClick = {
+                                        haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                                        toggleFlash()
                                     },
+                                    modifier = Modifier
+                                        .size(44.dp)
+                                        .then(
+                                            if (flashMode == FlashMode.TORCH) Modifier.border(1.5.dp, gold, CircleShape)
+                                            else Modifier
+                                        )
+                                        .semantics { contentDescription = flashDesc },
                                     colors = IconButtonDefaults.iconButtonColors(
-                                        containerColor = if (torch) gold else ink,
-                                        contentColor = if (torch) Color.Black else Color.White
+                                        containerColor = flashBg,
+                                        contentColor = flashFg
                                     )
-                                ) { FlashIcon(torch) }
+                                ) { FlashIcon(flashMode) }
                             }
                             IconButton(
                                 onClick = ::launchImportPicker,
@@ -2709,38 +3010,43 @@ internal fun ScanSurface(
                 }
             },
             openSaved = { isBack ->
+                val savedCard = choice.card ?: return@ReviewSheet
                 if (!replacing) {
                     releaseShot(choice.shot)
                     review = null
                     if (choice.kind is ReviewKind.DuplicateForExistingBack) {
                         album.finishPair(false)
                     }
-                    album.open(choice.card.id, back = isBack)
+                    album.open(savedCard.id, back = isBack)
                 }
             },
             scanSavedBack = {
+                val savedCard = choice.card ?: return@ReviewSheet
                 if (!replacing) {
                     releaseShot(choice.shot)
                     review = null
-                    album.pairing = choice.card.id
+                    album.pairing = savedCard.id
                 }
             },
             replaceSaved = {
                 val dup = choice.kind as? ReviewKind.Duplicate ?: return@ReviewSheet
-                val targetSide = if (dup.matchedBack) choice.card.back ?: return@ReviewSheet else choice.card.front
+                val savedCard = choice.card ?: return@ReviewSheet
+                val targetSide = if (dup.matchedBack) savedCard.back ?: return@ReviewSheet else savedCard.front
                 if (!replacing && !busyCommit) {
                     replacing = true
-                    val replacement = Retake(choice.card.id, dup.matchedBack, targetSide.file)
-                    val oldThumb = if (!dup.matchedBack) album.shelf.file(choice.card.front, true) else null
+                    val replacement = Retake(savedCard.id, dup.matchedBack, targetSide.file)
+                    val oldThumb = if (!dup.matchedBack) album.shelf.file(savedCard.front, true) else null
                     val trackId = choice.shot.target.id
                     val startRect = quadRectInRoot(choice.shot.target.quad)
                     val endRect = albumBounds
                     val previewBmp = choice.shot.preview
                     album.run {
+                        var filtered: Bitmap? = null
                         try {
-                            album.shelf.retake(replacement, choice.shot.image, choice.shot.target.signature)
+                            filtered = resolveFilteredCrop(choice.shot)
+                            album.shelf.retake(replacement, filtered, choice.shot.signature)
                             oldThumb?.let { album.thumbnails.remove(it) }
-                            saved[trackId] = choice.card.id
+                            saved[trackId] = savedCard.id
                             if (startRect != null && endRect != null) {
                                 launchMotion(
                                     CardMotion.Fly(
@@ -2760,6 +3066,9 @@ internal fun ScanSurface(
                             haptic.performHapticFeedback(HapticFeedbackType.LongPress)
                             showToast(if (dup.matchedBack) "Replaced saved back" else "Replaced saved photo")
                         } finally {
+                            if (filtered != null && filtered !== choice.shot.image && filtered !== choice.shot.preview && !filtered.isRecycled) {
+                                filtered.recycle()
+                            }
                             releaseShot(choice.shot)
                             review = null
                             replacing = false
@@ -2770,8 +3079,13 @@ internal fun ScanSurface(
             confirm = {
                 review = null
                 when (val kind = choice.kind) {
-                    is ReviewKind.Duplicate -> stageNewFront(choice.shot)
+                    is ReviewKind.Duplicate, is ReviewKind.DuplicateOfTray -> stageNewFront(choice.shot)
                     is ReviewKind.DuplicateForTrayBack -> {
+                        val stillArmed = tray.firstOrNull { it.id == kind.armed.id }
+                        if (stillArmed != null) attachBackToTrayCard(stillArmed, choice.shot)
+                        else releaseShot(choice.shot)
+                    }
+                    is ReviewKind.DuplicateOfTrayForBack -> {
                         val stillArmed = tray.firstOrNull { it.id == kind.armed.id }
                         if (stillArmed != null) attachBackToTrayCard(stillArmed, choice.shot)
                         else releaseShot(choice.shot)
@@ -3067,16 +3381,25 @@ private fun ReviewSheet(
         is ReviewKind.Duplicate -> kind.matchedBack
         is ReviewKind.DuplicateForTrayBack -> kind.matchedBack
         is ReviewKind.DuplicateForExistingBack -> kind.matchedBack
+        is ReviewKind.DuplicateOfTray, is ReviewKind.DuplicateOfTrayForBack -> false
     }
-    val current = if (matchedBack) review.card.back ?: review.card.front else review.card.front
+    val matchedCard = review.card
+    val matchedTray = when (val kind = review.kind) {
+        is ReviewKind.DuplicateOfTray -> kind.matched
+        is ReviewKind.DuplicateOfTrayForBack -> kind.matched
+        else -> null
+    }
     val title = when (val kind = review.kind) {
         is ReviewKind.Duplicate -> if (kind.matchedBack) "Matching back" else "Matching design"
         is ReviewKind.DuplicateForTrayBack -> if (kind.matchedBack) "Matching saved back" else "Matching saved front"
         is ReviewKind.DuplicateForExistingBack -> when {
-            review.card.id == kind.pairTarget.id && !kind.matchedBack -> "Matches this card's front"
+            matchedCard?.id == kind.pairTarget.id && !kind.matchedBack -> "Matches this card's front"
             kind.matchedBack -> "Matching saved back"
             else -> "Matching saved front"
         }
+        is ReviewKind.DuplicateOfTray -> "Already in tray"
+        is ReviewKind.DuplicateOfTrayForBack ->
+            if (kind.matched.id == kind.armed.id) "Matches this card's front" else "Matching card in tray"
     }
     ModalBottomSheet(onDismissRequest = dismiss, sheetState = rememberModalBottomSheetState(
         skipPartiallyExpanded = true, confirmValueChange = { !replacing || it != SheetValue.Hidden })) {
@@ -3084,17 +3407,33 @@ private fun ReviewSheet(
             Text(title, style = MaterialTheme.typography.titleLarge)
             Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
                 Column(Modifier.weight(1f)) {
-                    Text(if (matchedBack) "Library · Back" else "Library")
-                    Photo(
-                        album.shelf.file(current, !matchedBack),
-                        review.card.label,
-                        Modifier.fillMaxWidth().height(116.dp),
-                        maxSide = if (matchedBack) 480 else 0
-                    )
-                    Text(review.card.label, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                    if (matchedCard != null) {
+                        val current = if (matchedBack) matchedCard.back ?: matchedCard.front else matchedCard.front
+                        Text(if (matchedBack) "Library · Back" else "Library")
+                        Photo(
+                            album.shelf.file(current, !matchedBack),
+                            matchedCard.label,
+                            Modifier.fillMaxWidth().height(116.dp),
+                            maxSide = if (matchedBack) 480 else 0
+                        )
+                        Text(matchedCard.label, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                    } else if (matchedTray != null) {
+                        val sameAsArmedFront = review.kind is ReviewKind.DuplicateOfTrayForBack &&
+                            matchedTray.id == review.kind.armed.id
+                        Text(if (sameAsArmedFront) "This card · Front" else "In tray")
+                        Image(
+                            matchedTray.preview.asImageBitmap(),
+                            null,
+                            Modifier.fillMaxWidth().height(116.dp)
+                        )
+                    }
                 }
                 Column(Modifier.weight(1f)) {
-                    Text(if (review.kind is ReviewKind.Duplicate) "In view" else "New back")
+                    val rightLabel = when (review.kind) {
+                        is ReviewKind.Duplicate, is ReviewKind.DuplicateOfTray -> "In view"
+                        else -> "New back"
+                    }
+                    Text(rightLabel)
                     Image(review.shot.preview.asImageBitmap(), null, Modifier.fillMaxWidth().height(116.dp))
                 }
             }
@@ -3110,7 +3449,7 @@ private fun ReviewSheet(
                             else "Replace saved photo"
                         )
                     }
-                    if (!kind.matchedBack && review.card.back == null) {
+                    if (!kind.matchedBack && matchedCard?.back == null) {
                         OutlinedButton(scanSavedBack, Modifier.fillMaxWidth(), enabled = !replacing) {
                             Text("Scan back for saved card")
                         }
@@ -3128,12 +3467,20 @@ private fun ReviewSheet(
                 }
                 is ReviewKind.DuplicateForExistingBack -> {
                     Button(confirm, Modifier.fillMaxWidth()) { Text("Save as back anyway") }
-                    if (review.card.id != kind.pairTarget.id) {
+                    if (matchedCard != null && matchedCard.id != kind.pairTarget.id) {
                         OutlinedButton({ openSaved(kind.matchedBack) }, Modifier.fillMaxWidth()) {
                             Text("View saved card")
                         }
                     }
                     TextButton(dismiss, Modifier.fillMaxWidth()) { Text("Choose another back") }
+                }
+                is ReviewKind.DuplicateOfTray -> {
+                    Button(dismiss, Modifier.fillMaxWidth()) { Text("Cancel") }
+                    TextButton(confirm, Modifier.fillMaxWidth()) { Text("Save as a separate card") }
+                }
+                is ReviewKind.DuplicateOfTrayForBack -> {
+                    Button(dismiss, Modifier.fillMaxWidth()) { Text("Choose another back") }
+                    OutlinedButton(confirm, Modifier.fillMaxWidth()) { Text("Use as back anyway") }
                 }
             }
             Spacer(Modifier.height(8.dp))

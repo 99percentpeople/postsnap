@@ -52,17 +52,50 @@ fun ScanIcon() {
 }
 
 @Composable
-fun FlashIcon(active: Boolean) {
+fun FlashIcon(active: Boolean) = FlashIcon(if (active) FlashMode.ON else FlashMode.OFF)
+
+@Composable
+fun FlashIcon(mode: FlashMode) {
     val color = LocalContentColor.current
     Canvas(Modifier.size(24.dp)) {
-        val w = size.width / 24
-        val bolt = Path().apply {
-            moveTo(13*w,2*w); lineTo(5*w,14*w); lineTo(11*w,14*w)
-            lineTo(10*w,22*w); lineTo(19*w,10*w); lineTo(12*w,10*w); close()
-        }
-        if (active) drawPath(bolt,color) else {
-            drawPath(bolt,color,style = Stroke(1.7f*w, join = StrokeJoin.Round))
-            drawLine(color,Offset(3*w,3*w),Offset(21*w,21*w),2*w,StrokeCap.Round)
+        val w = size.width / 24f
+        when (mode) {
+            FlashMode.OFF -> {
+                val bolt = Path().apply {
+                    moveTo(13 * w, 2 * w); lineTo(5 * w, 14 * w); lineTo(11 * w, 14 * w)
+                    lineTo(10 * w, 22 * w); lineTo(19 * w, 10 * w); lineTo(12 * w, 10 * w); close()
+                }
+                drawPath(bolt, color, style = Stroke(1.7f * w, join = StrokeJoin.Round))
+                drawLine(color, Offset(3 * w, 3 * w), Offset(21 * w, 21 * w), 2 * w, StrokeCap.Round)
+            }
+            FlashMode.ON -> {
+                val bolt = Path().apply {
+                    moveTo(13 * w, 2 * w); lineTo(5 * w, 14 * w); lineTo(11 * w, 14 * w)
+                    lineTo(10 * w, 22 * w); lineTo(19 * w, 10 * w); lineTo(12 * w, 10 * w); close()
+                }
+                drawPath(bolt, color)
+            }
+            FlashMode.TORCH -> {
+                // Upward light rays
+                drawLine(color, Offset(12 * w, 6.2f * w), Offset(12 * w, 2.4f * w), 1.8f * w, StrokeCap.Round)
+                drawLine(color, Offset(8.4f * w, 7.0f * w), Offset(6.0f * w, 4.0f * w), 1.8f * w, StrokeCap.Round)
+                drawLine(color, Offset(15.6f * w, 7.0f * w), Offset(18.0f * w, 4.0f * w), 1.8f * w, StrokeCap.Round)
+                // Torch head + handle
+                val head = Path().apply {
+                    moveTo(7.2f * w, 9.2f * w)
+                    lineTo(16.8f * w, 9.2f * w)
+                    lineTo(14.8f * w, 12.8f * w)
+                    lineTo(9.2f * w, 12.8f * w)
+                    close()
+                }
+                drawPath(head, color)
+                drawRoundRect(
+                    color = color,
+                    topLeft = Offset(9.5f * w, 12.4f * w),
+                    size = Size(5.0f * w, 8.8f * w),
+                    cornerRadius = CornerRadius(1.6f * w, 1.6f * w)
+                )
+            }
         }
     }
 }

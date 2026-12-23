@@ -265,6 +265,27 @@ class Shelf(context: Context, private val reader: OfflineReader, directory: Stri
         }
     }
 
+    fun allocateStagedFile(): File {
+        stagingDir.mkdirs()
+        return File(stagingDir, UUID.randomUUID().toString() + ".jpg")
+    }
+
+    suspend fun writeStagedFile(image: Bitmap, target: File, quality: Int = 93): StagedFile = withContext(Dispatchers.IO) {
+        stagingDir.mkdirs()
+        val aspect = image.width.toDouble() / image.height
+        val tmp = File(stagingDir, target.name + ".tmp")
+        try {
+            tmp.outputStream().use { stream ->
+                check(image.compress(Bitmap.CompressFormat.JPEG, quality, stream))
+            }
+            moveFile(tmp, target)
+        } catch (e: Throwable) {
+            tmp.delete()
+            throw e
+        }
+        StagedFile(target, aspect.toFloat())
+    }
+
     suspend fun stage(image: Bitmap): StagedFile = withContext(Dispatchers.IO) {
         stagingDir.mkdirs()
         val file = File(stagingDir, UUID.randomUUID().toString() + ".jpg")
@@ -836,8 +857,13 @@ class Shelf(context: Context, private val reader: OfflineReader, directory: Stri
         resumeOcr()
     }
 
-    private fun autoFillFromOcr(db: SQLiteDatabase, fileName: String, recognizedText: String) {
-        if (recognizedText.isBlank()) return
+    private fun autoFillFromOcr(
+        db: SQLiteDatabase,
+        fileName: String,
+        recognizedText: String,
+        qrPayloads: List<String> = emptyList()
+    ) {
+        if (recognizedText.isBlank() && qrPayloads.isEmpty()) return
         val cardId = db.rawQuery("SELECT card FROM side WHERE file=?", arrayOf(fileName)).use {
             if (it.moveToFirst()) it.getLong(0) else return
         }
@@ -854,14 +880,37 @@ class Shelf(context: Context, private val reader: OfflineReader, directory: Stri
         }
         var frontText = ""
         var backText = ""
-        db.rawQuery("SELECT back,COALESCE(correction,raw) FROM side WHERE card=?", arrayOf(cardId.toString())).use {
-            while (it.moveToNext()) {
-                if (it.getInt(0) == 1) backText = it.getString(1).orEmpty()
-                else frontText = it.getString(1).orEmpty()
+        var frontBoxes = emptyList<TextBox>()
+        var backBoxes = emptyList<TextBox>()
+        runCatching {
+            db.rawQuery("SELECT back,COALESCE(correction,raw),lines FROM side WHERE card=?", arrayOf(cardId.toString())).use {
+                while (it.moveToNext()) {
+                    val text = it.getString(1).orEmpty()
+                    val boxes = parseTextBoxesJson(it.getString(2))
+                    if (it.getInt(0) == 1) {
+                        backText = text
+                        backBoxes = boxes
+                    } else {
+                        frontText = text
+                        frontBoxes = boxes
+                    }
+                }
+            }
+        }.onFailure {
+            db.rawQuery("SELECT back,COALESCE(correction,raw) FROM side WHERE card=?", arrayOf(cardId.toString())).use {
+                while (it.moveToNext()) {
+                    val text = it.getString(1).orEmpty()
+                    if (it.getInt(0) == 1) backText = text else frontText = text
+                }
             }
         }
-        val sideOptions = ContactOptions(recognizedText, "")
-        val fullOptions = ContactOptions(frontText, backText)
+        val fullOptions = ContactOptions(
+            front = frontText,
+            back = backText,
+            frontBoxes = frontBoxes,
+            backBoxes = backBoxes,
+            qrPayloads = qrPayloads
+        )
         val detectedName = fullOptions.detectedName
         val detectedRole = fullOptions.roles.firstOrNull().orEmpty()
         val detectedDepartment = fullOptions.departments.firstOrNull().orEmpty()
@@ -874,6 +923,12 @@ class Shelf(context: Context, private val reader: OfflineReader, directory: Stri
         if (cardUpdates.size() > 0) {
             db.update("card", cardUpdates, "id=?", arrayOf(cardId.toString()))
         }
+        val sideOptions = ContactOptions(
+            front = recognizedText,
+            back = "",
+            frontBoxes = if (frontText == recognizedText) frontBoxes else backBoxes,
+            qrPayloads = qrPayloads
+        )
         val detectedMethods = sideOptions.suggestions.map { it.method }
         if (detectedMethods.isNotEmpty()) {
             val existing = readCardMethods(db, cardId)
@@ -907,7 +962,7 @@ class Shelf(context: Context, private val reader: OfflineReader, directory: Stri
                             }
                             val updated = update("side", values, "file=? AND state='pending'", arrayOf(next.file))
                             if (updated == 1 && result != null) {
-                                autoFillFromOcr(this, next.file, result.text)
+                                autoFillFromOcr(this, next.file, result.text, result.qrPayloads)
                             }
                         }
                     } catch (_: Exception) {

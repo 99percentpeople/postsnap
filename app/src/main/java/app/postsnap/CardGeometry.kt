@@ -112,6 +112,8 @@ internal object CardGeometry {
         return ResolvedRatio(rawRatio, null)
     }
 
+    private data class RectifyEstimate(val ratio: Double, val confidence: Double)
+
     private fun resolveInternal(
         a: Vec,
         b: Vec,
@@ -132,13 +134,24 @@ internal object CardGeometry {
         }
         val focalPx = optics?.pixels(width, height)
         val longSide = max(width, height)
-        val gravityRatio = rectifyWithGravity(a, b, c, d, focalPx, longSide, fallback, optics?.gravity)
-        val rectifiedRatio = if (gravityRatio == null) rectify(a, b, c, d, focalPx, longSide, fallback) else null
-        val rawRatio = gravityRatio ?: rectifiedRatio ?: fallback
-        // Snap Auto detections to the nearest common card/postcard dimension within a confidence-aware
-        // tolerance band, while leaving genuinely non-standard ratios untouched.
-        val highConfidence = gravityRatio != null || (rectifiedRatio != null && focalPx != null)
-        val snapTolerance = if (highConfidence) 0.055 else 0.072
+        val gravityEst = rectifyWithGravity(a, b, c, d, focalPx, longSide, fallback, optics?.gravity)
+        val monoEst = if (gravityEst == null || gravityEst.confidence < 0.85) {
+            rectify(a, b, c, d, focalPx, longSide, fallback)
+        } else null
+        val (rawRatio, confidence) = when {
+            gravityEst != null && monoEst != null -> {
+                val wG = gravityEst.confidence
+                val wM = monoEst.confidence * 0.85
+                val ratio = (gravityEst.ratio * wG + monoEst.ratio * wM) / (wG + wM)
+                ratio to max(gravityEst.confidence, monoEst.confidence)
+            }
+            gravityEst != null -> gravityEst.ratio to gravityEst.confidence
+            monoEst != null -> monoEst.ratio to monoEst.confidence
+            else -> fallback to 0.0
+        }
+        // Only snap to common card dimensions when genuinely close (~2.6% for confident 3D recovery,
+        // ~2.2% for 2D fallback) so custom card formats are never distorted onto the wrong preset.
+        val snapTolerance = if (confidence >= 0.60) 0.026 else 0.022
         return snapToCommonPreset(rawRatio, snapTolerance)
     }
 
@@ -166,8 +179,8 @@ internal object CardGeometry {
     }
 
     // Project the four image corners onto the horizontal table plane defined by the device IMU's
-    // downward gravity vector. Self-validates 3D parallelism & corner orthogonality so cards held
-    // on vertical walls, easels, or tilted hands automatically fall back to monocular rectification.
+    // downward gravity vector. Tolerates realistic corner jitter via confidence scoring while still
+    // rejecting cards genuinely slanted off the horizontal plane.
     private fun rectifyWithGravity(
         a: Vec,
         b: Vec,
@@ -177,7 +190,7 @@ internal object CardGeometry {
         longSide: Int,
         fallback: Double,
         gravity: Gravity3D?
-    ): Double? {
+    ): RectifyEstimate? {
         if (gravity == null || focal == null) return null
         if (focal / longSide !in 0.25..6.5) return null
         val gNorm = sqrt(gravity.x * gravity.x + gravity.y * gravity.y + gravity.z * gravity.z)
@@ -188,11 +201,11 @@ internal object CardGeometry {
         // Require camera pointing downward toward a roughly horizontal surface (within ~65° of nadir).
         if (nz < 0.42) return null
 
-        // If visual perspective cleanly determines the card's 3D surface normal, verify it agrees with
-        // the horizontal table normal (within ~15°) so slanted / hand-held cards fall back to rectify().
+        // Only veto the horizontal table plane when visual perspective is strongly and cleanly
+        // determined (low orthogonality residual) and disagrees by > 20° (slanted/hand-held card).
         visualNormal(a, b, c, d, focal)?.let { vn ->
             val align = vn.x * nx + vn.y * ny + vn.z * nz
-            if (align < 0.965) return null
+            if (align < 0.935) return null
         }
 
         fun backProject(p: Vec): Vec3? {
@@ -220,21 +233,28 @@ internal object CardGeometry {
         val hRight = rightV.length()
         if (min(min(wTop, wBot), min(hLeft, hRight)) < 1e-4) return null
 
-        // Verify the projected 3D quad is genuinely rectangular on the horizontal plane.
-        if (wTop / wBot !in 0.93..1.075 || hLeft / hRight !in 0.93..1.075) return null
+        // Verify the projected 3D quad is reasonably rectangular on the horizontal plane,
+        // tolerating realistic 3-6px detection noise rather than dropping straight to 2D fallback.
+        val wSym = max(wTop / wBot, wBot / wTop)
+        val hSym = max(hLeft / hRight, hRight / hLeft)
+        if (wSym > 1.18 || hSym > 1.18) return null
         val cos0 = abs(topV.dot(leftV)) / (wTop * hLeft)
         val cos1 = abs(topV.dot(rightV)) / (wTop * hRight)
         val cos2 = abs(botV.dot(rightV)) / (wBot * hRight)
         val cos3 = abs(botV.dot(leftV)) / (wBot * hLeft)
         val maxCos = max(max(cos0, cos1), max(cos2, cos3))
         val meanCos = (cos0 + cos1 + cos2 + cos3) * 0.25
-        if (maxCos > 0.10 || meanCos > 0.07) return null
+        if (maxCos > 0.18 || meanCos > 0.13) return null
 
         val ratio3D = sqrt((wTop * wBot) / (hLeft * hRight))
         if (ratio3D !in 0.30..3.33) return null
         val rel = ratio3D / fallback
         if (rel !in 0.55..1.82) return null
-        return ratio3D
+
+        val symPenalty = ((max(wSym, hSym) - 1.05) / 0.15).coerceIn(0.0, 1.0)
+        val cosPenalty = ((meanCos - 0.05) / 0.10).coerceIn(0.0, 1.0)
+        val confidence = (1.0 - 0.35 * symPenalty - 0.35 * cosPenalty).coerceIn(0.45, 1.0)
+        return RectifyEstimate(ratio3D, confidence)
     }
 
     // Recover unit surface normal (facing away from camera, nz >= 0) from monocular homography
@@ -248,7 +268,7 @@ internal object CardGeometry {
         val g = delta.cross(dc) / det
         val h = bc.cross(delta) / det
         if (1 + g <= 0.05 || 1 + h <= 0.05 || 1 + g + h <= 0.05) return null
-        if (max(abs(g), abs(h)) < 0.035) return null
+        if (max(abs(g), abs(h)) < 0.045) return null
         val u = b * (1 + g) - a
         val v = d * (1 + h) - a
         val f2 = focal * focal
@@ -256,7 +276,7 @@ internal object CardGeometry {
         val hLen = sqrt(v.dot(v) + f2 * h * h)
         if (wLen < 1e-3 || hLen < 1e-3) return null
         val orthoErr = abs(u.dot(v) + f2 * g * h) / (wLen * hLen)
-        if (orthoErr > 0.055) return null
+        if (orthoErr > 0.045) return null
         val ux = u.x; val uy = u.y; val uz = focal * g
         val vx = v.x; val vy = v.y; val vz = focal * h
         var nx = uy * vz - uz * vy
@@ -270,8 +290,7 @@ internal object CardGeometry {
 
     // Solve the homography from the unit square to the four observed corners.
     // Back-project its two axes through the camera to recover physical aspect ratio,
-    // with strict orthogonality gating and skew-aware bounds so corner noise cannot
-    // wildly stretch or squash flat or slightly tilted cards.
+    // using smooth confidence regularization instead of abrupt cliff fallbacks.
     private fun rectify(
         a: Vec,
         b: Vec,
@@ -280,7 +299,7 @@ internal object CardGeometry {
         focal: Double?,
         longSide: Int,
         fallback: Double
-    ): Double? {
+    ): RectifyEstimate? {
         val bc = b - c
         val dc = d - c
         val delta = (a - b) - (d - c)
@@ -307,7 +326,7 @@ internal object CardGeometry {
                 }
             }
             // Typical single-axis desk tilt on an imported/cropped photo: use modern wide-lens focal prior (~25mm eq.)
-            skew >= 0.045 -> {
+            skew >= 0.035 -> {
                 val prior = 0.80 * longSide
                 prior * prior
             }
@@ -320,9 +339,9 @@ internal object CardGeometry {
         val height = sqrt(v.dot(v) + f2 * h * h)
         if (w < 1e-3 || height < 1e-3) return null
 
-        // Strict orthogonality check: noisy corners break 3D right-angle consistency before they break area.
+        // Orthogonality check with smooth regularization band (avoids sharp fallback cliffs on 3-6px noise).
         val orthoErr = abs(u.dot(v) + f2 * g * h) / (w * height)
-        val maxOrtho = if (hasKnownFocal) 0.075 else 0.060
+        val maxOrtho = if (hasKnownFocal) 0.130 else 0.095
         if (orthoErr > maxOrtho) return null
 
         val rawRatio = w / height
@@ -331,10 +350,15 @@ internal object CardGeometry {
         val rel = rawRatio / fallback
         if (rel !in (1.0 / maxDev)..maxDev) return null
 
-        // Trust clean orthogonal solutions 100%; smoothly dampen moderate residual noise toward fallback.
-        val cleanCutoff = maxOrtho * 0.45
-        if (orthoErr <= cleanCutoff) return rawRatio
+        val cleanCutoff = if (hasKnownFocal) 0.038 else 0.030
+        if (orthoErr <= cleanCutoff) {
+            return RectifyEstimate(rawRatio, if (hasKnownFocal) 0.96 else 0.78)
+        }
         val t = ((orthoErr - cleanCutoff) / (maxOrtho - cleanCutoff)).coerceIn(0.0, 1.0)
-        return rawRatio * (1.0 - t) + fallback * t
+        // Smooth quadratic fade toward fallback as residual orthogonality error grows.
+        val blend = t * t
+        val blended = rawRatio * (1.0 - blend) + fallback * blend
+        val conf = ((1.0 - t) * (if (hasKnownFocal) 0.90 else 0.70)).coerceAtLeast(0.25)
+        return RectifyEstimate(blended, conf)
     }
 }

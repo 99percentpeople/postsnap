@@ -177,17 +177,88 @@ data class Quad(val points: List<PointF>) {
     val bottom = points.maxOf { it.y }
     val cx = (left + right) / 2
     val cy = (top + bottom) / 2
+    val area: Float = polygonArea(points)
+
     fun contains(p: PointF) = points.indices.all { i ->
         val a = points[i]
         val b = points[(i + 1) % 4]
-        (b.x-a.x)*(p.y-a.y) - (b.y-a.y)*(p.x-a.x) >= 0
+        (b.x - a.x) * (p.y - a.y) - (b.y - a.y) * (p.x - a.x) >= 0
     }
+
+    // Exact convex-polygon overlap ratio (intersection area / min polygon area) via
+    // Sutherland-Hodgman clipping, with fast AABB early reject so tilted adjacent cards
+    // do not falsely suppress each other.
     fun overlaps(other: Quad): Float {
-        val area = (right-left)*(bottom-top)
-        val otherArea = (other.right-other.left)*(other.bottom-other.top)
-        val shared = (min(right,other.right)-max(left,other.left)).coerceAtLeast(0f) *
-            (min(bottom,other.bottom)-max(top,other.top)).coerceAtLeast(0f)
-        return shared / min(area, otherArea).coerceAtLeast(.00001f)
+        if (right <= other.left || other.right <= left || bottom <= other.top || other.bottom <= top) return 0f
+        val minArea = min(area, other.area)
+        if (minArea <= 1e-6f) {
+            val boxA = (right - left) * (bottom - top)
+            val boxB = (other.right - other.left) * (other.bottom - other.top)
+            val shared = (min(right, other.right) - max(left, other.left)).coerceAtLeast(0f) *
+                (min(bottom, other.bottom) - max(top, other.top)).coerceAtLeast(0f)
+            return shared / min(boxA, boxB).coerceAtLeast(1e-5f)
+        }
+        val clipped = clipConvexPolygon(points, other.points)
+        if (clipped.size < 3) return 0f
+        return (polygonArea(clipped) / minArea).coerceIn(0f, 1f)
+    }
+
+    companion object {
+        private fun polygonArea(pts: List<PointF>): Float {
+            if (pts.size < 3) return 0f
+            var sum = 0f
+            for (i in pts.indices) {
+                val a = pts[i]
+                val b = pts[(i + 1) % pts.size]
+                sum += a.x * b.y - b.x * a.y
+            }
+            return abs(sum) * 0.5f
+        }
+
+        private fun clipConvexPolygon(subject: List<PointF>, clip: List<PointF>): List<PointF> {
+            // Ensure clip polygon winding is clockwise (positive signed area in screen Y-down coords).
+            var signed = 0f
+            for (i in clip.indices) {
+                val a = clip[i]
+                val b = clip[(i + 1) % clip.size]
+                signed += a.x * b.y - b.x * a.y
+            }
+            val clipPoly = if (signed >= 0f) clip else clip.asReversed()
+            var output = subject
+            for (i in clipPoly.indices) {
+                if (output.isEmpty()) return emptyList()
+                val e1 = clipPoly[i]
+                val e2 = clipPoly[(i + 1) % clipPoly.size]
+                val ex = e2.x - e1.x
+                val ey = e2.y - e1.y
+                fun inside(p: PointF) = ex * (p.y - e1.y) - ey * (p.x - e1.x) >= -1e-6f
+                fun intersect(a: PointF, b: PointF): PointF {
+                    val ax = b.x - a.x
+                    val ay = b.y - a.y
+                    val denom = ax * ey - ay * ex
+                    if (abs(denom) < 1e-8f) return b
+                    val t = ((e1.x - a.x) * ey - (e1.y - a.y) * ex) / denom
+                    val tc = t.coerceIn(0f, 1f)
+                    return PointF(a.x + ax * tc, a.y + ay * tc)
+                }
+                val next = ArrayList<PointF>(output.size + 2)
+                var prev = output.last()
+                var prevIn = inside(prev)
+                for (cur in output) {
+                    val curIn = inside(cur)
+                    if (curIn) {
+                        if (!prevIn) next += intersect(prev, cur)
+                        next += cur
+                    } else if (prevIn) {
+                        next += intersect(prev, cur)
+                    }
+                    prev = cur
+                    prevIn = curIn
+                }
+                output = next
+            }
+            return output
+        }
     }
 }
 
@@ -238,55 +309,129 @@ class Signature(val bytes: ByteArray, val pattern: CardPattern? = null) {
 }
 
 data class Detection(val quad: Quad, val signature: Signature)
-data class Target(val id: Long, val detection: Detection, val hits: Int,
-                  val quad: Quad = detection.quad, val recovered: Int = 0) {
+data class Target(
+    val id: Long,
+    val detection: Detection,
+    val hits: Int,
+    val quad: Quad = detection.quad,
+    val recovered: Int = 0,
+    val stability: Float = 0f
+) {
     val signature get() = detection.signature
 }
 
 class Tracker {
+    private class CornerFilterState(
+        val dVel: FloatArray = FloatArray(4),
+        var stability: Float = 0f,
+        var outlierHold: Int = 0
+    )
+
     private var nextId = 1L
     private var previous = emptyList<Target>()
+    private val states = HashMap<Long, CornerFilterState>()
+
+    // A moving card translates its corners together. An edge snapping to
+    // a neighbouring sheet usually moves only one or two of them.
+    private fun deltas(before: Quad, after: Quad): List<PointF> {
+        val shift = (0..3).minBy { offset ->
+            before.points.indices.sumOf { i ->
+                before.points[i].distance(after.points[(i + offset) % 4]).toDouble()
+            }
+        }
+        return before.points.mapIndexed { i, p ->
+            val next = after.points[(i + shift) % 4]
+            PointF(next.x - p.x, next.y - p.y)
+        }
+    }
+
+    // One-Euro-inspired adaptive filter separating rigid card translation (responsive)
+    // from non-rigid single-corner jitter (heavily damped unless sustained).
+    private fun smooth(prior: Target?, d: Detection, id: Long, trackFrame: Boolean = false): Pair<Quad, Float> {
+        if (prior == null) {
+            states[id] = CornerFilterState()
+            return d.quad to 0f
+        }
+        val state = states.getOrPut(id) { CornerFilterState() }
+        val before = prior.quad
+        val changes = deltas(before, d.quad)
+        val dx = changes.map { it.x }.sorted().let { (it[1] + it[2]) * 0.5f }
+        val dy = changes.map { it.y }.sorted().let { (it[1] + it[2]) * 0.5f }
+        val speed = hypot(dx, dy)
+        val maxShape = changes.maxOf { hypot(it.x - dx, it.y - dy) }
+
+        // Rigid translation: rock-solid deadzone when stationary, zero-lag on brisk pan.
+        val tx: Float
+        val ty: Float
+        if (speed < 0.0018f) {
+            tx = 0f
+            ty = 0f
+        } else {
+            // Smooth 1-Euro alpha: slow creep damped gently, brisk motion (>= 0.024) follows 1:1.
+            val cutoff = 0.14f + speed * 42f
+            val alpha = (cutoff / (1f + cutoff)).coerceIn(0.14f, 1f)
+            val responsive = if (speed >= 0.024f) 1f else alpha
+            tx = dx * responsive
+            ty = dy * responsive
+        }
+
+        // Single-frame non-rigid corner spike guard: damp one-frame edge snaps heavily unless repeated.
+        val isSingleCornerSpike = !trackFrame && maxShape > 0.016f && speed < 0.012f
+        val spikeScale = if (isSingleCornerSpike && state.outlierHold == 0) {
+            state.outlierHold = 1
+            0.35f
+        } else {
+            state.outlierHold = 0
+            1f
+        }
+
+        val smoothedPts = before.points.mapIndexed { i, p ->
+            val delta = changes[i]
+            val rx = delta.x - dx
+            val ry = delta.y - dy
+            val shape = hypot(rx, ry)
+            // Adaptive 1-Euro velocity estimate per corner for smooth non-rigid convergence.
+            val prevVel = state.dVel[i]
+            val curVel = prevVel + (shape - prevVel) * 0.35f
+            state.dVel[i] = curVel
+            val weight = when {
+                shape < 0.0020f -> 0f
+                else -> {
+                    val base = if (trackFrame) 0.18f else 0.08f
+                    val gain = if (trackFrame) 20f else 14f
+                    val rawW = ((base + curVel * gain) / (1f + base + curVel * gain)).coerceIn(0.08f, 0.38f)
+                    rawW * spikeScale
+                }
+            }
+            PointF(
+                (p.x + tx + rx * weight).coerceIn(0f, 1f),
+                (p.y + ty + ry * weight).coerceIn(0f, 1f)
+            )
+        }
+
+        val motionEnergy = speed + maxShape * 0.8f
+        val nextStability = when {
+            motionEnergy < 0.0035f -> (state.stability + 0.22f).coerceAtMost(1f)
+            motionEnergy < 0.0090f -> (state.stability + 0.08f).coerceAtMost(0.92f)
+            else -> (state.stability - motionEnergy * 14f).coerceAtLeast(0f)
+        }
+        state.stability = nextStability
+        return Quad(smoothedPts) to nextStability
+    }
+
+    private fun pruneStates(active: List<Target>) {
+        val ids = active.mapTo(HashSet()) { it.id }
+        states.keys.retainAll(ids)
+    }
+
     fun update(detections: List<Detection>, recover: (Target) -> Detection? = { null }): List<Target> {
         val available = previous.toMutableList()
-        // A moving card translates its corners together. An edge snapping to
-        // a neighbouring sheet usually moves only one or two of them.
-        fun deltas(before: Quad, after: Quad): List<PointF> {
-            val shift = (0..3).minBy { offset ->
-                before.points.indices.sumOf { i ->
-                    before.points[i].distance(after.points[(i+offset)%4]).toDouble()
-                }
-            }
-            return before.points.mapIndexed { i,p ->
-                val next = after.points[(i+shift)%4]
-                PointF(next.x-p.x,next.y-p.y)
-            }
-        }
-        fun smooth(prior: Target?, d: Detection): Quad {
-            if (prior == null) return d.quad
-            val before = prior.quad
-            val changes = deltas(before,d.quad)
-            val dx = changes.map { it.x }.sorted().let { (it[1]+it[2])*.5f }
-            val dy = changes.map { it.y }.sorted().let { (it[1]+it[2])*.5f }
-            val speed = hypot(dx,dy)
-            val translation = ((speed-.001f)*50f).coerceIn(.12f,1f)
-            return Quad(before.points.mapIndexed { i,p ->
-                val delta = changes[i]
-                val shape = hypot(delta.x-dx,delta.y-dy)
-                val weight = when {
-                    shape < .0018f -> 0f
-                    shape < .01f -> .16f
-                    else -> .32f
-                }
-                val tx = if (speed < .0016f) 0f else dx*translation
-                val ty = if (speed < .0016f) 0f else dy*translation
-                PointF(p.x+tx+(delta.x-dx)*weight,p.y+ty+(delta.y-dy)*weight)
-            })
-        }
         fun tracked(prior: Target): Target? {
             if (prior.recovered >= 4) return null
             val d = recover(prior) ?: return null
-            if (!prior.signature.sameTrack(d.signature,14)) return null
-            return Target(prior.id,d,prior.hits+1,smooth(prior,d),prior.recovered+1)
+            if (!prior.signature.sameTrack(d.signature, 14)) return null
+            val (q, stab) = smooth(prior, d, prior.id, trackFrame = true)
+            return Target(prior.id, d, prior.hits + 1, q, prior.recovered + 1, stab)
         }
         val next = detections.map { d ->
             val prior = available.filter { it.quad.overlaps(d.quad) >= .50f }
@@ -294,13 +439,15 @@ class Tracker {
                 ?.takeIf { it.signature.sameTrack(d.signature) }
             if (prior != null) {
                 available.remove(prior)
-                val movement = deltas(prior.detection.quad,d.quad)
+                val movement = deltas(prior.detection.quad, d.quad)
                 val distortion = movement.maxOf { a -> movement.maxOf { b -> a.distance(b) } }
-                if (distortion > .036f && prior.recovered < 2) {
+                if (distortion > .030f && prior.recovered < 2) {
                     tracked(prior)?.let { return@map it }
                 }
             }
-            Target(prior?.id ?: nextId++, d, (prior?.hits ?: 0) + 1,smooth(prior,d))
+            val id = prior?.id ?: nextId++
+            val (q, stab) = smooth(prior, d, id, trackFrame = false)
+            Target(id, d, (prior?.hits ?: 0) + 1, q, 0, stab)
         }.toMutableList()
         for (prior in available) {
             if (prior.recovered >= 4 || next.any { it.quad.overlaps(prior.quad) > .35f }) continue
@@ -308,6 +455,31 @@ class Tracker {
             if (next.none { it.quad.overlaps(restored.quad) > .35f }) next += restored
         }
         previous = next.sortedBy { it.id }
+        pruneStates(previous)
         return previous.filter { it.hits >= 2 }
+    }
+
+    // Fast intermediate tracking step between full neural/classical discovery keyframes.
+    // Preserves target IDs and smoothly updates corners via optical flow + narrow-band edge lock.
+    fun updateTracked(track: (Target) -> Detection?): Pair<List<Target>, Boolean> {
+        if (previous.isEmpty()) return emptyList<Target>() to true
+        val next = ArrayList<Target>(previous.size)
+        var lostAny = false
+        for (prior in previous) {
+            val d = track(prior)
+            if (d == null || !prior.signature.sameTrack(d.signature, 16)) {
+                lostAny = true
+                continue
+            }
+            if (next.any { it.quad.overlaps(d.quad) > .35f }) {
+                lostAny = true
+                continue
+            }
+            val (q, stab) = smooth(prior, d, prior.id, trackFrame = true)
+            next += Target(prior.id, d, prior.hits + 1, q, prior.recovered, stab)
+        }
+        previous = next.sortedBy { it.id }
+        pruneStates(previous)
+        return previous.filter { it.hits >= 2 } to (lostAny || previous.isEmpty())
     }
 }
