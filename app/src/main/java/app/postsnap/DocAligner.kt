@@ -1,8 +1,11 @@
 package app.postsnap
 
+import ai.onnxruntime.OnnxTensor
+import ai.onnxruntime.OrtSession
 import android.content.Context
 import android.os.SystemClock
 import android.util.Log
+import org.opencv.core.Core
 import org.opencv.core.Mat
 import org.opencv.core.MatOfByte
 import org.opencv.core.Scalar
@@ -10,6 +13,7 @@ import org.opencv.core.Size
 import org.opencv.dnn.Dnn
 import org.opencv.dnn.Net
 import org.opencv.imgproc.Imgproc
+import java.nio.FloatBuffer
 import kotlin.math.abs
 import kotlin.math.atan2
 import kotlin.math.hypot
@@ -35,15 +39,19 @@ internal object DocAligner {
     private const val INPUT_SIZE = 256
     private const val HEATMAP_SIZE = 128
     private const val CORNERS = 4
-    internal const val MIN_THRESHOLD = 0.25f
+    internal const val MIN_THRESHOLD = 0.16f
 
     @Volatile private var appContext: Context? = null
     private val lock = Any()
+    private var ortSession: OrtSession? = null
     private var net: Net? = null
     private var loadAttempted = false
     private var inferCount = 0
 
     // Reused inference & BFS scratch buffers (guarded by lock).
+    private val inputBgrBytes = ByteArray(INPUT_SIZE * INPUT_SIZE * 3)
+    private val inputFloats = FloatArray(3 * INPUT_SIZE * INPUT_SIZE)
+    private val inputShape = longArrayOf(1L, 3L, INPUT_SIZE.toLong(), INPUT_SIZE.toLong())
     private val heatmapBuf = FloatArray(CORNERS * HEATMAP_SIZE * HEATMAP_SIZE)
     private val labelsBuf = IntArray(HEATMAP_SIZE * HEATMAP_SIZE)
     private val queueBuf = IntArray(HEATMAP_SIZE * HEATMAP_SIZE)
@@ -54,15 +62,30 @@ internal object DocAligner {
 
     fun warmUp(context: Context) {
         init(context)
-        synchronized(lock) { ensureNetLocked() }
+        synchronized(lock) { ensureBackendLocked() }
     }
 
-    private fun ensureNetLocked(): Net? {
-        net?.let { return it }
-        if (loadAttempted) return null
-        val context = appContext ?: return null
-        if (!Vision.loaded) return null
+    private fun ensureBackendLocked(): Boolean {
+        if (ortSession != null || net != null) return true
+        if (loadAttempted) return false
+        val context = appContext ?: return false
+        if (!Vision.loaded) return false
         loadAttempted = true
+
+        // Primary backend: ONNX Runtime Mobile with XNNPACK (4-6x faster than OpenCV DNN CPU).
+        val session = OnnxRuntime.loadAssetSession(
+            context = context,
+            assetPath = MODEL_ASSET,
+            threads = Runtime.getRuntime().availableProcessors().coerceIn(2, 4),
+            useXnnpack = true
+        )
+        if (session != null) {
+            ortSession = session
+            Log.i(TAG, "DocAligner using ONNX Runtime backend")
+            return true
+        }
+
+        // Automatic fallback: OpenCV DNN CPU.
         val start = SystemClock.elapsedRealtime()
         return try {
             val bytes = context.assets.open(MODEL_ASSET).use { it.readBytes() }
@@ -74,17 +97,17 @@ internal object DocAligner {
             }
             if (loaded.empty()) {
                 Log.e(TAG, "DocAligner ONNX returned empty Net")
-                null
+                false
             } else {
                 loaded.setPreferableBackend(Dnn.DNN_BACKEND_OPENCV)
                 loaded.setPreferableTarget(Dnn.DNN_TARGET_CPU)
                 net = loaded
-                Log.i(TAG, "DocAligner ONNX loaded (${bytes.size} bytes) in ${SystemClock.elapsedRealtime() - start}ms")
-                loaded
+                Log.i(TAG, "DocAligner OpenCV DNN fallback loaded (${bytes.size} bytes) in ${SystemClock.elapsedRealtime() - start}ms")
+                true
             }
         } catch (error: Throwable) {
             Log.e(TAG, "DocAligner ONNX load failed; falling back to classical edges", error)
-            null
+            false
         }
     }
 
@@ -95,63 +118,106 @@ internal object DocAligner {
         if (srcW < 32 || srcH < 32) return null
 
         val bgr = Mat()
+        val padded = Mat()
         val resized = Mat()
-        val blob = try {
-            Imgproc.cvtColor(rgba, bgr, Imgproc.COLOR_RGBA2BGR)
-            val interp = if (srcW >= INPUT_SIZE && srcH >= INPUT_SIZE) Imgproc.INTER_AREA else Imgproc.INTER_LINEAR
-            Imgproc.resize(bgr, resized, Size(INPUT_SIZE.toDouble(), INPUT_SIZE.toDouble()), 0.0, 0.0, interp)
-            Dnn.blobFromImage(
-                resized,
-                1.0 / 255.0,
-                Size(INPUT_SIZE.toDouble(), INPUT_SIZE.toDouble()),
-                Scalar(0.0, 0.0, 0.0),
-                false,
-                false
-            )
-        } catch (error: Throwable) {
-            Log.w(TAG, "DocAligner preprocess failed", error)
-            return null
-        } finally {
-            resized.release()
-            bgr.release()
-        }
-
-        val imageAspect = srcW.toFloat() / srcH.toFloat()
         return try {
+            Imgproc.cvtColor(rgba, bgr, Imgproc.COLOR_RGBA2BGR)
+            // Pad portrait 9:16 frames outward with BORDER_REPLICATE toward ~3:4 (matching DocAligner's
+            // training aspect) and add a small border margin on all frames so cards near the edge of the
+            // viewfinder never get their corner heatmaps clipped by the 256x256 boundary.
+            val padY = max(4, (srcH * 0.05f).toInt())
+            val paddedH = srcH + padY * 2
+            val minPadX = max(4, (srcW * 0.06f).toInt())
+            val targetAspectW = if (srcW.toFloat() / srcH < 0.78f) (paddedH * 0.78f).toInt() else srcW + minPadX * 2
+            val padX = max(minPadX, ((targetAspectW - srcW) / 2).coerceAtLeast(0))
+            val paddedW = srcW + padX * 2
+            Core.copyMakeBorder(bgr, padded, padY, padY, padX, padX, Core.BORDER_REPLICATE)
+            val paddedAspect = paddedW.toFloat() / paddedH.toFloat()
+
+            val interp = if (paddedW >= INPUT_SIZE && paddedH >= INPUT_SIZE) Imgproc.INTER_AREA else Imgproc.INTER_LINEAR
+            Imgproc.resize(padded, resized, Size(INPUT_SIZE.toDouble(), INPUT_SIZE.toDouble()), 0.0, 0.0, interp)
+
             synchronized(lock) {
-                val activeNet = ensureNetLocked() ?: return null
+                if (!ensureBackendLocked()) return null
                 val t0 = SystemClock.elapsedRealtime()
-                activeNet.setInput(blob, "img")
-                val out = activeNet.forward()
-                val result = try {
-                    val expected = CORNERS * HEATMAP_SIZE * HEATMAP_SIZE
-                    if (out.empty() || out.total() != expected.toLong()) {
-                        Log.w(TAG, "Unexpected DocAligner output total=${out.total()} dims=${out.dims()}")
-                        null
-                    } else {
-                        val cont = if (out.isContinuous()) out else out.clone()
+                val ok = ortSession?.let { session ->
+                    val ortEnv = OnnxRuntime.env() ?: return@let false
+                    resized.get(0, 0, inputBgrBytes)
+                    val plane = INPUT_SIZE * INPUT_SIZE
+                    val scale = 1f / 255f
+                    var idx = 0
+                    for (p in 0 until plane) {
+                        inputFloats[p] = (inputBgrBytes[idx++].toInt() and 0xff) * scale
+                        inputFloats[plane + p] = (inputBgrBytes[idx++].toInt() and 0xff) * scale
+                        inputFloats[2 * plane + p] = (inputBgrBytes[idx++].toInt() and 0xff) * scale
+                    }
+                    val inputName = session.inputNames.firstOrNull() ?: "img"
+                    OnnxTensor.createTensor(ortEnv, FloatBuffer.wrap(inputFloats), inputShape).use { tensor ->
+                        session.run(mapOf(inputName to tensor)).use { results ->
+                            val outTensor = results[0] as? OnnxTensor ?: return@use false
+                            val buf = outTensor.floatBuffer ?: return@use false
+                            if (buf.remaining() < heatmapBuf.size) return@use false
+                            buf.get(heatmapBuf, 0, heatmapBuf.size)
+                            true
+                        }
+                    }
+                } ?: run {
+                    val activeNet = net ?: return null
+                    val blob = Dnn.blobFromImage(
+                        resized,
+                        1.0 / 255.0,
+                        Size(INPUT_SIZE.toDouble(), INPUT_SIZE.toDouble()),
+                        Scalar(0.0, 0.0, 0.0),
+                        false,
+                        false
+                    )
+                    try {
+                        activeNet.setInput(blob, "img")
+                        val out = activeNet.forward()
                         try {
-                            val flat = cont.reshape(1, 1)
-                            try {
-                                flat.get(0, 0, heatmapBuf)
-                            } finally {
-                                flat.release()
+                            val expected = CORNERS * HEATMAP_SIZE * HEATMAP_SIZE
+                            if (out.empty() || out.total() != expected.toLong()) {
+                                Log.w(TAG, "Unexpected DocAligner output total=${out.total()} dims=${out.dims()}")
+                                false
+                            } else {
+                                val cont = if (out.isContinuous()) out else out.clone()
+                                try {
+                                    val flat = cont.reshape(1, 1)
+                                    try {
+                                        flat.get(0, 0, heatmapBuf)
+                                        true
+                                    } finally {
+                                        flat.release()
+                                    }
+                                } finally {
+                                    if (cont !== out) cont.release()
+                                }
                             }
                         } finally {
-                            if (cont !== out) cont.release()
+                            out.release()
                         }
-                        decodeHeatmap(
-                            heatmaps = heatmapBuf,
-                            width = HEATMAP_SIZE,
-                            height = HEATMAP_SIZE,
-                            imageAspect = imageAspect,
-                            threshold = MIN_THRESHOLD,
-                            labelsBuf = labelsBuf,
-                            queueBuf = queueBuf
-                        )
+                    } finally {
+                        blob.release()
                     }
-                } finally {
-                    out.release()
+                }
+                val rawResult = if (ok) {
+                    decodeHeatmap(
+                        heatmaps = heatmapBuf,
+                        width = HEATMAP_SIZE,
+                        height = HEATMAP_SIZE,
+                        imageAspect = paddedAspect,
+                        threshold = MIN_THRESHOLD,
+                        labelsBuf = labelsBuf,
+                        queueBuf = queueBuf
+                    )
+                } else null
+                val result = rawResult?.let { r ->
+                    val unpadded = r.quad.points.map { p ->
+                        val ux = ((p.x * paddedW - padX) / srcW).coerceIn(0f, 1f)
+                        val uy = ((p.y * paddedH - padY) / srcH).coerceIn(0f, 1f)
+                        PointF(ux, uy)
+                    }
+                    if (isValidConvexQuad(unpadded)) r.copy(quad = Quad(unpadded)) else null
                 }
                 val dt = SystemClock.elapsedRealtime() - t0
                 inferCount++
@@ -159,7 +225,8 @@ internal object DocAligner {
                     val conf = result?.let {
                         "min=${"%.2f".format(it.minConfidence)} mean=${"%.2f".format(it.meanConfidence)}"
                     } ?: "none"
-                    Log.i(TAG, "DocAligner #$inferCount infer=${dt}ms quad=$conf")
+                    val backend = if (ortSession != null) "ORT" else "CV"
+                    Log.i(TAG, "DocAligner[$backend] #$inferCount infer=${dt}ms quad=$conf")
                 }
                 result
             }
@@ -167,7 +234,9 @@ internal object DocAligner {
             Log.e(TAG, "DocAligner inference failed", error)
             null
         } finally {
-            blob.release()
+            resized.release()
+            padded.release()
+            bgr.release()
         }
     }
 
@@ -184,8 +253,8 @@ internal object DocAligner {
         val qW = (priorQuad.right - priorQuad.left).coerceAtLeast(0.05f)
         val qH = (priorQuad.bottom - priorQuad.top).coerceAtLeast(0.05f)
         if (qW * qH >= 0.72f) return null
-        val padX = (qW * 0.22f).coerceIn(0.04f, 0.14f)
-        val padY = (qH * 0.22f).coerceIn(0.04f, 0.14f)
+        val padX = (qW * 0.28f).coerceIn(0.06f, 0.18f)
+        val padY = (qH * 0.28f).coerceIn(0.06f, 0.18f)
         val x0 = ((priorQuad.left - padX).coerceIn(0f, 1f) * srcW).toInt().coerceIn(0, srcW - 2)
         val y0 = ((priorQuad.top - padY).coerceIn(0f, 1f) * srcH).toInt().coerceIn(0, srcH - 2)
         val x1 = ((priorQuad.right + padX).coerceIn(0f, 1f) * srcW).toInt().coerceIn(x0 + 2, srcW)
@@ -378,10 +447,10 @@ internal object DocAligner {
             lengths[i] = l1
         }
         val areaNorm = abs(signedAreaNorm) * 0.5f
-        if (areaNorm < 0.025f || areaNorm > 0.96f) return null
+        if (areaNorm < 0.018f || areaNorm > 0.96f) return null
         val sideRatio = (lengths[0] + lengths[2]) / (lengths[1] + lengths[3])
-        if (max(sideRatio, 1f / sideRatio) > 2.65f) return null
-        if (lengths[0] / lengths[2] !in 0.40f..2.50f || lengths[1] / lengths[3] !in 0.40f..2.50f) return null
+        if (max(sideRatio, 1f / sideRatio) > 3.40f) return null
+        if (lengths[0] / lengths[2] !in 0.36f..2.75f || lengths[1] / lengths[3] !in 0.36f..2.75f) return null
 
         val minConf = peaks.min()
         val meanConf = (peaks[0] + peaks[1] + peaks[2] + peaks[3]) * 0.25f

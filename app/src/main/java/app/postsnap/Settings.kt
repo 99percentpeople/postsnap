@@ -64,6 +64,15 @@ internal fun SettingsScreen(
     val scope = rememberCoroutineScope()
     var transferProgress by remember { mutableStateOf<Pair<String, ExportProgress>?>(null) }
     var showFilterPicker by remember { mutableStateOf(false) }
+    var refreshingExtraction by remember { mutableStateOf(false) }
+    val localModels by produceState<List<LocalModelPack>>(emptyList(), context) {
+        value = withContext(Dispatchers.IO) { LocalModelCatalog.discover(context) }
+    }
+    val failedSideCount = remember(cards) {
+        cards.sumOf { card ->
+            (if (card.front.state == "failed") 1 else 0) + (if (card.back?.state == "failed") 1 else 0)
+        }
+    }
     var checkingUpdate by remember { mutableStateOf(false) }
     var updateNote by remember { mutableStateOf<String?>(null) }
     var availableRelease by remember { mutableStateOf<ReleaseInfo?>(null) }
@@ -332,7 +341,7 @@ internal fun SettingsScreen(
                 }
             }
 
-            // 2. Scanning (Default photo filter)
+            // 2. Scanning & offline recognition
             SettingsGroup(title = "Scanning") {
                 SettingsActionRow(
                     title = "Default photo filter",
@@ -341,6 +350,70 @@ internal fun SettingsScreen(
                     icon = { FilterMagicIcon(Modifier.size(20.dp)) }
                 ) {
                     showFilterPicker = true
+                }
+                HorizontalDivider(
+                    Modifier.padding(start = 50.dp, end = 16.dp),
+                    color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.45f)
+                )
+                Row(
+                    Modifier
+                        .fillMaxWidth()
+                        .padding(horizontal = 16.dp, vertical = 14.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(14.dp)
+                ) {
+                    CompositionLocalProvider(LocalContentColor provides MaterialTheme.colorScheme.primary) {
+                        UpdateCheckIcon(Modifier.size(20.dp))
+                    }
+                    Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                        Text("Extraction engine", style = MaterialTheme.typography.bodyLarge, fontWeight = FontWeight.Medium)
+                        val modelNote = if (localModels.isEmpty()) {
+                            "Offline · ready for local ONNX / GGUF models"
+                        } else {
+                            "${localModels.size} local model pack${if (localModels.size == 1) "" else "s"} in models/"
+                        }
+                        Text(
+                            "${CardExtractionPipeline.summaryLabel()} · $modelNote",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                        )
+                    }
+                }
+                HorizontalDivider(
+                    Modifier.padding(start = 50.dp, end = 16.dp),
+                    color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.45f)
+                )
+                SettingsActionRow(
+                    title = "Re-extract card details",
+                    subtitle = when {
+                        refreshingExtraction -> "Updating card details offline…"
+                        failedSideCount > 0 -> "Refresh all cards & retry $failedSideCount failed OCR side${if (failedSideCount == 1) "" else "s"}"
+                        else -> "Re-parse saved OCR & QR data without re-scanning"
+                    },
+                    enabled = cards.isNotEmpty() && !refreshingExtraction,
+                    icon = { FilterMagicIcon(Modifier.size(20.dp)) },
+                    trailing = {
+                        if (refreshingExtraction) CircularProgressIndicator(Modifier.size(18.dp), strokeWidth = 2.dp)
+                    }
+                ) {
+                    refreshingExtraction = true
+                    scope.launch {
+                        try {
+                            val (updated, retried) = album.shelf.refreshLibraryExtraction()
+                            val msg = if (retried > 0) {
+                                "Updated $updated cards · retrying $retried failed sides"
+                            } else {
+                                "Updated details for $updated cards"
+                            }
+                            album.message(msg)
+                        } catch (e: CancellationException) {
+                            throw e
+                        } catch (_: Exception) {
+                            album.message("Couldn't refresh card details")
+                        } finally {
+                            refreshingExtraction = false
+                        }
+                    }
                 }
             }
 

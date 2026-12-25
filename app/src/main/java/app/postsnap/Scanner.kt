@@ -286,8 +286,8 @@ fun Scanner(album: Album, cards: List<Card>) {
         }
         LaunchedEffect(Unit) {
             while (true) {
-                delay(250)
-                if (frame.targets.isNotEmpty() && SystemClock.elapsedRealtime() - frame.time > 550) frame = Frame()
+                delay(300)
+                if (frame.targets.isNotEmpty() && SystemClock.elapsedRealtime() - frame.time > 1200) frame = Frame()
             }
         }
         Box(Modifier.fillMaxSize().background(Color.Black)) {
@@ -308,10 +308,18 @@ fun Scanner(album: Album, cards: List<Card>) {
                         when {
                             target == null -> null
                             camera == null -> withContext(Dispatchers.Default) { analyzer.takeWithSource(target, 1280) }
+                            strobeFlash -> {
+                                activeControls.captureStrobe { image ->
+                                    val freshest = analyzer.latest(selected) ?: target
+                                    Vision.selectedCapture(image, freshest, analyzer.optics, flashLit = true)
+                                } ?: withContext(Dispatchers.Default) {
+                                    analyzer.latest(selected)?.takeIf { it.hits >= 4 }?.let { analyzer.takeWithSource(it, 1280) }
+                                }
+                            }
                             else -> {
-                                if (strobeFlash) activeControls.prepareFlashCapture()
-                                camera.readOnce {
-                                    Vision.selectedCapture(it, target, analyzer.optics, flashLit = strobeFlash)
+                                camera.readOnce { image ->
+                                    val freshest = analyzer.latest(selected) ?: target
+                                    Vision.selectedCapture(image, freshest, analyzer.optics, flashLit = false)
                                 } ?: withContext(Dispatchers.Default) {
                                     analyzer.latest(selected)?.takeIf { it.hits >= 4 }?.let { analyzer.takeWithSource(it, 1280) }
                                 }
@@ -393,10 +401,10 @@ internal fun ScanSurface(
     val saved = remember { mutableStateMapOf<Long, Long>() }
     val used = remember { mutableStateMapOf<Long, Long>() }
     val previews = remember { mutableStateMapOf<Long, Readout>() }
-    val matcher = remember(album.shelf) { LibraryMatcher(album.shelf) }
+    val matcher = album.matcher
     var matches by remember { mutableStateOf<Map<Long, LibraryMatch>>(emptyMap()) }
     var trayMatches by remember { mutableStateOf<Map<Long, Long>>(emptyMap()) }
-    LaunchedEffect(cards) {
+    LaunchedEffect(cards.size, cards.firstOrNull()?.id) {
         if (cards.isNotEmpty()) matcher.warmUp(cards)
     }
     var review by remember { mutableStateOf<Review?>(null) }
@@ -568,8 +576,8 @@ internal fun ScanSurface(
     }
     LaunchedEffect(Unit) {
         while (true) {
-            delay(120)
-            val target = latest.firstOrNull { it.id !in previews && it.hits >= 3 }
+            delay(220)
+            val target = latest.firstOrNull { it.id !in previews && it.hits >= 4 }
                 ?: latest.firstOrNull { t -> previews[t.id]?.settled == false && t.stability >= 0.72f }
                 ?: continue
             val prior = previews[target.id]
@@ -1775,7 +1783,7 @@ internal fun ScanSurface(
                             var cachedProbeText: String? = liveProbe?.text
                             suspend fun readProbeTextOnce(): String {
                                 cachedProbeText?.let { return it }
-                                val ocr = withTimeoutOrNull(180) {
+                                val ocr = withTimeoutOrNull(360) {
                                     runCatching { album.reader.preview(probe480, fast = true) }.getOrDefault("")
                                 }.orEmpty()
                                 cachedProbeText = ocr
@@ -1975,7 +1983,9 @@ internal fun ScanSurface(
                         if (displayedQuads.isNotEmpty()) displayedQuads.clear()
                     } else {
                         val activeIds = HashSet<Long>(current.size)
-                        val blend = 1f - exp(-dt * 24f)
+                        // Fast display interpolation (~35ms settle) bridges 30fps detections onto 120Hz screens
+                        // without adding any perceptible sluggish creep after the camera stops moving.
+                        val blend = 1f - exp(-dt * 45f)
                         for (t in current) {
                             activeIds += t.id
                             val prev = displayedQuads[t.id]
@@ -1994,9 +2004,9 @@ internal fun ScanSurface(
                                     val b = t.quad.points[(i + shift) % 4]
                                     val d = a.distance(b)
                                     if (d > maxDelta) maxDelta = d
-                                    if (d < 0.0005f) b else PointF(a.x + (b.x - a.x) * blend, a.y + (b.y - a.y) * blend)
+                                    if (d < 0.0012f) b else PointF(a.x + (b.x - a.x) * blend, a.y + (b.y - a.y) * blend)
                                 }
-                                if (maxDelta >= 0.0005f) displayedQuads[t.id] = Quad(nextPts)
+                                if (maxDelta >= 0.0008f) displayedQuads[t.id] = Quad(nextPts)
                             }
                         }
                         displayedQuads.keys.retainAll(activeIds)
@@ -2096,7 +2106,7 @@ internal fun ScanSurface(
                 QuadFlashEffect(flash = flash, onDone = { id -> quadFlashes.removeAll { it.id == id } })
             }
             for (target in targets) key(target.id) {
-                val q = target.quad
+                val q = displayedQuads[target.id] ?: target.quad
                 val existing = cards.firstOrNull { it.id == saved[target.id] }
                 val inTray = stagedTracks.containsKey(target.id)
                 val match = activeMatch(target.id)

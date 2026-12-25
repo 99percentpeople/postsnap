@@ -1272,7 +1272,8 @@ class ModelTest {
         assertEquals("产品设计部", parsedVcard.department)
         assertEquals("设计总监", parsedVcard.role)
         assertTrue(parsedVcard.methods.any { it.type == ContactType.PHONE && it.value == "+86 138 0013 8000" })
-        assertFalse(parsedVcard.methods.any { "9999" in it.value })
+        assertFalse(parsedVcard.methods.any { it.type == ContactType.PHONE && "9999" in it.value })
+        assertTrue(parsedVcard.methods.any { it.isFax && it.value == "010 8888 9999" })
         assertTrue(parsedVcard.methods.any { it.type == ContactType.EMAIL && it.value == "lin@star.cn" })
         assertTrue(parsedVcard.methods.any { it.platform == "GitHub" && it.value == "linxm" })
         assertTrue(parsedVcard.methods.any { it.type == ContactType.WECHAT && it.value == "lin_wx" })
@@ -1379,5 +1380,632 @@ class ModelTest {
         assertEquals(FlashMode.ON, FlashMode.OFF.next())
         assertEquals(FlashMode.TORCH, FlashMode.ON.next())
         assertEquals(FlashMode.OFF, FlashMode.TORCH.next())
+    }
+
+    @Test fun ppOcrHelpersAlignDimensionsUnclipAndDecodeCtc() {
+        assertEquals(32, alignDetDimension(10))
+        assertEquals(96, alignDetDimension(100))
+        assertEquals(960, alignDetDimension(1400))
+        assertEquals(13.333f, unclipDistance(100f, 20f, 1.6f), 0.02f)
+
+        val dict = listOf("你", "好", "A", "B") // indices: 0=blank, 1=你, 2=好, 3=A, 4=B, 5=space
+        // CTC collapse: [0, 1, 1, 2, 0, 5, 3, 0, 3, 4] -> "你好 AA" -> "你好 AAB"
+        val (tokText, tokConf) = decodeCtcTokens(
+            argmaxIds = intArrayOf(0, 1, 1, 2, 0, 5, 3, 0, 3, 4),
+            confidences = floatArrayOf(0.99f, 0.90f, 0.80f, 0.95f, 0.99f, 0.85f, 0.92f, 0.99f, 0.88f, 0.90f),
+            dict = dict
+        )
+        assertEquals("你好 AAB", tokText)
+        assertEquals((0.90f + 0.95f + 0.85f + 0.92f + 0.88f + 0.90f) / 6f, tokConf, 1e-4f)
+
+        // Post-softmax probability tensor (6 classes, 4 timesteps: [1, 1, 5, 3] -> "你 A")
+        val numClasses = dict.size + 2
+        val probs = FloatArray(4 * numClasses) { 0.01f }
+        fun setProb(t: Int, cls: Int, p: Float) {
+            for (c in 0 until numClasses) probs[t * numClasses + c] = (1f - p) / (numClasses - 1)
+            probs[t * numClasses + cls] = p
+        }
+        setProb(0, 1, 0.94f)
+        setProb(1, 1, 0.91f) // duplicate collapses
+        setProb(2, 5, 0.86f) // space
+        setProb(3, 3, 0.96f)
+        val (probText, probConf) = decodeCtcLogits(probs, offset = 0, timeSteps = 4, numClasses = numClasses, dict = dict)
+        assertEquals("你 A", probText)
+        assertEquals((0.94f + 0.86f + 0.96f) / 3f, probConf, 1e-3f)
+
+        // Raw unnormalized logits (should automatically apply softmax for confidence)
+        val logits = FloatArray(3 * numClasses) { -2.0f }
+        logits[0 * numClasses + 1] = 6.0f // 你
+        logits[1 * numClasses + 0] = 6.0f // blank
+        logits[2 * numClasses + 2] = 6.0f // 好
+        val (logitText, logitConf) = decodeCtcLogits(logits, offset = 0, timeSteps = 3, numClasses = numClasses, dict = dict)
+        assertEquals("你好", logitText)
+        assertTrue("Expected softmax confidence > 0.95, got $logitConf", logitConf > 0.95f)
+    }
+
+    @Test fun barcodeFormatHelpersNormalizeAndClassify2D() {
+        assertEquals("QR_CODE", normalizeBarcodeFormat("qr"))
+        assertEquals("CODE_128", normalizeBarcodeFormat("Code128"))
+        assertEquals("EAN_13", normalizeBarcodeFormat("EAN13"))
+        assertEquals("DATA_MATRIX", normalizeBarcodeFormat("DataMatrix"))
+        assertEquals("PDF_417", normalizeBarcodeFormat("PDF417"))
+        assertEquals("AZTEC", normalizeBarcodeFormat("aztec"))
+
+        assertTrue(is2DBarcodeFormat("QR_CODE"))
+        assertTrue(is2DBarcodeFormat("AZTEC"))
+        assertTrue(is2DBarcodeFormat("DataMatrix"))
+        assertFalse(is2DBarcodeFormat("CODE_128"))
+        assertFalse(is2DBarcodeFormat("EAN_13"))
+        assertFalse(is2DBarcodeFormat("PDF_417"))
+
+        assertEquals("QR Code", formatBarcodeDisplayName("QR"))
+        assertEquals("Code 128", formatBarcodeDisplayName("CODE128"))
+        assertEquals("EAN-13", formatBarcodeDisplayName("EAN13"))
+
+        val cleaned = cleanCardBarcodes(
+            listOf(
+                CardBarcode("qr", "https://example.org"),
+                CardBarcode("QR_CODE", "  https://example.org  ", back = true),
+                CardBarcode("Code128", "VIP889900"),
+                CardBarcode("EAN_13", "   ")
+            )
+        )
+        assertEquals(2, cleaned.size)
+        assertEquals("QR_CODE", cleaned[0].format)
+        assertEquals("CODE_128", cleaned[1].format)
+    }
+
+    @Test fun generalCardClassifierAndFieldExtractorsHandleMultipleCardTypes() {
+        // 1. Postcard with publisher phone on back remains POSTCARD
+        val postcardType = classifyCardType(
+            frontText = "Kyoto Autumn",
+            backText = "POST CARD\nPLACE STAMP HERE\nNational Art Museum\n2026-10-12\nTel: +81 75-1234-5678",
+            frontAspect = 1.48f
+        )
+        assertEquals(CardType.POSTCARD, postcardType)
+        val postcardFields = extractCardFields(
+            CardType.POSTCARD,
+            "National Art Museum\n2026-10-12"
+        )
+        assertTrue(postcardFields.any { it.key == "location" && "National Art Museum" in it.value })
+        assertTrue(postcardFields.any { it.key == "date" && it.value == "2026-10-12" })
+
+        // 2. Business card with name, role, org, email, phone -> BUSINESS
+        val bizType = classifyCardType(
+            frontText = "Alice Chen\nCreative Director\nNori Design Studio\nalice@nori.art\n+852 2345 6789",
+            frontAspect = 1.75f
+        )
+        assertEquals(CardType.BUSINESS, bizType)
+
+        // 3. Exhibition / concert ticket with Aztec barcode, seat, venue, date, price -> TICKET
+        val ticketText = "上海博物馆 特展门票\n2026-08-20 14:30\nA区 3排12号\n票价 ¥120\n票号: TK20260820"
+        val ticketBarcodes = listOf(CardBarcode("AZTEC", "TK20260820"))
+        assertEquals(CardType.TICKET, classifyCardType(ticketText, barcodes = ticketBarcodes, frontAspect = 2.2f))
+        val ticketFields = extractCardFields(CardType.TICKET, ticketText, barcodes = ticketBarcodes)
+        assertEquals("2026-08-20 14:30", ticketFields.first { it.key == "event_date" }.value)
+        assertTrue("上海博物馆" in ticketFields.first { it.key == "venue" }.value)
+        assertTrue("3排12号" in ticketFields.first { it.key == "seat" }.value)
+        assertTrue("120" in ticketFields.first { it.key == "price" }.value)
+        assertEquals("TK20260820", ticketFields.first { it.key == "ticket_no" }.value)
+
+        // 4. Membership card with Code 128 barcode & expiry -> MEMBERSHIP with card_no fallback from barcode
+        val memberText = "尊享会员卡\n黑金卡\n有效期至: 2028-12-31"
+        val memberBarcodes = listOf(CardBarcode("CODE_128", "622888001234"))
+        assertEquals(CardType.MEMBERSHIP, classifyCardType(memberText, barcodes = memberBarcodes, frontAspect = 1.58f))
+        val memberFields = extractCardFields(CardType.MEMBERSHIP, memberText, barcodes = memberBarcodes)
+        assertEquals("622888001234", memberFields.first { it.key == "card_no" }.value)
+        assertEquals("黑金卡", memberFields.first { it.key == "tier" }.value)
+        assertEquals("2028-12-31", memberFields.first { it.key == "expiry" }.value)
+
+        // 5. Collectible card -> COLLECTIBLE
+        val collectibleText = "Limited Edition Promo Card\nSSR\nNo. 024/300"
+        assertEquals(CardType.COLLECTIBLE, classifyCardType(collectibleText, frontAspect = 1.40f))
+        val collectibleFields = extractCardFields(CardType.COLLECTIBLE, collectibleText)
+        assertTrue(collectibleFields.any { it.key == "edition" && "024/300" in it.value })
+        assertTrue(collectibleFields.any { it.key == "rarity" && ("SSR" in it.value || "Limited Edition" in it.value) })
+    }
+
+    @Test fun generalCardFilteringSearchAndBackupJsonPreserveTypesFieldsAndBarcodes() {
+        val ticket = Card(
+            id = 11L,
+            created = 1700000100000L,
+            front = Side("t.jpg", raw = "RAW OCR SECRET", state = "ready", aspect = 2.1f),
+            back = null,
+            signature = sig,
+            title = "Ghibli Exhibition",
+            cardType = CardType.TICKET,
+            fields = listOf(
+                CardField("venue", "Tokyo Art Museum"),
+                CardField("seat", "Row 4 Seat 18")
+            ),
+            barcodes = listOf(CardBarcode("CODE_128", "TKT-998877"))
+        )
+        val postcard = Card(
+            id = 12L,
+            created = 1700000200000L,
+            front = Side("p.jpg", state = "ready", aspect = 1.5f),
+            back = null,
+            signature = sig,
+            title = "Kyoto Bridge",
+            cardType = CardType.POSTCARD
+        )
+        val all = listOf(ticket, postcard)
+
+        // Type filter chip
+        assertEquals(listOf(11L), all.filter { it.matches("", emptyList(), typeFilter = CardType.TICKET) }.map { it.id })
+        assertEquals(listOf(12L), all.filter { it.matches("", emptyList(), typeFilter = CardType.POSTCARD) }.map { it.id })
+        // Field filters: TYPE & DETAIL (matches both fields and barcodes)
+        assertEquals(listOf(11L), all.filter { it.matches("", emptyList(), listOf(CardFilter(FilterField.TYPE, "ticket"))) }.map { it.id })
+        assertEquals(listOf(11L), all.filter { it.matches("", emptyList(), listOf(CardFilter(FilterField.DETAIL, "Tokyo Art"))) }.map { it.id })
+        assertEquals(listOf(11L), all.filter { it.matches("", emptyList(), listOf(CardFilter(FilterField.DETAIL, "TKT-998877"))) }.map { it.id })
+        // Free-text query searches fields & barcodes
+        assertTrue(ticket.matches("TKT-998877", emptyList()))
+        assertTrue(ticket.matches("Row 4", emptyList()))
+        // Filter options include Type & Detail
+        assertEquals(2, filterOptionsFor(all, FilterField.TYPE).size)
+        assertTrue(filterOptionsFor(all, FilterField.DETAIL).any { it.value == "Tokyo Art Museum" })
+
+        // Backup JSON persists cardType, fields, barcodes while omitting raw OCR
+        val json = buildBackupJson(listOf(ticket), mapOf("t.jpg" to "images/ticket_front.jpg"), exportedAt = 1700000500000L)
+        assertTrue("\"cardType\": \"ticket\"" in json)
+        assertTrue("\"key\": \"venue\"" in json)
+        assertTrue("\"value\": \"Tokyo Art Museum\"" in json)
+        assertTrue("\"format\": \"CODE_128\"" in json)
+        assertTrue("\"value\": \"TKT-998877\"" in json)
+        assertFalse("RAW OCR SECRET" in json)
+    }
+
+    @Test fun constrained3DRectangleSolverRecoversTrueRatioUnderNoisyTiltsAndSlopedCards() {
+        val wRaw = 4096
+        val hRaw = 2304
+        val f = 2790.3
+        fun makeRawQuad(
+            cardW: Double,
+            cardH: Double,
+            pitchDeg: Double,
+            slopeDeg: Double,
+            yawDeg: Double = 8.0,
+            noisePx: Double = 0.0
+        ): Pair<Quad, CameraOptics> {
+            val p = Math.toRadians(pitchDeg)
+            val s = Math.toRadians(slopeDeg)
+            val y = Math.toRadians(yawDeg)
+            val hCam = 0.40
+            val cyW = hCam * kotlin.math.tan(p)
+            val offs = listOf(noisePx to -noisePx, -noisePx to noisePx, noisePx to noisePx, -noisePx to -noisePx)
+            val rawPts = listOf(
+                -cardW / 2000.0 to cardH / 2000.0,
+                cardW / 2000.0 to cardH / 2000.0,
+                cardW / 2000.0 to -cardH / 2000.0,
+                -cardW / 2000.0 to -cardH / 2000.0
+            ).mapIndexed { idx, (lx, ly) ->
+                val rx = lx * kotlin.math.cos(y) - ly * kotlin.math.sin(y)
+                val ry = lx * kotlin.math.sin(y) + ly * kotlin.math.cos(y)
+                val wx = rx
+                val wy = cyW + ry * kotlin.math.cos(s)
+                val wz = ry * kotlin.math.sin(s)
+                val vx = wx; val vy = wy; val vz = wz - hCam
+                val cx = vx
+                val cy = -kotlin.math.cos(p) * vy - kotlin.math.sin(p) * vz
+                val cz = kotlin.math.sin(p) * vy - kotlin.math.cos(p) * vz
+                val u = (cx / cz) * f / hRaw + 0.5
+                val v = (cy / cz) * f / wRaw + 0.5
+                PointF((v + offs[idx].first / wRaw).toFloat(), (1.0 - u + offs[idx].second / hRaw).toFloat())
+            }
+            val gRaw = Gravity3D(kotlin.math.sin(p), 0.0, kotlin.math.cos(p))
+            val optics = CameraOptics(6.68, 9.8058, 7.3544, calibratedFocalRatio = f / wRaw, gravity = gRaw)
+            return Quad(rawPts) to optics
+        }
+
+        // 1. Tilted 35° desk postcard with 22px corner noise (raw 2D fallback is squashed ~1.73, solver recovers ~1.48)
+        val (noisyDeskQ, noisyDeskO) = makeRawQuad(148.0, 100.0, pitchDeg = 35.0, slopeDeg = 0.0, noisePx = 22.0)
+        val (dw, dh) = CardGeometry.size(noisyDeskQ, wRaw, hRaw, 2400, noisyDeskO)
+        assertEquals(1.48, dw.toDouble() / dh, 0.08)
+
+        // 2. Handheld / propped card sloped +20° and -20° relative to horizontal table
+        val (posSlopeQ, posSlopeO) = makeRawQuad(148.0, 100.0, pitchDeg = 35.0, slopeDeg = 20.0, noisePx = 10.0)
+        val (pw, ph) = CardGeometry.size(posSlopeQ, wRaw, hRaw, 2400, posSlopeO)
+        assertEquals(1.48, pw.toDouble() / ph, 0.09)
+
+        val (negSlopeQ, negSlopeO) = makeRawQuad(148.0, 100.0, pitchDeg = 35.0, slopeDeg = -20.0, noisePx = 10.0)
+        val (nw, nh) = CardGeometry.size(negSlopeQ, wRaw, hRaw, 2400, negSlopeO)
+        assertEquals(1.48, nw.toDouble() / nh, 0.09)
+
+        // 3. Long ticket (220x100 = 2.2) at 35° tilt with noise must NOT squash to 2.55
+        val (ticketQ, ticketO) = makeRawQuad(220.0, 100.0, pitchDeg = 35.0, slopeDeg = 0.0, noisePx = 18.0)
+        val (tw, th) = CardGeometry.size(ticketQ, wRaw, hRaw, 2400, ticketO)
+        assertEquals(2.20, tw.toDouble() / th, 0.12)
+    }
+
+    @Test fun fuseMultiScriptLinesHandlesPpOcrV5AndMlKitWithoutCrashing() {
+        // Reproduces the exact live-device crash when PP-OCRv5 (scriptIndex = 5) runs alongside ML Kit (0..4)
+        // on a card with >= 8 dominant Latin/Hanzi characters (dominantNonRare = true).
+        val candidates = listOf(
+            OcrLineCandidate(
+                text = "林小明 · 资深产品设计师",
+                left = 40, top = 40, right = 540, bottom = 100,
+                confidence = 0.96f, scriptIndex = 5
+            ),
+            OcrLineCandidate(
+                text = "林小朋 产品设计",
+                left = 42, top = 42, right = 538, bottom = 98,
+                confidence = 0.80f, scriptIndex = 1,
+                elements = listOf(
+                    OcrToken("林小朋", 42, 42, 220, 98, 0.80f, 1),
+                    OcrToken("产品设计", 260, 42, 538, 98, 0.78f, 1)
+                )
+            ),
+            OcrLineCandidate(
+                text = "Lin",
+                left = 42, top = 42, right = 200, bottom = 98,
+                confidence = 0.65f, scriptIndex = 0,
+                elements = listOf(OcrToken("Lin", 42, 42, 200, 98, 0.65f, 0))
+            ),
+            OcrLineCandidate(
+                text = "Nori Design Studio",
+                left = 40, top = 120, right = 480, bottom = 170,
+                confidence = 0.94f, scriptIndex = 5
+            ),
+            OcrLineCandidate(
+                text = "Nori Design Studio",
+                left = 40, top = 120, right = 480, bottom = 170,
+                confidence = 0.92f, scriptIndex = 0,
+                elements = listOf(
+                    OcrToken("Nori", 40, 120, 160, 170, 0.92f, 0),
+                    OcrToken("Design", 170, 120, 320, 170, 0.92f, 0),
+                    OcrToken("Studio", 330, 120, 480, 170, 0.92f, 0)
+                )
+            ),
+            OcrLineCandidate(
+                text = "alice@nori.studio",
+                left = 40, top = 190, right = 460, bottom = 235,
+                confidence = 0.95f, scriptIndex = 0,
+                elements = listOf(OcrToken("alice@nori.studio", 40, 190, 460, 235, 0.95f, 0))
+            ),
+            // Lone hallucinated Korean line on a Chinese/English card should still be penalized by page prior.
+            OcrLineCandidate(
+                text = "한",
+                left = 40, top = 120, right = 480, bottom = 170,
+                confidence = 0.70f, scriptIndex = 3
+            )
+        )
+        val fused = fuseMultiScriptLines(candidates, pageWidth = 1000)
+        assertEquals(3, fused.size)
+        assertEquals("林小明 · 资深产品设计师", fused[0].text)
+        assertEquals("Nori Design Studio", fused[1].text)
+        assertEquals("alice@nori.studio", fused[2].text)
+    }
+
+    @Test fun flexibleMultiValueNamesRolesAndOrganizationsExtractFilterAndShareCleanly() {
+        // Bilingual business card with stacked Chinese + English names, multiple titles, and multiple organizations.
+        val opts = ContactOptions(
+            front = "林小明\nAlice Lin\n产品总监\n星辰科技有限公司\nalice.lin@star.studio",
+            back = "Visiting Professor\nNori Design Studio"
+        )
+        assertTrue("Expected Chinese name in ${opts.detectedNames}", "林小明" in opts.detectedNames)
+        assertTrue("Expected English name in ${opts.detectedNames}", "Alice Lin" in opts.detectedNames)
+        assertTrue("Expected Chinese role in ${opts.roles}", "产品总监" in opts.roles)
+        assertTrue("Expected English role in ${opts.roles}", "Visiting Professor" in opts.roles)
+        assertTrue("Expected Chinese company in ${opts.companies}", "星辰科技有限公司" in opts.companies)
+        assertTrue("Expected English company in ${opts.companies}", "Nori Design Studio" in opts.companies)
+
+        // Extra value collector keeps distinct values and avoids contained duplicates.
+        assertEquals(
+            listOf("Alice Lin"),
+            collectExtraFieldValues(listOf("林小明"), listOf("林小明", "Alice Lin", "alice lin"), limit = 2)
+        )
+        assertEquals(
+            emptyList<String>(),
+            collectExtraFieldValues(listOf("林小明 Alice Lin"), listOf("林小明", "Alice Lin"), limit = 2)
+        )
+
+        // Multi-value Card fields integrate with allNames/allRoles/allCompanies, filters, options, and share text.
+        val card = Card(
+            id = 42L,
+            created = 1700000000000L,
+            front = Side("f.jpg", state = "ready"),
+            back = null,
+            signature = sig,
+            name = "林小明",
+            role = "产品总监",
+            company = "星辰科技有限公司",
+            fields = listOf(
+                CardField("name", "Alice Lin", label = "English name"),
+                CardField("role", "Visiting Professor"),
+                CardField("company", "Nori Design Studio")
+            )
+        )
+        assertEquals(listOf("林小明", "Alice Lin"), card.allNames)
+        assertEquals(listOf("产品总监", "Visiting Professor"), card.allRoles)
+        assertEquals(listOf("星辰科技有限公司", "Nori Design Studio"), card.allCompanies)
+        assertTrue(card.matches("", emptyList(), listOf(CardFilter(FilterField.NAME, "Alice"))))
+        assertTrue(card.matches("", emptyList(), listOf(CardFilter(FilterField.ROLE, "Professor"))))
+        assertTrue(card.matches("", emptyList(), listOf(CardFilter(FilterField.COMPANY, "Nori"))))
+        assertEquals(
+            setOf("林小明", "Alice Lin"),
+            filterOptionsFor(listOf(card), FilterField.NAME).map { it.value }.toSet()
+        )
+        val shared = formatCardShareText(card)
+        assertTrue("English name: Alice Lin" in shared)
+        assertTrue("Job title: Visiting Professor" in shared)
+        assertTrue("Organization: Nori Design Studio" in shared)
+    }
+
+    @Test fun sameCompanyColleaguesAndLogoOnlyBusinessFrontsDoNotFalseMatch() {
+        // 1. Two colleagues at the same company with identical company name, address, website,
+        // and switchboard landline — differing only in name & job title (no personal emails/mobiles).
+        val colleagueA = PrintedText(
+            "星辰科技集团有限公司\n北京市朝阳区建国路88号SOHO现代城A座1808室\nwww.star-tech.com\nTel: +86 10 8888 6666\n张伟\n产品总监"
+        )
+        val colleagueB = PrintedText(
+            "星辰科技集团有限公司\n北京市朝阳区建国路88号SOHO现代城A座1808室\nwww.star-tech.com\nTel: +86 10 8888 6666\n李明\n市场经理"
+        )
+        assertNull(
+            "Same-company colleagues sharing company/address/landline must NOT false-match",
+            colleagueB.score(colleagueA, visual = 0.88f, colorDistance = 6, strictVisual = true)
+        )
+        assertNull(colleagueB.quickTextSimilarity(colleagueA))
+
+        // 2. Timed-out / blank live preview OCR must NOT blindly match a text-heavy business card on visual template alone.
+        val blankLive = PrintedText("")
+        assertNull(
+            "Blank live OCR must not match text-rich corporate card on visual template similarity",
+            blankLive.score(colleagueA, visual = 0.88f, colorDistance = 5, strictVisual = true)
+        )
+        // Pure artwork postcards (no text on either side) still match visually.
+        assertNotNull(
+            "Textless artwork postcards should still match visually",
+            blankLive.score(PrintedText(""), visual = 0.90f, colorDistance = 4, strictVisual = true)
+        )
+
+        // 3. Shared logo-only corporate front of a double-sided BUSINESS card must NOT false-match other employees' cards.
+        val corpCard = Card(
+            id = 99L,
+            created = 1700000000000L,
+            front = Side("corp_f.jpg", raw = "STAR TECH\n星辰科技", state = "ready"),
+            back = Side("corp_b.jpg", raw = "张伟\n产品总监\nzhangwei@star-tech.com\n+86 138 0013 8000", state = "ready"),
+            signature = sig,
+            name = "张伟",
+            role = "产品总监",
+            company = "星辰科技",
+            cardType = CardType.BUSINESS
+        )
+        assertNull(
+            "Logo-only front of double-sided business card should not trigger Matching design for colleagues",
+            selectBestLibraryMatch(
+                liveRaw = "STAR TECH\n星辰科技",
+                candidates = listOf(MatchCandidate(corpCard, isBack = false, side = corpCard.front, visual = 0.95f))
+            )
+        )
+        // Re-scanning the exact same person's back STILL catches the real duplicate!
+        val matchedSameBack = selectBestLibraryMatch(
+            liveRaw = "张伟\n产品总监\nzhangwei@star-tech.com\n+86 138 0013 8000",
+            candidates = listOf(MatchCandidate(corpCard, isBack = true, side = corpCard.back!!, visual = 0.88f))
+        )
+        assertEquals(99L, matchedSameBack?.card?.id)
+        assertEquals(true, matchedSameBack?.isBack)
+    }
+
+    @Test fun phoneAndFaxAreCleanlySeparatedAcrossFormats() {
+        val hkCard = ContactOptions(
+            front = """
+                Star Harbour Holdings Ltd.
+                T +852 2345 6789 F +852 2345 6790
+                D: +852 2345 6701 M: +852 9123 4567
+                电话：010-88888888 传真：010-88889999
+                傳真 +852 2345 6791
+                +852 2345 6792 (Fax)
+                Block F 12/F, 100 Queen's Road, Hong Kong
+            """.trimIndent(),
+            back = ""
+        )
+        val cleaned = cleanMethods(hkCard.suggestions.map { it.method })
+        val phones = cleaned.filter { it.type == ContactType.PHONE }.map { it.value }
+        val faxes = cleaned.filter { it.isFax }.map { it.value }
+        val addresses = cleaned.filter { it.type == ContactType.ADDRESS }.map { it.value }
+
+        assertTrue("Expected T phone in $phones", "+852 2345 6789" in phones)
+        assertTrue("Expected D phone in $phones", "+852 2345 6701" in phones)
+        assertTrue("Expected M phone in $phones", "+852 9123 4567" in phones)
+        assertTrue("Expected CN phone in $phones", "010 8888 8888" in phones)
+        assertFalse("Fax leaked into phones: $phones", phones.any { "6790" in it || "6791" in it || "6792" in it || "9999" in it })
+
+        assertTrue("Expected inline F fax in $faxes", "+852 2345 6790" in faxes)
+        assertTrue("Expected CN fax in $faxes", "010 8888 9999" in faxes)
+        assertTrue("Expected Traditional fax in $faxes", "+852 2345 6791" in faxes)
+        assertTrue("Expected trailing (Fax) in $faxes", "+852 2345 6792" in faxes)
+
+        assertTrue(
+            "Address containing 'Block F 12/F' must stay intact: $addresses",
+            addresses.any { "Block F 12/F" in it && "Queen's Road" in it }
+        )
+    }
+
+    @Test fun trackerAndSignatureAvoidWhiteCardFlickerWithoutBreakingSwaps() {
+        // 1. Pale card hovering across the CardPattern.usable threshold stays on the same track
+        // while a genuine swap from blank paper to a printed card still invalidates the track.
+        fun palePattern(contrastDelta: Int): CardPattern {
+            val gray = ByteArray(48 * 48) { 235.toByte() }
+            for (y in 8..38 step 6) {
+                for (x in 8..36) {
+                    if (y % 12 == 2) gray[y * 48 + x] = (235 - contrastDelta).toByte()
+                }
+            }
+            return CardPattern(gray)
+        }
+        val soft = palePattern(14)   // hasDetail=true, usable=false
+        val crisp = palePattern(45)  // hasDetail=true, usable=true
+        val blank = CardPattern(ByteArray(48 * 48) { 235.toByte() })
+        assertTrue(soft.hasDetail)
+        assertFalse(soft.usable)
+        assertTrue(crisp.usable)
+        assertFalse(blank.hasDetail)
+        val softSig = Signature(ByteArray(432) { 230.toByte() }, soft)
+        val crispSig = Signature(ByteArray(432) { 230.toByte() }, crisp)
+        val blankSig = Signature(ByteArray(432) { 230.toByte() }, blank)
+        assertTrue("Borderline pale card must not drop track when contrast fluctuates", softSig.sameTrack(crispSig))
+        assertTrue("Symmetric hysteresis check", crispSig.sameTrack(softSig))
+        assertFalse("Blank card swapped for printed card must still break track", blankSig.sameTrack(crispSig))
+
+        // 2. updateTracked holds a locked card across a single optical-flow miss without blinking off.
+        val tracker = Tracker()
+        val det = Detection(shape, crispSig)
+        tracker.update(listOf(det))
+        val locked = tracker.update(listOf(det)).single()
+        val (held, needsDiscovery) = tracker.updateTracked { null }
+        assertTrue("Optical flow miss should request a discovery frame", needsDiscovery)
+        assertEquals("Locked card must stay visible across a 1-frame track glitch", 1, held.size)
+        assertEquals(locked.id, held.single().id)
+        val reconfirmed = tracker.update(listOf(det)).single()
+        assertEquals("Re-confirming on discovery must preserve target ID", locked.id, reconfirmed.id)
+        assertEquals(0, reconfirmed.recovered)
+
+        // 3. Coherent scale/approach (all 4 corners expanding outward, dx=dy=0) snaps cleanly in 2 frames without sluggish creep.
+        val expanded = Quad(
+            listOf(
+                PointF(shape.points[0].x - 0.015f, shape.points[0].y - 0.015f),
+                PointF(shape.points[1].x + 0.015f, shape.points[1].y - 0.015f),
+                PointF(shape.points[2].x + 0.015f, shape.points[2].y + 0.015f),
+                PointF(shape.points[3].x - 0.015f, shape.points[3].y + 0.015f)
+            )
+        )
+        val expDet = Detection(expanded, crispSig)
+        tracker.update(listOf(expDet))
+        val after2 = tracker.update(listOf(expDet)).single()
+        val remaining = after2.quad.points.indices.maxOf { i -> after2.quad.points[i].distance(expanded.points[i]) }
+        assertTrue("Expected coherent zoom/scale to converge quickly within 2 frames, remaining=$remaining", remaining < 0.004f)
+    }
+
+    @Test fun universalSpatialExtractionScriptBoundariesDedupAndPluggableModels() = kotlinx.coroutines.runBlocking {
+        // 1. Statistical minority-script noise pruning drops isolated logo hallucinations while keeping real Korean cards.
+        val cjkLatCard = listOf(
+            OcrLineCandidate("ACME ENGINEERING LTD.", 40, 20, 620, 70, 0.94f, scriptIndex = 5),
+            OcrLineCandidate("張明理", 40, 90, 240, 140, 0.95f, scriptIndex = 5),
+            OcrLineCandidate("Project Director", 40, 150, 360, 190, 0.93f, scriptIndex = 0),
+            OcrLineCandidate("শা", 720, 20, 760, 60, 0.78f, scriptIndex = 4),
+            OcrLineCandidate("마", 710, 400, 750, 440, 0.75f, scriptIndex = 3)
+        )
+        val pruned = fuseMultiScriptLines(cjkLatCard, pageWidth = 800).map { it.text }
+        assertFalse("Isolated Indic logo noise must be pruned: $pruned", pruned.any { "শা" in it })
+        assertFalse("Isolated Hangul logo noise must be pruned: $pruned", pruned.any { "마" in it })
+        assertTrue("Clean primary lines must remain: $pruned", "張明理" in pruned && "ACME ENGINEERING LTD." in pruned)
+
+        val realKoreanCard = listOf(
+            OcrLineCandidate("김민수", 40, 40, 220, 90, 0.92f, scriptIndex = 3),
+            OcrLineCandidate("디자인 팀장", 40, 100, 300, 140, 0.91f, scriptIndex = 3),
+            OcrLineCandidate("서울 디자인 스튜디오", 40, 160, 420, 200, 0.90f, scriptIndex = 3),
+            OcrLineCandidate("minsu@seoul.design", 40, 220, 420, 260, 0.95f, scriptIndex = 0)
+        )
+        val krFused = fuseMultiScriptLines(realKoreanCard, pageWidth = 800).map { it.text }
+        assertTrue("Real Korean card text must be preserved: $krFused", "김민수" in krFused && "디자인 팀장" in krFused)
+
+        // 2. Spatial key-value binding, Direct-line vs LINE disambiguation, compact Fax, affixed & glued bilingual names, multi-line orgs.
+        val hkFront = """
+            CONSTRUCTION
+            INDUSTRY COUNCIL
+            建造業議會
+            黃春權博士工程師
+            Ir Dr. George WONG
+            高級經理-行業發展
+            Senior Manager - Industry Development
+            直線Direct line:(852)28802413
+            Fax傳真
+            (852) 2100 9090
+            Mobile 手提電話
+            (852) 6071 1044
+            傳真F+85227212393
+            E georgewong@cic.hk
+        """.trimIndent()
+        val hkOpts = ContactOptions(hkFront, "")
+        assertTrue("Expected Chinese name 黃春權 in ${hkOpts.detectedNames}", "黃春權" in hkOpts.detectedNames)
+        assertTrue("Expected English name George WONG in ${hkOpts.detectedNames}", "George WONG" in hkOpts.detectedNames)
+        assertFalse("Label must not leak into names: ${hkOpts.detectedNames}", hkOpts.detectedNames.any { "Mobile" in it || "手提" in it })
+        assertFalse("Affixed name must not leak into roles: ${hkOpts.roles}", hkOpts.roles.any { "黃春權" in it })
+        assertTrue("Multi-line org reconstructed: ${hkOpts.companies}", hkOpts.companies.any { it.equals("CONSTRUCTION INDUSTRY COUNCIL", ignoreCase = true) })
+        assertTrue("CJK institution recognized: ${hkOpts.companies}", "建造業議會" in hkOpts.companies)
+        assertTrue("Department split from role: ${hkOpts.departments}", hkOpts.departments.any { "Industry Development" in it })
+        val cleanedHk = cleanMethods(hkOpts.suggestions.map { it.method })
+        assertFalse("Direct line must NOT be misclassified as LINE messenger: $cleanedHk", cleanedHk.any { it.platform == "LINE" })
+        assertTrue("Direct line must be PHONE: $cleanedHk", cleanedHk.any { it.type == ContactType.PHONE && "2880" in it.value })
+        assertTrue("Stacked Fax label binds next-line number as Fax: $cleanedHk", cleanedHk.any { it.isFax && "2100" in it.value })
+        assertTrue("Compact 傳真F+ prefix recognized as Fax: $cleanedHk", cleanedHk.any { it.isFax && "2721" in it.value })
+        assertFalse("Confirmed Fax must not also appear in PHONE: $cleanedHk", cleanedHk.any { it.type == ContactType.PHONE && ("2100" in it.value || "2721" in it.value) })
+
+        // 3. Glued mixed-script bilingual names + multi-line org + exhibition organizer card stays BUSINESS (not TICKET).
+        val expoDoc = CardDocument(
+            frontText = """
+                COMASIA
+                LIMITED
+                Ed Li李鴻鈞
+                董事
+                Project Manager
+                T (852) 2700 6726 F(852) 2700 6727
+                E edli@comasia.com.hk
+            """.trimIndent(),
+            backText = "WE ORGANIZE A SERIES OF\nWORLD-CLASS TRADE EXHIBITIONS\nHONG KONG CONVENTION & EXHIBITION CENTRE\nEXHIBITION EXPO"
+        )
+        val expoExtracted = CardExtractionPipeline.extract(expoDoc)
+        assertEquals("Exhibition company business card must remain BUSINESS", CardType.BUSINESS, expoExtracted.cardType)
+        assertTrue("Expected 李鴻鈞 in ${expoExtracted.names}", "李鴻鈞" in expoExtracted.names)
+        assertTrue("Expected Ed Li in ${expoExtracted.names}", "Ed Li" in expoExtracted.names)
+        assertFalse("Standalone role 董事 must not leak into names: ${expoExtracted.names}", "董事" in expoExtracted.names)
+        assertFalse("All-caps slogan must not leak into names: ${expoExtracted.names}", expoExtracted.names.any { "WORLD-CLASS" in it })
+        assertTrue("Multi-line COMASIA LIMITED reconstructed: ${expoExtracted.companies}", expoExtracted.companies.any { it.equals("COMASIA LIMITED", ignoreCase = true) })
+        assertTrue("Compact F(852) recognized as Fax: ${expoExtracted.methods}", expoExtracted.methods.any { it.isFax && "6727" in it.value })
+
+        // 4. Near-duplicate clustering collapses OCR typo variants while keeping distinct bilingual names.
+        val clustered = clusterCanonicalStrings(
+            listOf(
+                50 to "Empire Group Holdings Limte",
+                50 to "Empire Group Holdings Limited",
+                50 to "Empire Group Holdings Limited",
+                50 to "希国集團控股有限公司",
+                50 to "帝國集團控股有限公司",
+                50 to "帝國集團控股有限公司"
+            )
+        )
+        assertEquals(2, clustered.size)
+        assertTrue("Empire Group Holdings Limited" in clustered)
+        assertTrue("帝國集團控股有限公司" in clustered)
+
+        // 5. Pluggable local LLM & ONNX TokenSpan extractors integrate via CardExtractionPipeline with grounding guard.
+        val mockLlm = PromptCardExtractor(
+            backend = object : LocalLlmBackend {
+                override val id = "mock-local-slm"
+                override val displayName = "Mock Local SLM"
+                override val available = true
+                override suspend fun generate(systemPrompt: String, userPrompt: String): String =
+                    """
+                    ```json
+                    {
+                      "type": "business",
+                      "names": ["陳大文", "David Chan", "Hallucinated Person"],
+                      "roles": ["Technical Director"],
+                      "departments": ["BIM Division"],
+                      "companies": ["Contech Lab"],
+                      "phones": ["+852 9123 4567", "+852 9999 0000"],
+                      "faxes": ["+852 2123 4568"],
+                      "emails": ["dchan@contech.hk"]
+                    }
+                    ```
+                    """.trimIndent()
+            }
+        )
+        val modelDoc = CardDocument(
+            frontText = "Contech Lab\n陳大文 David Chan\nTechnical Director\nBIM Division\nT +852 9123 4567\nF +852 2123 4568\ndchan@contech.hk"
+        )
+        val modelOut = requireNotNull(mockLlm.extract(modelDoc))
+        assertTrue("Grounded names kept: ${modelOut.names}", "陳大文" in modelOut.names && "David Chan" in modelOut.names)
+        assertFalse("Hallucinated name rejected by grounding guard: ${modelOut.names}", "Hallucinated Person" in modelOut.names)
+        assertFalse("Hallucinated phone rejected by grounding guard: ${modelOut.methods}", modelOut.methods.any { "9999" in it.value })
+        try {
+            CardExtractionPipeline.register(mockLlm)
+            val fusedModel = CardExtractionPipeline.extract(modelDoc)
+            assertTrue("Pipeline includes custom local model extractor", "mock-local-slm" in fusedModel.extractorId)
+            assertEquals("Contech Lab", fusedModel.companies.first())
+            assertEquals("BIM Division", fusedModel.departments.first())
+        } finally {
+            CardExtractionPipeline.unregister(mockLlm.id)
+        }
     }
 }

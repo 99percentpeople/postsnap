@@ -7,8 +7,8 @@ plugins {
 android {
     namespace = "app.postsnap"
     compileSdk = 35
-    val customVersionName = (findProperty("versionName") as String?)?.takeIf { it.isNotBlank() } ?: "0.1.4"
-    val customVersionCode = (findProperty("versionCode") as String?)?.toIntOrNull() ?: 104
+    val customVersionName = (findProperty("versionName") as String?)?.takeIf { it.isNotBlank() } ?: "0.1.5"
+    val customVersionCode = (findProperty("versionCode") as String?)?.toIntOrNull() ?: 105
     defaultConfig {
         applicationId = "app.postsnap"
         minSdk = 26
@@ -58,6 +58,9 @@ dependencies {
         implementation("androidx.camera:camera-$it:1.4.2")
     }
     implementation("org.opencv:opencv:4.12.0")
+    implementation("com.microsoft.onnxruntime:onnxruntime-android:1.32.0")
+    implementation("io.github.zxing-cpp:android:2.3.0")
+    implementation("com.google.zxing:core:3.5.3")
     listOf("", "-chinese", "-japanese", "-korean", "-devanagari").forEach {
         implementation("com.google.mlkit:text-recognition$it:16.0.1")
     }

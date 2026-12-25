@@ -3,6 +3,8 @@ package app.postsnap
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.ExperimentalCoroutinesApi
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.yield
 import java.text.Normalizer
@@ -138,45 +140,129 @@ internal class PrintedText(raw: String) {
     private val distinctive = stripBackBoilerplate(normalized).filter(Char::isLetterOrDigit).take(2000)
     private val distinctiveGrams = buildScriptGrams(distinctive)
     internal val infoWeight = distinctive.length + distinctive.count(::isCjkCodePoint)
-    private val contacts = contactDraft(nfkc)
-    private val emails = contacts.fields.filter { '@' in it }.map { it.lowercase(Locale.ROOT) }.toSet()
-    private val phones = contacts.fields.filter { it.none(Char::isLetter) }
-        .map { it.filter(Char::isDigit).takeLast(8) }
-        .filter { it.length >= 7 }
-        .toSet()
+    private val contacts by lazy { contactDraft(nfkc) }
+    private val parsedOptions by lazy { ContactOptions(nfkc, "") }
+    internal val emails: Set<String> by lazy {
+        contacts.fields.filter { '@' in it }.map { it.lowercase(Locale.ROOT) }.toSet()
+    }
+    internal val phones: Set<String> by lazy {
+        contacts.fields.filter { it.none(Char::isLetter) }
+            .map { it.filter(Char::isDigit).takeLast(8) }
+            .filter { it.length >= 7 }
+            .toSet()
+    }
+    internal val detectedNames: List<String> by lazy {
+        (listOf(contacts.name) + parsedOptions.detectedNames)
+            .map(::normalize)
+            .filter { it.length >= 2 }
+            .distinct()
+    }
+    internal val detectedRoles: List<String> by lazy {
+        parsedOptions.roles
+            .map(::normalize)
+            .filter { it.length >= 2 }
+            .distinct()
+    }
+    private val distinctiveLines: List<Pair<String, Set<String>>> by lazy {
+        nfkc.lineSequence()
+            .map { stripBackBoilerplate(it.lowercase(Locale.ROOT)).filter(Char::isLetterOrDigit) }
+            .filter { it.length >= 2 }
+            .distinct()
+            .map { line -> line to buildScriptGrams(line) }
+            .toList()
+    }
 
     internal val canDriveTextMatch: Boolean
         get() = infoWeight >= 12 || (content.length >= 6 && (emails.isNotEmpty() || phones.isNotEmpty()))
 
-    private fun namesContradict(other: PrintedText, sharedEmail: Boolean): Boolean {
-        val a = normalize(contacts.name)
-        val b = normalize(other.contacts.name)
-        if (a.isBlank() || b.isBlank() || a == b) return false
+    private fun identifierMatchesSide(id: String, otherIds: Collection<String>, otherContent: String): Boolean {
+        if (id in otherIds) return true
+        if (id.length >= 2 && id in otherContent) return true
+        return otherIds.any { o ->
+            (o.length >= 2 && (o in id || id in o)) ||
+                (min(id.length, o.length) >= 5 && withinOneEdit(id, o))
+        }
+    }
+
+    private fun namesContradict(
+        other: PrintedText,
+        sharedEmail: Boolean,
+        extraOtherNames: Collection<String> = emptyList()
+    ): Boolean {
         if (sharedEmail) return false
-        // If one guessed name appears inside the other side's text, it's a partial/shifted live read, not another person.
-        if (a.length >= 2 && a in other.content) return false
-        if (b.length >= 2 && b in content) return false
-        if (min(a.length, b.length) >= 5 && withinOneEdit(a, b)) return false
-        return true
+        val namesA = detectedNames
+        val namesB = (other.detectedNames + extraOtherNames.map(::normalize).filter { it.length >= 2 }).distinct()
+        if (namesA.isEmpty() || namesB.isEmpty()) return false
+        val anyMatch = namesA.any { a -> identifierMatchesSide(a, namesB, other.content) } ||
+            namesB.any { b -> identifierMatchesSide(b, namesA, content) }
+        return !anyMatch
+    }
+
+    private fun rolesContradict(
+        other: PrintedText,
+        sharedEmail: Boolean,
+        extraOtherRoles: Collection<String> = emptyList()
+    ): Boolean {
+        if (sharedEmail) return false
+        val rolesA = detectedRoles
+        val rolesB = (other.detectedRoles + extraOtherRoles.map(::normalize).filter { it.length >= 2 }).distinct()
+        if (rolesA.isEmpty() || rolesB.isEmpty()) return false
+        val anyMatch = rolesA.any { a -> identifierMatchesSide(a, rolesB, other.content) } ||
+            rolesB.any { b -> identifierMatchesSide(b, rolesA, content) }
+        return !anyMatch
+    }
+
+    // Detects mutually exclusive personal lines (e.g. two colleagues at the same company who share
+    // the same logo, address, website & switchboard phone, yet differ in name/title/direct lines).
+    // One-sided partial reads (glare/shadow/clipped top line) have 0 unshared lines on the shorter side and pass cleanly.
+    private fun hasMutuallyExclusiveLines(other: PrintedText): Boolean {
+        fun unsharedWeight(lines: List<Pair<String, Set<String>>>, targetContent: String, targetGrams: Set<String>): Int {
+            var weight = 0
+            for ((line, lGrams) in lines) {
+                if (line in targetContent) continue
+                val overlap = if (lGrams.isNotEmpty()) {
+                    var hit = 0
+                    for (g in lGrams) if (g in targetGrams) hit++
+                    hit.toFloat() / lGrams.size
+                } else 0f
+                if (overlap < 0.35f) {
+                    weight += line.length + line.count(::isCjkCodePoint)
+                }
+            }
+            return weight
+        }
+        val uniqA = unsharedWeight(distinctiveLines, other.content, other.grams)
+        val uniqB = unsharedWeight(other.distinctiveLines, content, grams)
+        return uniqA >= 4 && uniqB >= 4
     }
 
     // Fast in-memory check used to recall text-rich card backs without decoding JPEGs first.
-    internal fun quickTextSimilarity(other: PrintedText): Float? {
+    // Runs cheap n-gram similarity FIRST so heavy ContactOptions / line parsing only fires on ~1-2 real candidates.
+    internal fun quickTextSimilarity(
+        other: PrintedText,
+        extraOtherNames: Collection<String> = emptyList(),
+        extraOtherRoles: Collection<String> = emptyList()
+    ): Float? {
         if (content.length < 6 || other.content.length < 6) return null
+        val minInfo = min(infoWeight, other.infoWeight)
+        if (minInfo < 12) return null
+        val sim = ngramSimilarity(grams, other.grams, content.length, other.content.length)
+        if (sim < 0.58f) return null
+        val distSim = ngramSimilarity(distinctiveGrams, other.distinctiveGrams, distinctive.length, other.distinctive.length)
         fun disagree(a: Set<String>, b: Set<String>) =
             a.any { it !in b } && b.any { it !in a }
         if (disagree(emails, other.emails) || disagree(phones, other.phones)) return null
         val sharedEmail = emails.any { it in other.emails }
         val sharedPhone = phones.any { it in other.phones }
-        if (namesContradict(other, sharedEmail)) return null
-        val minInfo = min(infoWeight, other.infoWeight)
-        if (minInfo < 12) return null
-        val sim = ngramSimilarity(grams, other.grams, content.length, other.content.length)
-        val distSim = ngramSimilarity(distinctiveGrams, other.distinctiveGrams, distinctive.length, other.distinctive.length)
-        if ((sharedEmail || sharedPhone) && sim >= 0.52f) {
-            return max(sim, distSim) + 0.15f
+        val candidateScore = when {
+            (sharedEmail || sharedPhone) && sim >= 0.58f -> max(sim, distSim) + 0.15f
+            distSim >= 0.72f && sim >= 0.66f -> distSim
+            else -> return null
         }
-        return if (minInfo >= 12 && distSim >= 0.62f && sim >= 0.56f) distSim else null
+        if (namesContradict(other, sharedEmail, extraOtherNames)) return null
+        if (rolesContradict(other, sharedEmail, extraOtherRoles)) return null
+        if (!sharedEmail && hasMutuallyExclusiveLines(other)) return null
+        return candidateScore
     }
 
     // Return no score for a contradiction. Very little text requires stronger visual evidence.
@@ -186,19 +272,25 @@ internal class PrintedText(raw: String) {
         visual: Float,
         colorDistance: Int = 0,
         strictVisual: Boolean = true,
-        aspectCompatible: Boolean = true
+        aspectCompatible: Boolean = true,
+        extraOtherNames: Collection<String> = emptyList(),
+        extraOtherRoles: Collection<String> = emptyList()
     ): Float? {
         fun disagree(a: Set<String>, b: Set<String>) =
             a.any { it !in b } && b.any { it !in a }
         if (disagree(emails, other.emails) || disagree(phones, other.phones)) return null
         val sharedEmail = emails.any { it in other.emails }
         val sharedPhone = phones.any { it in other.phones }
-        if (namesContradict(other, sharedEmail)) return null
+        if (namesContradict(other, sharedEmail, extraOtherNames)) return null
+        if (rolesContradict(other, sharedEmail, extraOtherRoles)) return null
 
         if (content.length < 6 || other.content.length < 6) {
             if (content.length >= 3 && other.content.length >= 3 &&
                 content !in other.content && other.content !in content) return null
-            return visual.takeIf { strictVisual && it >= .84f }
+            // Never let blank/timed-out live OCR match a text-heavy stored card (e.g. corporate business card)
+            // purely on visual layout/logo similarity.
+            if (max(infoWeight, other.infoWeight) >= 12) return null
+            return visual.takeIf { strictVisual && it >= .86f }
         }
 
         // Boilerplate-only text (e.g. blank "POST CARD / STAMP / 明信片" backs) provides zero
@@ -207,27 +299,34 @@ internal class PrintedText(raw: String) {
             return visual.takeIf { strictVisual && it >= .88f }
         }
 
+        // Two colleagues at the same company share logo/company/address/switchboard yet have mutually exclusive
+        // personal lines (name, job title, mobile, email); reject unless a personal email confirms identity.
+        if (!sharedEmail && hasMutuallyExclusiveLines(other)) return null
+
         val similarity = ngramSimilarity(grams, other.grams, content.length, other.content.length)
         val distSim = ngramSimilarity(distinctiveGrams, other.distinctiveGrams, distinctive.length, other.distinctive.length)
         val minInfo = min(infoWeight, other.infoWeight)
 
-        // Regime 1: Strong visual agreement corroborated by text.
-        if (strictVisual && visual >= .68f && similarity >= .56f) {
+        // Regime 1: Strong visual agreement corroborated by high text similarity.
+        if (strictVisual && visual >= .76f && similarity >= .68f && distSim >= .65f) {
             return .72f * visual + .28f * similarity
+        }
+        if (strictVisual && visual >= .72f && (sharedEmail || sharedPhone) && similarity >= .58f) {
+            return .70f * visual + .30f * similarity
         }
         // Regime 2: Moderate visual agreement (e.g., slight shift/filter difference on card back)
         // backed by strong distinctive text.
-        if (visual >= .48f && similarity >= .68f && distSim >= .66f && minInfo >= 12 &&
-            colorDistance <= 38 && aspectCompatible
+        if (visual >= .52f && similarity >= .74f && distSim >= .72f && minInfo >= 12 &&
+            colorDistance <= 36 && aspectCompatible
         ) {
             return .40f * visual + .60f * distSim
         }
         // Regime 3: Text-primary match for pale/thin-text/filtered card backs where 48x48 pattern is sparse.
         if (!aspectCompatible) return null
-        if ((sharedEmail || sharedPhone) && similarity >= .58f && minInfo >= 12 && colorDistance <= 65) {
+        if ((sharedEmail || sharedPhone) && similarity >= .62f && minInfo >= 12 && colorDistance <= 65) {
             return (.72f + .20f * similarity + .08f * visual).coerceAtMost(.97f)
         }
-        if (minInfo >= 16 && distSim >= .74f && similarity >= .68f && colorDistance <= 46) {
+        if (minInfo >= 16 && distSim >= .80f && similarity >= .74f && colorDistance <= 42) {
             return (.64f + .28f * distSim + .08f * visual).coerceAtMost(.96f)
         }
         return null
@@ -247,12 +346,28 @@ internal fun selectBestLibraryMatch(
     for (candidate in candidates) {
         val stored = textCache?.invoke(candidate.side)
             ?: PrintedText(candidate.side.raw.ifBlank { candidate.side.text })
+        // On double-sided corporate business cards, a logo-only / branding-only front (no person name, email,
+        // or phone on the front) is shared by every colleague at the company — don't pop up false duplicates on it.
+        if (candidate.card.cardType == CardType.BUSINESS &&
+            !candidate.isBack &&
+            candidate.card.back != null &&
+            stored.emails.isEmpty() &&
+            stored.phones.isEmpty() &&
+            stored.detectedNames.isEmpty()
+        ) {
+            continue
+        }
+        // Pass saved card names/roles only when evaluating a side that actually carries text so
+        // pure-artwork postcard fronts never reject a match due to back-side contact metadata.
+        val useCardIdentity = stored.infoWeight >= 10
         val score = live.score(
             other = stored,
             visual = candidate.visual,
             colorDistance = candidate.colorDistance,
             strictVisual = candidate.strictVisual,
-            aspectCompatible = candidate.aspectCompatible
+            aspectCompatible = candidate.aspectCompatible,
+            extraOtherNames = if (useCardIdentity) candidate.card.allNames else emptyList(),
+            extraOtherRoles = if (useCardIdentity) candidate.card.allRoles else emptyList()
         ) ?: continue
         val prior = bestByCard[candidate.card.id]
         if (prior == null || score > prior.second) {
@@ -305,6 +420,8 @@ internal fun findBestTrayMatch(
 }
 
 internal class LibraryMatcher(private val shelf: Shelf) {
+    @OptIn(ExperimentalCoroutinesApi::class)
+    private val warmDispatcher = Dispatchers.IO.limitedParallelism(1)
     // Cache both front and back patterns, fallback signatures, and parsed PrintedText objects.
     // Replacing or rotating a side assigns a fresh UUID filename, invalidating stale entries.
     private val patterns = LinkedHashMap<String, CardPattern>(512, .75f, true)
@@ -361,18 +478,17 @@ internal class LibraryMatcher(private val shelf: Shelf) {
         return parsed
     }
 
-    // Pre-warm front & back patterns and parsed text cache in background when Scanner opens
-    // so interactive taps hit RAM in ~3-8ms with zero disk JPEG decoding.
-    suspend fun warmUp(cards: List<Card>, limit: Int = 200) = withContext(Dispatchers.IO) {
+    // Pre-warm front & back patterns and parsed text cache gently on a single low-contention
+    // background thread so live camera preview and DocAligner stay 100% smooth on large libraries.
+    suspend fun warmUp(cards: List<Card>, limit: Int = 80) = withContext(warmDispatcher) {
         if (!Vision.loaded || cards.isEmpty()) return@withContext
-        var count = 0
         for (card in cards.take(limit)) {
             if (card.front.raw.isNotBlank() || card.front.text.isNotBlank()) {
                 printedText(card.front)
             }
             if (cachedPattern(card.front) == null) {
                 pattern(card.front)
-                if (++count % 4 == 0) yield()
+                delay(18)
             }
             val back = card.back
             if (back != null) {
@@ -381,9 +497,10 @@ internal class LibraryMatcher(private val shelf: Shelf) {
                 }
                 if (cachedPattern(back) == null) {
                     pattern(back)
-                    if (++count % 4 == 0) yield()
+                    delay(18)
                 }
             }
+            yield()
         }
     }
 
@@ -422,13 +539,25 @@ internal class LibraryMatcher(private val shelf: Shelf) {
                         for (card in cards) {
                             val frontSide = card.front
                             if (frontSide.raw.isNotBlank() || frontSide.text.isNotBlank()) {
-                                live.quickTextSimilarity(printedText(frontSide))?.let { sim ->
+                                val parsedFront = printedText(frontSide)
+                                val useId = parsedFront.infoWeight >= 10
+                                live.quickTextSimilarity(
+                                    parsedFront,
+                                    extraOtherNames = if (useId) card.allNames else emptyList(),
+                                    extraOtherRoles = if (useId) card.allRoles else emptyList()
+                                )?.let { sim ->
                                     list += Triple(card, false, sim)
                                 }
                             }
                             val backSide = card.back
                             if (backSide != null && (backSide.raw.isNotBlank() || backSide.text.isNotBlank())) {
-                                live.quickTextSimilarity(printedText(backSide))?.let { sim ->
+                                val parsedBack = printedText(backSide)
+                                val useId = parsedBack.infoWeight >= 10
+                                live.quickTextSimilarity(
+                                    parsedBack,
+                                    extraOtherNames = if (useId) card.allNames else emptyList(),
+                                    extraOtherRoles = if (useId) card.allRoles else emptyList()
+                                )?.let { sim ->
                                     list += Triple(card, true, sim)
                                 }
                             }

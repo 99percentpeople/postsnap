@@ -67,10 +67,12 @@ import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleEventObserver
 import androidx.lifecycle.Observer
 import androidx.lifecycle.compose.LocalLifecycleOwner
+import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.asExecutor
 import kotlinx.coroutines.suspendCancellableCoroutine
 import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeoutOrNull
 import kotlin.coroutines.resume
 import java.util.concurrent.Executors
 import java.util.concurrent.TimeUnit
@@ -136,17 +138,26 @@ class CameraControls(val camera: Camera, private val preview: PreviewView, val b
         val effectiveZoom = if (cropScale > 1.02 && cropScale >= zoomFactor * 0.96) cropScale else zoomFactor
 
         val dimensions = sensor
-        val focal = currentFocal ?: defaultFocal
+        // On logical multi-camera devices (e.g. Auto-Macro / ultrawide / telephoto switching),
+        // CaptureResult.LENS_FOCAL_LENGTH reports the active physical sub-camera's focal length
+        // while SENSOR_INFO_PHYSICAL_SIZE stays on the logical 1x main camera and CONTROL_ZOOM_RATIO
+        // already expresses the true effective FOV relative to 1x. Only apply small focus-breathing
+        // deltas from currentFocal within +-15% of defaultFocal; never divide a sub-camera's focal
+        // length by the main camera's sensor width!
+        val focal = when {
+            defaultFocal != null && currentFocal != null && (currentFocal / defaultFocal) in 0.85f..1.15f -> currentFocal
+            defaultFocal != null -> defaultFocal
+            else -> currentFocal
+        }
         val physicalRatio = if (dimensions != null && focal != null && dimensions.width > 0f && dimensions.height > 0f) {
             (focal.toDouble() / maxOf(dimensions.width, dimensions.height).toDouble()) * effectiveZoom
         } else null
 
-        // Prefer factory-calibrated LENS_INTRINSIC_CALIBRATION scaled to active zoom / crop region,
-        // but cross-validate against physical focal/sensor ratio so Quad-Bayer binning or logical
-        // multi-camera metadata mismatches (often off by 2x) can never poison aspect rectification.
-        val rawCalibrated = intrinsics?.takeIf { it.size >= 2 && it[0] > 0f && it[1] > 0f }?.let { cal ->
+        // Prefer factory-calibrated horizontal fx (cal[0]) scaled to active zoom / crop region;
+        // some HALs scale vertical fy for 16:9 streams so never average cal[0] and cal[1].
+        val rawCalibrated = intrinsics?.takeIf { it.size >= 2 && it[0] > 0f }?.let { cal ->
             val refW = (preCorrectionArray?.width() ?: activeW)?.takeIf { it > 0 } ?: return@let null
-            val fx = (cal[0] + cal[1]) * 0.5
+            val fx = cal[0].toDouble()
             ((fx / refW.toDouble()) * effectiveZoom).takeIf { it in 0.28..6.5 }
         }
         val calibratedRatio = if (rawCalibrated != null && physicalRatio != null && physicalRatio > 0.1) {
@@ -164,14 +175,13 @@ class CameraControls(val camera: Camera, private val preview: PreviewView, val b
             else -> null
         }
     }
-    private val lockSupported = camera2.getCameraCharacteristic(CameraCharacteristics.CONTROL_AWB_LOCK_AVAILABLE) == true
-    private var lockRequested = false
-    private var currentFlashMode = FlashMode.OFF
-    private var converged = false
-    private var lastChange = SystemClock.elapsedRealtime()
-    private var lastCard = 0L
-    private var baseline = 0
-    private var lightChanged = 0
+    @Volatile private var currentFlashMode = FlashMode.OFF
+    @Volatile private var strobeCapturing = false
+    @Volatile private var strobeStartMs = 0L
+    @Volatile private var precaptureStarted = false
+    @Volatile private var aeEnteredPrecapture = false
+    @Volatile private var precaptureStartSignal: CompletableDeferred<Unit>? = null
+    @Volatile private var precaptureDoneSignal: CompletableDeferred<Unit>? = null
     var nearLimit by mutableStateOf(false)
         private set
     var zoomRatio by mutableFloatStateOf(1f)
@@ -212,65 +222,132 @@ class CameraControls(val camera: Camera, private val preview: PreviewView, val b
 
     fun close() {
         camera.cameraInfo.zoomState.removeObserver(zoomObserver)
+        abortStrobeCapture()
     }
 
-    fun updateWhiteBalance(state: Int?) {
-        converged = state == CaptureResult.CONTROL_AWB_STATE_CONVERGED
-    }
+    // Keep hardware auto white balance continuously unlocked (CONTROL_AWB_MODE_AUTO) so color
+    // temperature tracks cleanly across cards/lighting without progressive drift or 3A lock stalls.
+    fun updateWhiteBalance(state: Int?) = Unit
 
-    private fun holdColors(hold: Boolean) {
-        if (!lockSupported || lockRequested == hold) return
-        lockRequested = hold
-        lastChange = SystemClock.elapsedRealtime()
-        lightChanged = 0
-        if (hold) {
-            val options = CaptureRequestOptions.Builder()
-                .setCaptureRequestOption(CaptureRequest.CONTROL_AWB_LOCK, true).build()
-            Camera2CameraControl.from(camera.cameraControl).addCaptureRequestOptions(options)
-        } else {
-            // Clear custom AWB lock so HAL returns to AWB_STATE_CONVERGED (required by CameraX flash 3A check).
-            Camera2CameraControl.from(camera.cameraControl).clearCaptureRequestOptions()
+    fun resetColors() {
+        if (!strobeCapturing) {
+            runCatching { Camera2CameraControl.from(camera.cameraControl).clearCaptureRequestOptions() }
         }
     }
 
-    fun resetColors() {
-        holdColors(false)
-        lastChange = SystemClock.elapsedRealtime()
-        converged = false
-        lastCard = 0L
+    private fun clearStrobeOptions() {
+        runCatching { Camera2CameraControl.from(camera.cameraControl).clearCaptureRequestOptions() }
+    }
+
+    private fun abortStrobeCapture() {
+        strobeCapturing = false
+        precaptureStarted = false
+        aeEnteredPrecapture = false
+        precaptureStartSignal?.complete(Unit)
+        precaptureDoneSignal?.complete(Unit)
+        precaptureStartSignal = null
+        precaptureDoneSignal = null
+        clearStrobeOptions()
+    }
+
+    fun onCaptureResult(request: CaptureRequest, result: TotalCaptureResult) {
+        if (!strobeCapturing) return
+        val trig = request.get(CaptureRequest.CONTROL_AE_PRECAPTURE_TRIGGER)
+        val ae = result.get(CaptureResult.CONTROL_AE_STATE)
+        if (!precaptureStarted && (
+                trig == CaptureRequest.CONTROL_AE_PRECAPTURE_TRIGGER_START ||
+                ae == CaptureResult.CONTROL_AE_STATE_PRECAPTURE
+            )
+        ) {
+            precaptureStarted = true
+            precaptureStartSignal?.complete(Unit)
+        }
+        if (precaptureStarted) {
+            if (ae == CaptureResult.CONTROL_AE_STATE_PRECAPTURE || ae == CaptureResult.CONTROL_AE_STATE_SEARCHING) {
+                aeEnteredPrecapture = true
+            } else if (ae == CaptureResult.CONTROL_AE_STATE_CONVERGED ||
+                ae == CaptureResult.CONTROL_AE_STATE_FLASH_REQUIRED ||
+                ae == CaptureResult.CONTROL_AE_STATE_LOCKED
+            ) {
+                if (aeEnteredPrecapture || SystemClock.elapsedRealtime() - strobeStartMs >= 200L) {
+                    precaptureDoneSignal?.complete(Unit)
+                }
+            }
+        }
     }
 
     fun setFlashMode(mode: FlashMode): ListenableFuture<Void> {
         currentFlashMode = mode
-        resetColors()
-        // Use true hardware strobe flash (FLASH_MODE_ON) when ON; AWB lock is disabled in ON mode
-        // so CameraX ConvergenceUtils.is3AConverged (which excludes AwbState.LOCKED) never stalls for 5s.
-        capture?.flashMode = if (mode == FlashMode.ON) {
-            ImageCapture.FLASH_MODE_ON
-        } else {
-            ImageCapture.FLASH_MODE_OFF
-        }
+        if (mode != FlashMode.ON && strobeCapturing) abortStrobeCapture()
+        // Always keep ImageCapture in FLASH_MODE_OFF so CameraX never enters its un-cancellable
+        // 5-second AePreCaptureTask / ConvergenceUtils deadlock. When FlashMode.ON is active,
+        // captureStrobe() drives bounded hardware AE precapture + CONTROL_AE_MODE_ON_ALWAYS_FLASH.
+        capture?.flashMode = ImageCapture.FLASH_MODE_OFF
         return camera.cameraControl.enableTorch(mode == FlashMode.TORCH)
     }
 
-    fun prepareFlashCapture() {
-        if (lockRequested) resetColors()
-    }
+    fun prepareFlashCapture() = Unit
 
-    // Never lock white balance while the camera is finding a neutral point or when strobe flash is armed.
-    // Short tracking gaps and changes in card ordering must not toggle the lock.
-    fun meter(frame: Frame) {
-        if (!lockSupported || currentFlashMode == FlashMode.ON) return
-        val stable = frame.targets.any { it.hits >= 4 }
-        if (stable) lastCard = frame.time
-        if (lockRequested) {
-            if (kotlin.math.abs(frame.paperLevel-baseline) > 50) lightChanged++ else lightChanged = 0
-            if (frame.time-lastCard > 1800L || lightChanged >= 8) resetColors()
-        } else if (stable && converged && frame.time-lastChange >= 1200L) {
-            baseline = frame.paperLevel
-            holdColors(true)
+    /**
+     * Deterministic hardware strobe capture ("爆闪") with bounded AE precapture metering (<=800ms)
+     * and immediate cancellation if the user switches flash off, eliminating CameraX's 5-second
+     * ConvergenceUtils hang and delayed surprise flashes.
+     */
+    suspend fun <T> captureStrobe(read: (ImageProxy) -> T): T? {
+        val activeCapture = capture ?: return null
+        if (currentFlashMode != FlashMode.ON) return activeCapture.readOnce(read = read)
+        val cam2 = Camera2CameraControl.from(camera.cameraControl)
+        val t0 = SystemClock.elapsedRealtime()
+        val startDeferred = CompletableDeferred<Unit>()
+        val doneDeferred = CompletableDeferred<Unit>()
+        strobeStartMs = t0
+        precaptureStarted = false
+        aeEnteredPrecapture = false
+        precaptureStartSignal = startDeferred
+        precaptureDoneSignal = doneDeferred
+        strobeCapturing = true
+        try {
+            // 1. Trigger a single hardware AE precapture pulse under ON_ALWAYS_FLASH.
+            val startOpts = CaptureRequestOptions.Builder()
+                .setCaptureRequestOption(CaptureRequest.CONTROL_AE_MODE, CaptureRequest.CONTROL_AE_MODE_ON_ALWAYS_FLASH)
+                .setCaptureRequestOption(CaptureRequest.CONTROL_AE_PRECAPTURE_TRIGGER, CaptureRequest.CONTROL_AE_PRECAPTURE_TRIGGER_START)
+                .build()
+            cam2.setCaptureRequestOptions(startOpts)
+            withTimeoutOrNull(180L) { startDeferred.await() }
+            if (currentFlashMode != FlashMode.ON) return null
+            // Even if the camera HAL cleared PRECAPTURE_TRIGGER from echoed requests, unblock AE convergence tracking.
+            precaptureStarted = true
+
+            // 2. Immediately clear PRECAPTURE_TRIGGER back to IDLE while holding ON_ALWAYS_FLASH,
+            // then wait briefly (<=620ms) for pre-flash AE metering to settle.
+            val holdOpts = CaptureRequestOptions.Builder()
+                .setCaptureRequestOption(CaptureRequest.CONTROL_AE_MODE, CaptureRequest.CONTROL_AE_MODE_ON_ALWAYS_FLASH)
+                .setCaptureRequestOption(CaptureRequest.CONTROL_AE_PRECAPTURE_TRIGGER, CaptureRequest.CONTROL_AE_PRECAPTURE_TRIGGER_IDLE)
+                .build()
+            cam2.setCaptureRequestOptions(holdOpts)
+            withTimeoutOrNull(620L) { doneDeferred.await() }
+            if (currentFlashMode != FlashMode.ON) return null
+
+            val tPre = SystemClock.elapsedRealtime() - t0
+            // 3. Fire STILL_CAPTURE immediately (ImageCapture is FLASH_MODE_OFF -> 0ms CameraX 3A wait),
+            // carrying ALWAYS_OVERRIDE CONTROL_AE_MODE_ON_ALWAYS_FLASH for true hardware strobe.
+            val result = activeCapture.readOnce(onCaptured = { clearStrobeOptions() }, read = read)
+            android.util.Log.i(
+                "PostSnapCamera",
+                "Strobe capture precap=${tPre}ms total=${SystemClock.elapsedRealtime() - t0}ms"
+            )
+            return result
+        } finally {
+            strobeCapturing = false
+            precaptureStarted = false
+            aeEnteredPrecapture = false
+            precaptureStartSignal = null
+            precaptureDoneSignal = null
+            clearStrobeOptions()
         }
     }
+
+    fun meter(frame: Frame) = Unit
 
     fun updateDistance(distance: Float) {
         val minimum = camera2.getCameraCharacteristic(CameraCharacteristics.LENS_INFO_MINIMUM_FOCUS_DISTANCE) ?: return
@@ -452,6 +529,7 @@ fun CameraStream(
             private var last = 0L
             override fun onCaptureCompleted(session: CameraCaptureSession, request: CaptureRequest, result: TotalCaptureResult) {
                 captureObserver?.onCaptureCompleted(session,request,result)
+                current?.onCaptureResult(request, result)
                 val now = SystemClock.elapsedRealtime()
                 if (now - last < 350) return
                 last = now

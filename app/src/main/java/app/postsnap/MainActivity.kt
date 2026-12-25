@@ -17,6 +17,8 @@ import androidx.compose.animation.SharedTransitionLayout
 import androidx.compose.animation.animateColorAsState
 import androidx.compose.animation.core.Animatable
 import androidx.compose.animation.core.FastOutSlowInEasing
+import androidx.compose.animation.core.Spring
+import androidx.compose.animation.core.VisibilityThreshold
 import androidx.compose.animation.core.animate
 import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.animation.core.spring
@@ -66,6 +68,7 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.clipToBounds
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.ImageBitmap
 import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.hapticfeedback.HapticFeedbackType
@@ -89,6 +92,8 @@ import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.Constraints
+import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.unit.Velocity
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
@@ -101,6 +106,8 @@ import kotlinx.coroutines.*
 import java.io.File
 import java.text.DateFormat
 import java.util.Date
+import java.util.Locale
+import java.util.TimeZone
 import kotlin.math.abs
 import kotlin.math.roundToInt
 
@@ -156,10 +163,63 @@ data class RotationSpin(
     val uptimeMs: Long = SystemClock.uptimeMillis()
 )
 
+@OptIn(ExperimentalCoroutinesApi::class)
+private val thumbnailDecodeDispatcher = Dispatchers.IO.limitedParallelism(4)
+
+private val tileShape10 = RoundedCornerShape(10.dp)
+private val tileShape14 = RoundedCornerShape(14.dp)
+private val tileShape18 = RoundedCornerShape(18.dp)
+private val gridFadeSpec = spring<Float>(stiffness = Spring.StiffnessMediumLow)
+private val gridPlacementSpec = spring(
+    stiffness = Spring.StiffnessMediumLow,
+    visibilityThreshold = IntOffset.VisibilityThreshold
+)
+
+private object TileDateCache {
+    private var locale: Locale = Locale.getDefault()
+    private var tzId: String = TimeZone.getDefault().id
+    private var fmt: DateFormat = DateFormat.getDateInstance()
+    private val cache = HashMap<Long, String>(128)
+
+    @Synchronized
+    fun format(millis: Long): String {
+        val curLocale = Locale.getDefault()
+        val curTz = TimeZone.getDefault().id
+        if (curLocale != locale || curTz != tzId) {
+            locale = curLocale
+            tzId = curTz
+            fmt = DateFormat.getDateInstance()
+            cache.clear()
+        }
+        // 15-minute buckets are exact across all world timezones (including +5:30 / +5:45 offsets).
+        val bucket = millis / 900_000L
+        cache[bucket]?.let { return it }
+        if (cache.size > 512) cache.clear()
+        return fmt.format(Date(millis)).also { cache[bucket] = it }
+    }
+}
+
+class ThumbnailCache(maxBytes: Int) {
+    private data class Entry(val bitmap: Bitmap, val image: ImageBitmap)
+    private val lru = object : LruCache<File, Entry>(maxBytes) {
+        override fun sizeOf(key: File, value: Entry) = value.bitmap.byteCount
+    }
+    fun get(file: File): ImageBitmap? = lru.get(file)?.image
+    fun put(file: File, bitmap: Bitmap): ImageBitmap {
+        val image = bitmap.asImageBitmap()
+        lru.put(file, Entry(bitmap, image))
+        return image
+    }
+    fun remove(file: File) {
+        lru.remove(file)
+    }
+}
+
 class Album(application: Application, val shelf: Shelf) : AndroidViewModel(application) {
     constructor(application: Application) : this(application, (application as PostSnapApp).shelf)
     private val app = application as PostSnapApp
     val reader = app.reader
+    internal val matcher = LibraryMatcher(shelf)
     var scanning by mutableStateOf(false)
     var selected by mutableStateOf<Long?>(null)
     var showSettings by mutableStateOf(false)
@@ -189,9 +249,11 @@ class Album(application: Application, val shelf: Shelf) : AndroidViewModel(appli
     var fromDetail by mutableStateOf(false)
     var showBack by mutableStateOf(false)
     var added by mutableStateOf(emptySet<Long>())
-    val thumbnails = object : LruCache<File,Bitmap>(12 * 1024 * 1024) {
-        override fun sizeOf(key: File, value: Bitmap) = value.byteCount
-    }
+    val thumbnails = ThumbnailCache(
+        (Runtime.getRuntime().maxMemory() / 6L)
+            .coerceIn(32L * 1024 * 1024, 96L * 1024 * 1024)
+            .toInt()
+    )
     val preferences = app.getSharedPreferences("layout", 0)
     var columns by mutableIntStateOf(
         preferences.getInt("columns", if (preferences.getBoolean("list", false)) 1 else 2).coerceIn(1, 4)
@@ -236,7 +298,11 @@ class Album(application: Application, val shelf: Shelf) : AndroidViewModel(appli
         selected = id
         showBack = back
         if (shelf.cards.value.any { it.id == id && it.isNew }) {
-            viewModelScope.launch { runCatching { shelf.clearNewMark(id) } }
+            viewModelScope.launch {
+                // Defer clearing the "new" badge until after the Card -> Detail hero animation settles.
+                delay(380)
+                runCatching { shelf.clearNewMark(id) }
+            }
         }
     }
     fun delete(card: Card, removed: () -> Unit = {}) {
@@ -571,28 +637,33 @@ internal fun PostSnap(album: Album = viewModel()) {
     }
 }
 
-private fun decodeSampledBitmap(path: String, maxSide: Int): Bitmap? {
-    if (maxSide <= 0) return BitmapFactory.decodeFile(path)
+private fun decodeSampledBitmap(path: String, maxSide: Int, preferRgb565: Boolean = false): Bitmap? {
+    val opts = BitmapFactory.Options().apply {
+        if (preferRgb565) inPreferredConfig = Bitmap.Config.RGB_565
+    }
+    if (maxSide <= 0) return BitmapFactory.decodeFile(path, opts)
     val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
     BitmapFactory.decodeFile(path, bounds)
     val longest = maxOf(bounds.outWidth, bounds.outHeight)
     var sample = 1
     while (longest / (sample * 2) >= maxSide) sample *= 2
-    return BitmapFactory.decodeFile(path, BitmapFactory.Options().apply { inSampleSize = sample })
+    opts.inSampleSize = sample
+    return BitmapFactory.decodeFile(path, opts)
 }
 
 @Composable
 internal fun rememberPhoto(
     file: File,
-    cache: LruCache<File,Bitmap>? = null,
+    cache: ThumbnailCache? = null,
     maxSide: Int = 0
-): androidx.compose.ui.graphics.ImageBitmap? = key(file, maxSide) {
-    val cached = remember { cache?.get(file)?.asImageBitmap() }
+): ImageBitmap? = key(file, maxSide) {
+    val cached = remember(file, cache) { cache?.get(file) }
     val bitmap by produceState(cached, file, maxSide) {
-        if (cached == null) value = withContext(Dispatchers.IO) {
-            val loaded = decodeSampledBitmap(file.path, maxSide)
-            if (loaded != null && maxSide == 0) cache?.put(file, loaded)
-            loaded?.asImageBitmap()
+        if (cached == null) value = withContext(if (cache != null) thumbnailDecodeDispatcher else Dispatchers.IO) {
+            cache?.get(file)?.let { return@withContext it }
+            val loaded = decodeSampledBitmap(file.path, maxSide, preferRgb565 = cache != null && maxSide == 0)
+            if (loaded != null && maxSide == 0 && cache != null) cache.put(file, loaded)
+            else loaded?.asImageBitmap()
         }
     }
     bitmap
@@ -602,11 +673,11 @@ internal fun rememberPhoto(
 internal fun rememberRetainedPhoto(
     key: Any,
     file: File,
-    cache: LruCache<File, Bitmap>? = null,
+    cache: ThumbnailCache? = null,
     maxSide: Int = 0
-): Pair<File, androidx.compose.ui.graphics.ImageBitmap>? {
+): Pair<File, ImageBitmap>? {
     val loaded = rememberPhoto(file, cache, maxSide)
-    var retained by remember(key) { mutableStateOf<Pair<File, androidx.compose.ui.graphics.ImageBitmap>?>(null) }
+    var retained by remember(key) { mutableStateOf<Pair<File, ImageBitmap>?>(null) }
     val current = if (loaded != null) file to loaded else retained
     SideEffect {
         if (loaded != null && retained?.first != file) retained = file to loaded
@@ -653,7 +724,7 @@ fun Photo(
     file: File,
     description: String?,
     modifier: Modifier,
-    cache: LruCache<File,Bitmap>? = null,
+    cache: ThumbnailCache? = null,
     maxSide: Int = 0,
     contentScale: ContentScale = ContentScale.Fit
 ) {
@@ -667,6 +738,7 @@ fun Photo(
 internal fun Library(album: Album, cards: List<Card>) {
     val haptic = LocalHapticFeedback.current
     var query by rememberSaveable { mutableStateOf("") }
+    var selectedTypeKey by rememberSaveable { mutableStateOf("") }
     var filters by rememberSaveable { mutableStateOf(listOf<String>()) }
     var encodedCardFilters by rememberSaveable { mutableStateOf(listOf<String>()) }
     var showFilterSheet by remember { mutableStateOf(false) }
@@ -707,14 +779,27 @@ internal fun Library(album: Album, cards: List<Card>) {
         else addCardFilter(filter)
     }
 
+    val selectedType = remember(selectedTypeKey) {
+        selectedTypeKey.takeIf(String::isNotBlank)?.let(CardType::fromKey)
+    }
+    val presentTypes = remember(cards) {
+        CardType.entries.filter { t -> cards.any { it.cardType == t } }
+    }
+    LaunchedEffect(presentTypes) {
+        if (selectedType != null && selectedType !in presentTypes) selectedTypeKey = ""
+    }
     val tags = remember(cards) { cards.flatMap { it.tags }.distinct().sortedBy(::tagKey) }
     LaunchedEffect(tags) { filters = filters.filter { it in tags } }
-    val results = remember(cards, filters, cardFilters, query) {
-        cards.filter { it.matches(query, filters, cardFilters) }
+    val results = remember(cards, selectedType, filters, cardFilters, query) {
+        if (selectedType == null && filters.isEmpty() && cardFilters.isEmpty() && query.isBlank()) cards
+        else cards.filter { it.matches(query, filters, cardFilters, selectedType) }
     }
     val selectedSet = remember(selectedIds) { selectedIds.toSet() }
-    val selectedCards = remember(cards, selectedSet) { cards.filter { it.id in selectedSet } }
-    val allResultsSelected = results.isNotEmpty() && results.all { it.id in selectedSet }
+    val selectedCards = remember(cards, selectedSet, selectionMode) {
+        if (!selectionMode || selectedSet.isEmpty()) emptyList()
+        else cards.filter { it.id in selectedSet }
+    }
+    val allResultsSelected = selectionMode && results.isNotEmpty() && results.all { it.id in selectedSet }
 
     LaunchedEffect(cards) {
         val valid = cards.mapTo(HashSet()) { it.id }
@@ -734,12 +819,12 @@ internal fun Library(album: Album, cards: List<Card>) {
     fun enterSelectionWith(cardId: Long) {
         haptic.performHapticFeedback(HapticFeedbackType.LongPress)
         selectionMode = true
-        if (cardId !in selectedSet) selectedIds = selectedIds + cardId
+        if (cardId !in selectedIds) selectedIds = selectedIds + cardId
     }
 
     fun toggleSelection(cardId: Long) {
         haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
-        selectedIds = if (cardId in selectedSet) selectedIds - cardId else selectedIds + cardId
+        selectedIds = if (cardId in selectedIds) selectedIds - cardId else selectedIds + cardId
     }
 
     BackHandler(enabled = selectionMode) { exitSelection() }
@@ -822,8 +907,10 @@ internal fun Library(album: Album, cards: List<Card>) {
         }
     }
 
-    LaunchedEffect(selectionMode, results.isEmpty(), grid.canScrollBackward) {
-        if (selectionMode || results.isEmpty() || !grid.canScrollBackward) {
+    val canScrollBackward by remember(grid) { derivedStateOf { grid.canScrollBackward } }
+
+    LaunchedEffect(selectionMode, results.isEmpty(), canScrollBackward) {
+        if (selectionMode || results.isEmpty() || !canScrollBackward) {
             animateHeaderTo(0f)
         }
     }
@@ -833,7 +920,7 @@ internal fun Library(album: Album, cards: List<Card>) {
     val latestColumns by rememberUpdatedState(columns)
     var pinchScale by remember { mutableFloatStateOf(1f) }
     var pinchingGrid by remember { mutableStateOf(false) }
-    val animatedGridScale by animateFloatAsState(
+    val animatedGridScaleState = animateFloatAsState(
         targetValue = if (pinchingGrid) (1f + (pinchScale - 1f) * 0.28f).coerceIn(0.90f, 1.10f) else 1f,
         animationSpec = spring(dampingRatio = 0.74f, stiffness = 460f),
         label = "galleryPinchScale"
@@ -857,12 +944,36 @@ internal fun Library(album: Album, cards: List<Card>) {
         else -> 16.dp
     }
     val headerTopPad = with(density) { headerHeightPx.toDp() }
-    val collapseFraction = if (titleHeightPx > 0) (-headerOffsetPx / titleHeightPx.toFloat()).coerceIn(0f, 1f) else 0f
-    val dividerAlpha by animateFloatAsState(
-        targetValue = if (grid.canScrollBackward) 0.45f else 0f,
+    val dividerAlphaState = animateFloatAsState(
+        targetValue = if (canScrollBackward) 0.45f else 0f,
         animationSpec = tween(160),
         label = "libraryHeaderDivider"
     )
+    val onTileToggleSelect = remember<(Long) -> Unit> { { id -> toggleSelection(id) } }
+    val onTileEnterSelect = remember<(Long) -> Unit> { { id -> enterSelectionWith(id) } }
+    val onTileEdit = remember<(Long) -> Unit> { { id -> editTargetCardId = id } }
+    val onTileExport = remember<(Card) -> Unit> { { card -> exportTargets = listOf(card) } }
+
+    // Only play staggered-grid item placement animations when the column count or result IDs actually
+    // change (pinch-zoom, filter, search, add/delete) — never during plain scrolling when
+    // LazyVerticalStaggeredGrid internally rebalances column gaps.
+    val listSignature = remember(results) { results.map { it.id } }
+    var allowGridPlacementAnim by remember { mutableStateOf(false) }
+    var gridAnimNonce by remember { mutableIntStateOf(0) }
+    var lastAnimColumns by remember { mutableIntStateOf(columns) }
+    var lastAnimSignature by remember { mutableStateOf(listSignature) }
+    if (columns != lastAnimColumns || listSignature != lastAnimSignature) {
+        lastAnimColumns = columns
+        lastAnimSignature = listSignature
+        allowGridPlacementAnim = true
+        gridAnimNonce++
+    }
+    LaunchedEffect(gridAnimNonce) {
+        if (gridAnimNonce > 0) {
+            delay(420)
+            allowGridPlacementAnim = false
+        }
+    }
 
     Box(Modifier.fillMaxSize().nestedScroll(headerScrollConnection)) {
         if (!ready) {
@@ -947,8 +1058,9 @@ internal fun Library(album: Album, cards: List<Card>) {
                     modifier = Modifier
                         .fillMaxSize()
                         .graphicsLayer {
-                            scaleX = animatedGridScale
-                            scaleY = animatedGridScale
+                            val s = animatedGridScaleState.value
+                            scaleX = s
+                            scaleY = s
                         },
                     contentPadding = PaddingValues(
                         top = headerTopPad + 4.dp,
@@ -966,12 +1078,16 @@ internal fun Library(album: Album, cards: List<Card>) {
                             query = query,
                             columns = columns,
                             selectionMode = selectionMode,
-                            selected = card.id in selectedSet,
-                            onToggleSelect = { toggleSelection(card.id) },
-                            onEnterSelect = { enterSelectionWith(card.id) },
-                            onEdit = { editTargetCardId = card.id },
-                            onExport = { exportTargets = listOf(card) },
-                            modifier = Modifier.animateItem()
+                            selected = selectionMode && card.id in selectedSet,
+                            onToggleSelect = onTileToggleSelect,
+                            onEnterSelect = onTileEnterSelect,
+                            onEdit = onTileEdit,
+                            onExport = onTileExport,
+                            modifier = Modifier.animateItem(
+                                fadeInSpec = if (allowGridPlacementAnim) gridFadeSpec else null,
+                                placementSpec = if (allowGridPlacementAnim) gridPlacementSpec else null,
+                                fadeOutSpec = gridFadeSpec
+                            )
                         )
                     }
                 }
@@ -1006,6 +1122,8 @@ internal fun Library(album: Album, cards: List<Card>) {
                         .fillMaxWidth()
                         .onSizeChanged { if (it.height > 0) titleHeightPx = it.height }
                         .graphicsLayer {
+                            val h = titleHeightPx
+                            val collapseFraction = if (h > 0) (-headerOffsetPx / h.toFloat()).coerceIn(0f, 1f) else 0f
                             alpha = (1f - collapseFraction * 1.25f).coerceIn(0f, 1f)
                         }
                 ) {
@@ -1054,7 +1172,11 @@ internal fun Library(album: Album, cards: List<Card>) {
                                     .padding(start = 18.dp, end = 6.dp, top = 8.dp, bottom = 4.dp),
                                 verticalAlignment = Alignment.CenterVertically
                             ) {
-                                Text("Postcards", style = MaterialTheme.typography.headlineMedium, fontWeight = FontWeight.Medium)
+                                Text(
+                                    selectedType?.pluralLabel ?: "Postcards",
+                                    style = MaterialTheme.typography.headlineMedium,
+                                    fontWeight = FontWeight.Medium
+                                )
                                 Spacer(Modifier.width(10.dp))
                                 Badge(containerColor = MaterialTheme.colorScheme.primaryContainer) {
                                     Text(results.size.toString(), Modifier.padding(horizontal = 4.dp, vertical = 2.dp))
@@ -1161,13 +1283,22 @@ internal fun Library(album: Album, cards: List<Card>) {
                         }
                     }
                 }
-                if (tags.isNotEmpty() || cardFilters.isNotEmpty()) {
+                if (presentTypes.size > 1 || selectedType != null || tags.isNotEmpty() || cardFilters.isNotEmpty()) {
                     LazyRow(contentPadding = PaddingValues(horizontal = 12.dp)) {
                         item(key = "__all__") {
-                            TagBadge("All", filters.isEmpty() && cardFilters.isEmpty()) {
+                            TagBadge("All", selectedType == null && filters.isEmpty() && cardFilters.isEmpty()) {
+                                selectedTypeKey = ""
                                 filters = emptyList()
                                 encodedCardFilters = emptyList()
                                 resetScroll()
+                            }
+                        }
+                        if (presentTypes.size > 1 || selectedType != null) {
+                            items(presentTypes, key = { "type:${it.key}" }) { type ->
+                                TagBadge(type.label, selectedType == type) {
+                                    selectedTypeKey = if (selectedType == type) "" else type.key
+                                    resetScroll()
+                                }
                             }
                         }
                         items(cardFilters, key = { "filter:${it.key}" }) { filter ->
@@ -1191,9 +1322,10 @@ internal fun Library(album: Album, cards: List<Card>) {
                 } else {
                     Spacer(Modifier.height(10.dp))
                 }
-                if (dividerAlpha > 0.01f) {
-                    HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = dividerAlpha))
-                }
+                HorizontalDivider(
+                    modifier = Modifier.graphicsLayer { alpha = dividerAlphaState.value },
+                    color = MaterialTheme.colorScheme.outlineVariant
+                )
             }
         }
 
@@ -1207,7 +1339,7 @@ internal fun Library(album: Album, cards: List<Card>) {
             ExtendedFloatingActionButton(
                 onClick = {
                     focus.clearFocus()
-                    query = ""; filters = emptyList(); encodedCardFilters = emptyList()
+                    query = ""; selectedTypeKey = ""; filters = emptyList(); encodedCardFilters = emptyList()
                     resetScroll()
                     album.scanning = true
                 },
@@ -1497,13 +1629,10 @@ private fun LibraryFilterSheet(
     onDismiss: () -> Unit
 ) {
     val haptic = LocalHapticFeedback.current
-    val optionsByField = remember(cards) {
-        FilterField.entries.associateWith { filterOptionsFor(cards, it) }
-    }
     var selectedField by remember { mutableStateOf(FilterField.COMPANY) }
     var draft by remember(selectedField) { mutableStateOf("") }
     val activeKeys = remember(activeFilters) { activeFilters.mapTo(HashSet()) { it.key } }
-    val allOptions = optionsByField[selectedField].orEmpty()
+    val allOptions = remember(cards, selectedField) { filterOptionsFor(cards, selectedField) }
     val filteredOptions = remember(allOptions, draft) {
         if (draft.isBlank()) allOptions
         else allOptions.filter { substringMatches(it.value, draft) }
@@ -1793,10 +1922,10 @@ private fun Tile(
     columns: Int,
     selectionMode: Boolean,
     selected: Boolean,
-    onToggleSelect: () -> Unit,
-    onEnterSelect: () -> Unit,
-    onEdit: () -> Unit,
-    onExport: () -> Unit,
+    onToggleSelect: (Long) -> Unit,
+    onEnterSelect: (Long) -> Unit,
+    onEdit: (Long) -> Unit,
+    onExport: (Card) -> Unit,
     modifier: Modifier = Modifier
 ) {
     val backHit = remember(query, card) {
@@ -1805,27 +1934,23 @@ private fun Tile(
         card.back != null && needle in normalize(card.back.text) &&
             needle !in normalize(card.front.text + card.label)
     }
-    val subtitle = remember(card.created) {
-        DateFormat.getDateInstance().format(Date(card.created))
-    }
-    val thumbnail = album.shelf.file(card.front, true)
+    val subtitle = remember(card.created) { TileDateCache.format(card.created) }
+    val thumbnail = remember(card.front.file) { album.shelf.file(card.front, true) }
     val thumbLoaded = rememberRetainedPhoto(card.id, thumbnail, album.thumbnails)
-    val thumbSpin = rememberRotationSpinAngle(
-        cardId = card.id,
-        isBack = false,
-        shownFileName = thumbLoaded?.first?.name?.removePrefix("small-"),
-        lastRotation = album.lastRotation,
-        inDetail = false
-    )
-    val aspect by animateFloatAsState(
+    val thumbSpin = if (album.lastRotation?.cardId == card.id) {
+        rememberRotationSpinAngle(
+            cardId = card.id,
+            isBack = false,
+            shownFileName = thumbLoaded?.first?.name?.removePrefix("small-"),
+            lastRotation = album.lastRotation,
+            inDetail = false
+        )
+    } else 0f
+    val aspectState = animateFloatAsState(
         targetValue = card.front.aspect.coerceAtLeast(0.1f),
         animationSpec = spring(dampingRatio = 0.82f, stiffness = 360f),
         label = "tileAspect"
     )
-    val context = LocalContext.current
-    val contactActions = remember(card.methods) {
-        card.methods.filter { it.type != ContactType.ADDRESS }
-    }
     var options by remember { mutableStateOf(false) }
 
     val cardCorner = when (columns) {
@@ -1833,14 +1958,18 @@ private fun Tile(
         3 -> 14.dp
         else -> 18.dp
     }
-    val photoCorner = cardCorner
+    val cardShape = when (columns) {
+        4 -> tileShape10
+        3 -> tileShape14
+        else -> tileShape18
+    }
     val maxTileHeight = when (columns) {
         1 -> 380.dp
         2 -> 320.dp
         3 -> 220.dp
         else -> 160.dp
     }
-    val tileScale by animateFloatAsState(
+    val tileScaleState = animateFloatAsState(
         targetValue = if (selectionMode && selected) 0.96f else 1f,
         animationSpec = spring(dampingRatio = 0.72f, stiffness = 480f),
         label = "tileSelectScale"
@@ -1852,48 +1981,65 @@ private fun Tile(
     Surface(
         modifier = modifier
             .graphicsLayer {
-                scaleX = tileScale
-                scaleY = tileScale
+                val s = tileScaleState.value
+                scaleX = s
+                scaleY = s
             }
-            .clip(RoundedCornerShape(cardCorner))
+            .clip(cardShape)
             .combinedClickable(
                 onClick = {
-                    if (selectionMode) onToggleSelect()
+                    if (selectionMode) onToggleSelect(card.id)
                     else album.open(card.id, backHit)
                 },
                 onLongClickLabel = if (selectionMode) "Toggle selection" else "Select postcards",
                 onLongClick = {
-                    if (selectionMode) onToggleSelect()
-                    else onEnterSelect()
+                    if (selectionMode) onToggleSelect(card.id)
+                    else onEnterSelect(card.id)
                 }
             ),
-        shape = RoundedCornerShape(cardCorner),
+        shape = cardShape,
         color = MaterialTheme.colorScheme.surfaceContainer,
         border = selectedBorder
     ) {
         Box(Modifier.fillMaxWidth()) {
             Column(Modifier.fillMaxWidth().heightIn(max = maxTileHeight)) {
-                // Measure the caption first. A short photo uses only the space it needs.
-                BoxWithConstraints(Modifier.fillMaxWidth().weight(1f, fill = false)) {
-                    val frame = Modifier
-                        .sharedCardHero(card.id, cornerRadius = photoCorner)
+                // Measure the caption first; single-pass layout reads aspectState without subcomposition.
+                Box(
+                    Modifier
                         .fillMaxWidth()
-                        .height(minOf(maxWidth / aspect, maxHeight))
-                        .clip(RoundedCornerShape(photoCorner))
+                        .weight(1f, fill = false)
+                        .layout { measurable, constraints ->
+                            val w = constraints.maxWidth
+                            val aspect = aspectState.value
+                            val targetH = if (w > 0 && w != Constraints.Infinity) {
+                                (w / aspect).roundToInt().coerceIn(1, constraints.maxHeight)
+                            } else {
+                                constraints.maxHeight
+                            }
+                            val placeable = measurable.measure(Constraints.fixed(w, targetH))
+                            layout(placeable.width, placeable.height) {
+                                placeable.place(0, 0)
+                            }
+                        }
+                ) {
+                    val frame = Modifier
+                        .sharedCardHero(card.id, cornerRadius = cardCorner)
+                        .fillMaxSize()
+                        .clip(cardShape)
                     val img = thumbLoaded?.second
                     if (img != null) {
                         Image(
                             img,
                             card.label,
-                            frame.graphicsLayer {
-                                if (thumbSpin != 0f) {
+                            if (thumbSpin != 0f) {
+                                frame.graphicsLayer {
                                     rotationZ = thumbSpin
                                     val frac = (abs(thumbSpin) % 90f) / 90f
                                     val s = 1f - 0.08f * kotlin.math.sin(frac * kotlin.math.PI).toFloat()
                                     scaleX = s
                                     scaleY = s
                                 }
-                            },
+                            } else frame,
                             contentScale = ContentScale.Fit
                         )
                     } else {
@@ -1977,7 +2123,7 @@ private fun Tile(
             }
 
             // Newly added postcard indicator dot in the top-left corner (clearable in 1 tap from top-right menu)
-            androidx.compose.animation.AnimatedVisibility(
+            AnimatedVisibility(
                 visible = card.isNew && !selectionMode,
                 enter = fadeIn(tween(160)) + scaleIn(tween(160), initialScale = 0.7f),
                 exit = fadeOut(tween(180)) + scaleOut(tween(180), targetScale = 0.7f),
@@ -1997,7 +2143,7 @@ private fun Tile(
             }
 
             // Gallery-style selection check indicator in the top-right corner during multi-select
-            androidx.compose.animation.AnimatedVisibility(
+            AnimatedVisibility(
                 visible = selectionMode,
                 enter = fadeIn(tween(140)) + scaleIn(tween(150), initialScale = 0.7f),
                 exit = fadeOut(tween(110)) + scaleOut(tween(110), targetScale = 0.7f),
@@ -2034,6 +2180,10 @@ private fun Tile(
         }
     }
     if (options && !selectionMode) {
+        val context = LocalContext.current
+        val contactActions = remember(card.methods) {
+            card.methods.filter { it.type != ContactType.ADDRESS && !it.isFax }
+        }
         val sheetSubtitle = buildList {
             if (card.title.isNotBlank() && card.name.isNotBlank()) add(card.name)
             else if (card.title.isBlank() && card.name.isNotBlank() && card.company.isNotBlank()) add(card.company)
@@ -2063,12 +2213,12 @@ private fun Tile(
                     label = "Edit",
                     icon = { Icon(Icons.Default.Edit, null, Modifier.size(19.dp)) },
                     modifier = Modifier.weight(1f)
-                ) { options = false; onEdit() }
+                ) { options = false; onEdit(card.id) }
                 CardQuickTile(
                     label = "Share",
                     icon = { Icon(Icons.Default.Share, null, Modifier.size(19.dp)) },
                     modifier = Modifier.weight(1f)
-                ) { options = false; onExport() }
+                ) { options = false; onExport(card) }
             }
             if (contactActions.isNotEmpty()) {
                 Column(verticalArrangement = Arrangement.spacedBy(5.dp)) {

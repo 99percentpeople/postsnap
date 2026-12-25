@@ -290,24 +290,9 @@ class FlowTest {
             rule.runOnIdle {
                 assertEquals(initial,camera.camera.cameraInfo.exposureState.exposureCompensationIndex)
             }
-            val camera2 = androidx.camera.camera2.interop.Camera2CameraInfo.from(camera.camera.cameraInfo)
-            if (camera2.getCameraCharacteristic(android.hardware.camera2.CameraCharacteristics.CONTROL_AWB_LOCK_AVAILABLE) == true) {
-                val shape = Quad(listOf(PointF(.2f,.2f),PointF(.8f,.2f),PointF(.8f,.5f),PointF(.2f,.5f)))
-                val stable = Target(1,Detection(shape,Signature(ByteArray(432))),6)
-                val time = android.os.SystemClock.elapsedRealtime()
-                rule.runOnIdle {
-                    camera.updateWhiteBalance(CaptureResult.CONTROL_AWB_STATE_CONVERGED)
-                    camera.meter(Frame(listOf(stable),time,190))
-                }
-                rule.waitUntil(3500) { held.get() }
-                rule.runOnIdle {
-                    camera.meter(Frame(time = time+500,paperLevel = 198))
-                    assertTrue(held.get())
-                    camera.meter(Frame(time = time+2200,paperLevel = 190))
-                }
-                rule.waitUntil(3500) { !held.get() }
-                Log.i("PostSnapTest","AWB locked and released")
-            }
+            // Hardware auto white balance stays continuously unlocked so colors never drift across cards.
+            assertEquals(CaptureResult.CONTROL_AWB_MODE_AUTO, awb.get())
+            assertFalse(held.get())
         } finally { analyzer.close() }
     }
 
@@ -332,20 +317,19 @@ class FlowTest {
                     }
                 }
             }
-            // Separate Person, Address, and Contact sections are all visible on Detail.
-            rule.onNodeWithText("Person").performScrollTo().assertExists()
-            rule.onNodeWithText("Address").performScrollTo().assertExists()
-            rule.onNodeWithText("Contact").performScrollTo().assertExists()
-            rule.onNodeWithText("Use Lee Sam").performScrollTo().performClick()
+            // Empty fields & "Add title" are never shown in advance; only populated/added sections appear.
+            rule.onNodeWithText("Add title").assertDoesNotExist()
+            rule.onNodeWithText("Person").assertDoesNotExist()
+            rule.onNodeWithText("Address").assertDoesNotExist()
+            rule.onNodeWithText("Contact").assertDoesNotExist()
+            // Add Name and Email on demand via the unified "+ Add" sheet and verify late OCR edits preserve active drafts.
+            rule.onNodeWithText("Add").performClick()
+            rule.onNodeWithText("Name").performClick()
+            rule.onNodeWithContentDescription("Name").performTextReplacement("Lee Sam")
+            rule.onNodeWithText("Save").performClick()
             rule.waitUntil(5000) { shelf.cards.value.single().name == "Lee Sam" }
-            rule.onNodeWithText("Use Nori Studio").performScrollTo().performClick()
-            rule.waitUntil(5000) { shelf.cards.value.single().company == "Nori Studio" }
-            rule.onNodeWithContentDescription("Pick Email from text").performScrollTo().performClick()
-            rule.onNodeWithText("lee@example.org").performClick()
-            rule.onNodeWithContentDescription("Close Email choices").performClick()
-            rule.waitUntil(5000) { shelf.cards.value.single().contact == "lee@example.org" }
-            // Inline edit email right on Detail, and verify late OCR changes do not clobber the active draft.
-            rule.onNodeWithText("lee@example.org").performScrollTo().performClick()
+            rule.onNodeWithText("Add").performClick()
+            rule.onNodeWithText("Email").performClick()
             rule.onNodeWithContentDescription("Email 1").performTextReplacement("new@example.org")
             runBlocking { shelf.correct(shelf.cards.value.single().front,"Name: Other\nother@example.org") }
             rule.onNode(hasText("new@example.org") and hasSetTextAction()).assertExists()
@@ -379,31 +363,38 @@ class FlowTest {
                 }
             }
             rule.runOnIdle { album.open(shelf.cards.value.single().id) }
-            // Contact starts cleanly with Phone and Email; unused platforms are not forced on screen.
-            rule.onNodeWithText("Phone").performScrollTo().assertExists()
-            rule.onNodeWithText("Email").performScrollTo().assertExists()
+            // Unpopulated sections stay hidden until added; no "Person" header; Recognized text starts collapsed.
+            rule.onNodeWithText("Person").assertDoesNotExist()
+            rule.onNodeWithText("Phone").assertDoesNotExist()
+            rule.onNodeWithText("Email").assertDoesNotExist()
             rule.onNodeWithText("WeChat").assertDoesNotExist()
-            // Pick multiple Phone values directly from the Phone slot on Detail.
-            rule.onNodeWithContentDescription("Pick Phone from text").performScrollTo().performClick()
+            rule.onNodeWithText("Select to fill").assertDoesNotExist()
+            // Add Phone via "+ Add" sheet and pick multiple Phone values from card text.
+            rule.onNodeWithText("Add").performClick()
+            rule.onNodeWithText("Phone").performClick()
+            rule.onNodeWithText("Pick text").performScrollTo().performClick()
             rule.onNodeWithText("+852 2345 6789").performClick()
             rule.onNodeWithText("+852 2345 6700").performClick()
             rule.onNodeWithContentDescription("Close Phone choices").performClick()
             rule.waitUntil(5000) { shelf.cards.value.single().methods.size == 2 }
             // Add a WeChat social account by picking an unrecognised line from card text.
-            rule.onNodeWithText("Add social account").performScrollTo().performClick()
+            rule.onNodeWithText("Add").performScrollTo().performClick()
+            rule.onNodeWithText("Social / Website").performClick()
             rule.onNodeWithText("WeChat").performClick()
             rule.onNodeWithText("Pick from card text").performScrollTo().performClick()
             rule.onNodeWithText("riverclub").performScrollTo().performClick()
             rule.onNodeWithText("Save").performClick()
             rule.waitUntil(5000) { shelf.cards.value.single().methods.size == 3 }
             // Add an Instagram social account using the social sheet.
-            rule.onNodeWithText("Add social account").performScrollTo().performClick()
+            rule.onNodeWithText("Add").performScrollTo().performClick()
+            rule.onNodeWithText("Social / Website").performClick()
             rule.onNodeWithText("Instagram").performScrollTo().performClick()
             rule.onNodeWithContentDescription("Social account value").performScrollTo().performTextReplacement("@nori.art")
             rule.onNodeWithText("Add").performScrollTo().performClick()
             rule.waitUntil(5000) { shelf.cards.value.single().methods.size == 4 }
             // Type a 3rd Phone value inline directly on Detail.
-            rule.onNodeWithContentDescription("Add Phone").performScrollTo().performClick()
+            rule.onNodeWithText("Add").performScrollTo().performClick()
+            rule.onNodeWithText("Phone").performClick()
             rule.onNodeWithContentDescription("Phone 3").performScrollTo().performTextReplacement("+852 9999 7654")
             rule.onNodeWithText("Save").performScrollTo().performClick()
             rule.waitUntil(5000) { shelf.cards.value.single().methods.size == 5 }
@@ -425,7 +416,8 @@ class FlowTest {
             rule.onNodeWithText("Remove").performClick()
             rule.waitUntil(5000) { shelf.cards.value.single().methods.size == 4 }
             assertFalse(shelf.cards.value.single().contact.contains("6700"))
-            // Assign Address via direct "Select to fill" inside Recognized text.
+            // Expand Recognized text and assign Address via direct "Select to fill".
+            rule.onNodeWithText("Recognized text").performScrollTo().performClick()
             rule.onNodeWithText("Select to fill").performScrollTo().performClick()
             rule.onNodeWithText("18 Coast Ave").performScrollTo().performClick()
             rule.onAllNodesWithText("Address").onLast().performScrollTo().performClick()

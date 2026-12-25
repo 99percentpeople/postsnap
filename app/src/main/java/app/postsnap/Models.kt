@@ -18,6 +18,43 @@ data class Retake(val cardId: Long, val back: Boolean, val file: String) {
     val label get() = if (back) "back" else "front"
 }
 
+enum class CardType(
+    val key: String,
+    val label: String,
+    val pluralLabel: String
+) {
+    POSTCARD("postcard", "Postcard", "Postcards"),
+    BUSINESS("business", "Business", "Business Cards"),
+    TICKET("ticket", "Ticket", "Tickets"),
+    MEMBERSHIP("membership", "Membership", "Memberships"),
+    COLLECTIBLE("collectible", "Collectible", "Collectibles"),
+    OTHER("other", "Card", "Cards");
+
+    companion object {
+        fun fromKey(raw: String?): CardType =
+            entries.firstOrNull { it.key.equals(raw?.trim(), ignoreCase = true) } ?: POSTCARD
+    }
+}
+
+data class CardField(
+    val key: String,
+    val value: String,
+    val label: String = ""
+) {
+    val displayLabel: String get() = label.trim().ifBlank { cardFieldLabel(key) }
+    val dedupKey: String get() = "${key.trim().lowercase(Locale.ROOT)}|${value.trim().lowercase(Locale.ROOT)}"
+}
+
+data class CardBarcode(
+    val format: String,
+    val value: String,
+    val back: Boolean = false
+) {
+    val normalizedFormat: String get() = normalizeBarcodeFormat(format)
+    val displayFormat: String get() = formatBarcodeDisplayName(format)
+    val dedupKey: String get() = "$normalizedFormat|${value.trim()}"
+}
+
 data class Card(
     val id: Long,
     val created: Long,
@@ -33,24 +70,45 @@ data class Card(
     val isNew: Boolean = false,
     val role: String = "",
     val department: String = "",
-    val backSignature: Signature? = null
+    val backSignature: Signature? = null,
+    val cardType: CardType = CardType.POSTCARD,
+    val fields: List<CardField> = emptyList(),
+    val barcodes: List<CardBarcode> = emptyList()
 ) {
+    val allNames: List<String>
+        get() = (listOf(name) + fields.filter { it.key.equals("name", ignoreCase = true) }.map { it.value })
+            .map(String::trim).filter(String::isNotEmpty).distinctBy(::normalize)
+    val allRoles: List<String>
+        get() = (listOf(role) + fields.filter { it.key.equals("role", ignoreCase = true) }.map { it.value })
+            .map(String::trim).filter(String::isNotEmpty).distinctBy(::normalize)
+    val allDepartments: List<String>
+        get() = (listOf(department) + fields.filter { it.key.equals("department", ignoreCase = true) }.map { it.value })
+            .map(String::trim).filter(String::isNotEmpty).distinctBy(::normalize)
+    val allCompanies: List<String>
+        get() = (listOf(company) + fields.filter { it.key.equals("company", ignoreCase = true) }.map { it.value })
+            .map(String::trim).filter(String::isNotEmpty).distinctBy(::normalize)
     val contact get() = methods.joinToString("\n") { it.value }
-    val autoLabel get() = front.text.lineSequence().firstOrNull { it.isNotBlank() }?.take(54) ?: "Postcard #$id"
-    val displayTitle get() = title.trim().ifBlank { name.trim() }.ifBlank { company.trim() }
-    val label get() = displayTitle.ifBlank { "Postcard #$id" }
+    val autoLabel get() = front.text.lineSequence().firstOrNull { it.isNotBlank() }?.take(54) ?: "${cardType.label} #$id"
+    val displayTitle get() = title.trim()
+        .ifBlank { allNames.firstOrNull().orEmpty() }
+        .ifBlank { allCompanies.firstOrNull().orEmpty() }
+    val label get() = displayTitle.ifBlank { "${cardType.label} #$id" }
     val searchable by lazy {
         normalize(listOf(
-            label, title, name, role, department, company,
+            label, cardType.label, cardType.pluralLabel, title, name, role, department, company,
             methods.joinToString("\n") { "${it.platform} ${it.value}" },
+            fields.joinToString("\n") { "${it.displayLabel} ${it.value}" },
+            barcodes.joinToString("\n") { "${it.displayFormat} ${it.value}" },
             notes, front.text, back?.text.orEmpty(), tags.joinToString(" ")
         ).joinToString("\n"))
     }
     fun matches(
         query: String,
         filters: Collection<String>,
-        fieldFilters: Collection<CardFilter> = emptyList()
+        fieldFilters: Collection<CardFilter> = emptyList(),
+        typeFilter: CardType? = null
     ): Boolean {
+        if (typeFilter != null && cardType != typeFilter) return false
         if (!tags.containsAll(filters)) return false
         if (!substringMatchesNormalized(searchable, query)) return false
         if (fieldFilters.isEmpty()) return true
@@ -75,6 +133,7 @@ internal fun substringMatches(target: String, pattern: String): Boolean =
     substringMatchesNormalized(normalize(target), pattern)
 
 enum class FilterField(val label: String, val shortLabel: String, val placeholder: String) {
+    TYPE("Card type", "Type", "Postcard, Business, Ticket…"),
     COMPANY("Company", "Org", "Contains keyword, e.g. Studio"),
     DEPARTMENT("Department", "Dept", "Contains keyword, e.g. Design"),
     ROLE("Job title", "Role", "Contains keyword, e.g. Manager"),
@@ -82,6 +141,7 @@ enum class FilterField(val label: String, val shortLabel: String, val placeholde
     PLATFORM("Contact", "Contact", "Platform, phone, email, or handle"),
     ADDRESS("Address", "Addr", "Contains city, street, or area"),
     TITLE("Title", "Title", "Contains title keyword"),
+    DETAIL("Card details", "Detail", "Date, venue, card no., series…"),
     NOTES("Notes", "Notes", "Contains notes keyword");
 }
 
@@ -96,10 +156,13 @@ data class CardFilter(
     fun matches(card: Card): Boolean {
         if (cleanValue.isEmpty()) return true
         return when (field) {
-            FilterField.COMPANY -> substringMatches(card.company, cleanValue)
-            FilterField.DEPARTMENT -> substringMatches(card.department, cleanValue)
-            FilterField.ROLE -> substringMatches(card.role, cleanValue)
-            FilterField.NAME -> substringMatches(card.name, cleanValue)
+            FilterField.TYPE -> substringMatches(card.cardType.label, cleanValue) ||
+                substringMatches(card.cardType.key, cleanValue) ||
+                substringMatches(card.cardType.pluralLabel, cleanValue)
+            FilterField.COMPANY -> card.allCompanies.any { substringMatches(it, cleanValue) }
+            FilterField.DEPARTMENT -> card.allDepartments.any { substringMatches(it, cleanValue) }
+            FilterField.ROLE -> card.allRoles.any { substringMatches(it, cleanValue) }
+            FilterField.NAME -> card.allNames.any { substringMatches(it, cleanValue) }
             FilterField.PLATFORM -> card.methods.any { method ->
                 method.type != ContactType.ADDRESS && (
                     substringMatches(method.platform, cleanValue) ||
@@ -110,6 +173,11 @@ data class CardFilter(
                 method.type == ContactType.ADDRESS && substringMatches(method.value, cleanValue)
             }
             FilterField.TITLE -> substringMatches(card.title, cleanValue)
+            FilterField.DETAIL -> card.fields.any { f ->
+                substringMatches(f.displayLabel, cleanValue) || substringMatches(f.value, cleanValue)
+            } || card.barcodes.any { b ->
+                substringMatches(b.displayFormat, cleanValue) || substringMatches(b.value, cleanValue)
+            }
             FilterField.NOTES -> substringMatches(card.notes, cleanValue)
         }
     }
@@ -133,13 +201,15 @@ internal fun filterOptionsFor(cards: List<Card>, field: FilterField): List<Filte
     val counts = LinkedHashMap<String, Pair<String, Int>>()
     for (card in cards) {
         val rawValues: List<String> = when (field) {
-            FilterField.COMPANY -> listOf(card.company)
-            FilterField.DEPARTMENT -> listOf(card.department)
-            FilterField.ROLE -> listOf(card.role)
-            FilterField.NAME -> listOf(card.name)
+            FilterField.TYPE -> listOf(card.cardType.label)
+            FilterField.COMPANY -> card.allCompanies
+            FilterField.DEPARTMENT -> card.allDepartments
+            FilterField.ROLE -> card.allRoles
+            FilterField.NAME -> card.allNames
             FilterField.PLATFORM -> card.methods.filter { it.type != ContactType.ADDRESS }.map { it.platform }
             FilterField.ADDRESS -> card.methods.filter { it.type == ContactType.ADDRESS }.map { it.value }
             FilterField.TITLE -> listOf(card.title)
+            FilterField.DETAIL -> card.fields.map { it.value }
             FilterField.NOTES -> listOf(card.notes)
         }
         val seenInCard = HashSet<String>()
@@ -270,8 +340,12 @@ class Signature(val bytes: ByteArray, val pattern: CardPattern? = null) {
         if (distance(other) > maxDistance) return false
         val a = pattern ?: return true
         val b = other.pattern ?: return true
-        if (!a.usable || !b.usable) return a.usable == b.usable
-        return a.agreement(b,tracking=true) >= CardPattern.TRACK_MIN
+        if (a.usable && b.usable) return a.agreement(b, tracking = true) >= CardPattern.TRACK_MIN
+        if (!a.usable && !b.usable) return true
+        // Hysteresis across the CardPattern.usable boundary so white/pale business cards never
+        // drop their track ID when frame contrast hovers right around the usable energy threshold.
+        return a.hasDetail && b.hasDetail &&
+            a.agreement(b, tracking = true, requireStrictUsable = false) >= CardPattern.TRACK_MIN
     }
     fun distance(other: Signature): Int {
         val shift = (mean - other.mean).coerceIn(-40, 40)
@@ -360,26 +434,28 @@ class Tracker {
         val speed = hypot(dx, dy)
         val maxShape = changes.maxOf { hypot(it.x - dx, it.y - dy) }
 
-        // Rigid translation: rock-solid deadzone when stationary, zero-lag on brisk pan.
+        // Rigid translation: rock-solid deadzone when stationary, snappy convergence (2-3 frames) with zero creep.
         val tx: Float
         val ty: Float
-        if (speed < 0.0018f) {
+        if (speed < 0.0020f) {
             tx = 0f
             ty = 0f
         } else {
-            // Smooth 1-Euro alpha: slow creep damped gently, brisk motion (>= 0.024) follows 1:1.
-            val cutoff = 0.14f + speed * 42f
-            val alpha = (cutoff / (1f + cutoff)).coerceIn(0.14f, 1f)
-            val responsive = if (speed >= 0.024f) 1f else alpha
+            val responsive = if (speed >= 0.015f) 1f else (0.58f + speed * 28f).coerceIn(0.58f, 1f)
             tx = dx * responsive
             ty = dy * responsive
         }
 
-        // Single-frame non-rigid corner spike guard: damp one-frame edge snaps heavily unless repeated.
-        val isSingleCornerSpike = !trackFrame && maxShape > 0.016f && speed < 0.012f
-        val spikeScale = if (isSingleCornerSpike && state.outlierHold == 0) {
+        // Only damp a genuine 1-2 corner outlier spike (while the remaining corners stay still);
+        // coherent zoom, rotation, or perspective tilt moves 3-4 corners together and should snap immediately!
+        val cornerShapes = FloatArray(4) { i ->
+            hypot(changes[i].x - dx, changes[i].y - dy)
+        }
+        val sortedShapes = cornerShapes.sortedArray()
+        val isGenuineCornerSpike = !trackFrame && maxShape > 0.022f && sortedShapes[1] < 0.004f
+        val spikeScale = if (isGenuineCornerSpike && state.outlierHold == 0) {
             state.outlierHold = 1
-            0.35f
+            0.25f
         } else {
             state.outlierHold = 0
             1f
@@ -389,17 +465,16 @@ class Tracker {
             val delta = changes[i]
             val rx = delta.x - dx
             val ry = delta.y - dy
-            val shape = hypot(rx, ry)
-            // Adaptive 1-Euro velocity estimate per corner for smooth non-rigid convergence.
+            val shape = cornerShapes[i]
+            // Adaptive velocity estimate with high baseline gain so settled borders lock in <=2-3 frames (~70ms).
             val prevVel = state.dVel[i]
-            val curVel = prevVel + (shape - prevVel) * 0.35f
+            val curVel = prevVel + (shape - prevVel) * 0.45f
             state.dVel[i] = curVel
             val weight = when {
-                shape < 0.0020f -> 0f
+                shape < 0.0022f -> 0f
                 else -> {
-                    val base = if (trackFrame) 0.18f else 0.08f
-                    val gain = if (trackFrame) 20f else 14f
-                    val rawW = ((base + curVel * gain) / (1f + base + curVel * gain)).coerceIn(0.08f, 0.38f)
+                    val base = if (trackFrame) 0.56f else 0.64f
+                    val rawW = (base + curVel * 32f).coerceIn(base, 0.94f)
                     rawW * spikeScale
                 }
             }
@@ -441,7 +516,7 @@ class Tracker {
                 available.remove(prior)
                 val movement = deltas(prior.detection.quad, d.quad)
                 val distortion = movement.maxOf { a -> movement.maxOf { b -> a.distance(b) } }
-                if (distortion > .030f && prior.recovered < 2) {
+                if (distortion > .045f && prior.recovered == 0) {
                     tracked(prior)?.let { return@map it }
                 }
             }
@@ -460,18 +535,24 @@ class Tracker {
     }
 
     // Fast intermediate tracking step between full neural/classical discovery keyframes.
-    // Preserves target IDs and smoothly updates corners via optical flow + narrow-band edge lock.
+    // Preserves target IDs without blinking off on a single low-texture optical flow glitch.
     fun updateTracked(track: (Target) -> Detection?): Pair<List<Target>, Boolean> {
         if (previous.isEmpty()) return emptyList<Target>() to true
         val next = ArrayList<Target>(previous.size)
         var lostAny = false
         for (prior in previous) {
             val d = track(prior)
-            if (d == null || !prior.signature.sameTrack(d.signature, 16)) {
+            if (d == null) {
                 lostAny = true
+                // Optical flow simply lacked interior texture (e.g. white card): hold steady 1 frame
+                // while triggering an immediate discovery keyframe so the frame never blinks out.
+                if (prior.hits >= 2 && prior.recovered < 4 && next.none { it.quad.overlaps(prior.quad) > .35f }) {
+                    next += prior.copy(recovered = prior.recovered + 1)
+                }
                 continue
             }
-            if (next.any { it.quad.overlaps(d.quad) > .35f }) {
+            if (!prior.signature.sameTrack(d.signature, 16) || next.any { it.quad.overlaps(d.quad) > .35f }) {
+                // Content visibly changed (card swapped or removed): drop immediately.
                 lostAny = true
                 continue
             }

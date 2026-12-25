@@ -1,0 +1,5 @@
+PP-OCRv5 Mobile ONNX models (det.onnx, cls.onnx, rec.onnx) and dictionary (dict.txt)
+Origin: PaddleOCR (Baidu) converted & published by RapidAI/RapidOCR v3.10.0
+License: Apache License 2.0
+https://github.com/PaddlePaddle/PaddleOCR
+https://github.com/RapidAI/RapidOCR

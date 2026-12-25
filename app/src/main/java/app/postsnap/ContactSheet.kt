@@ -64,6 +64,7 @@ internal data class SocialPreset(
 
 internal val socialPresets = listOf(
     SocialPreset("WhatsApp", ContactType.OTHER, "+852 1234 5678"),
+    SocialPreset("Fax", ContactType.OTHER, "+852 2345 6790"),
     SocialPreset("WeChat", ContactType.WECHAT, "WeChat ID"),
     SocialPreset("Instagram", ContactType.OTHER, "@username"),
     SocialPreset("Telegram", ContactType.OTHER, "@username"),
@@ -158,6 +159,11 @@ internal fun openContactMethod(context: Context, method: ContactMethod, onMessag
             "Copied email"
         )
         else -> {
+            if (method.isFax) {
+                copyToClipboard(context, method.value, "Fax")
+                onMessage("Copied Fax: ${method.value}")
+                return
+            }
             val url = socialProfileUrl(method)
             if (url != null) {
                 startOrCopy(Intent(Intent.ACTION_VIEW, Uri.parse(url)), "Copied ${method.platform}")
@@ -182,6 +188,7 @@ internal fun platformAccentColor(platform: String, type: ContactType): Color {
     val fallback = MaterialTheme.colorScheme.primary
     if (type == ContactType.PHONE || type == ContactType.EMAIL || type == ContactType.ADDRESS) return fallback
     return when (platform.trim().lowercase(Locale.ROOT)) {
+        "fax" -> MaterialTheme.colorScheme.onSurfaceVariant
         "whatsapp" -> if (dark) Color(0xff4ce081) else Color(0xff169c47)
         "wechat", "weixin", "微信" -> if (dark) Color(0xff42dc7e) else Color(0xff07a853)
         "instagram", "ig", "ins" -> if (dark) Color(0xfff574aa) else Color(0xffd62976)
@@ -213,6 +220,7 @@ internal fun PlatformIcon(
                 type == ContactType.WEBSITE -> R.drawable.ic_social_website
                 type == ContactType.WECHAT -> R.drawable.ic_social_wechat
                 else -> when (platform.trim().lowercase(Locale.ROOT)) {
+                    "fax" -> R.drawable.ic_contact_fax
                     "whatsapp" -> R.drawable.ic_social_whatsapp
                     "wechat", "weixin", "微信" -> R.drawable.ic_social_wechat
                     "instagram", "ig", "ins" -> R.drawable.ic_social_instagram
@@ -406,8 +414,10 @@ internal fun AddSocialAccountSheet(
                 },
                 singleLine = true
             )
-            val whatsappPreview = remember(platform, value) {
-                if (!platform.trim().equals("WhatsApp", ignoreCase = true) || value.isBlank()) null
+            val phoneLikePreview = remember(platform, value) {
+                val p = platform.trim()
+                val isPhoneLike = p.equals("WhatsApp", ignoreCase = true) || p.equals("Fax", ignoreCase = true)
+                if (!isPhoneLike || value.isBlank()) null
                 else formatPhoneNumber(value).takeIf { it.isNotBlank() && it != value.trim() }
             }
             OutlinedTextField(
@@ -416,14 +426,15 @@ internal fun AddSocialAccountSheet(
                 modifier = Modifier.fillMaxWidth().padding(horizontal = 20.dp).semantics { contentDescription = "Social account value" },
                 label = { Text(platform.trim().ifBlank { "Account" }) },
                 placeholder = { Text(activePreset?.placeholder ?: "Username, ID, or link") },
-                supportingText = whatsappPreview?.let { preview ->
+                supportingText = phoneLikePreview?.let { preview ->
                     { Text(preview, color = MaterialTheme.colorScheme.primary) }
                 },
                 singleLine = true,
                 keyboardOptions = KeyboardOptions(
                     keyboardType = when {
                         activePreset?.type == ContactType.WEBSITE -> KeyboardType.Uri
-                        platform.trim().equals("WhatsApp", ignoreCase = true) -> KeyboardType.Phone
+                        platform.trim().equals("WhatsApp", ignoreCase = true) ||
+                            platform.trim().equals("Fax", ignoreCase = true) -> KeyboardType.Phone
                         else -> KeyboardType.Text
                     },
                     imeAction = ImeAction.Done
@@ -647,6 +658,10 @@ internal fun QuickTextPickerSheet(
                 if (platformLower == "whatsapp") {
                     addAll(options.suggested(ContactType.PHONE).map {
                         it.copy(method = ContactMethod(ContactType.OTHER, it.method.value, label = "WhatsApp"))
+                    })
+                } else if (platformLower == "fax") {
+                    addAll(options.suggested(ContactType.PHONE).map {
+                        it.copy(method = ContactMethod(ContactType.OTHER, it.method.value, label = "Fax"))
                     })
                 } else if (platformLower in setOf("instagram", "ig", "x", "twitter", "youtube", "yt", "telegram", "tg", "threads", "github")) {
                     extractedHandles.forEach { handle ->

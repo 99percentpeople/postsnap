@@ -185,6 +185,7 @@ internal fun buildBackupJson(
         val backSide = card.back?.takeIf { imagePaths.containsKey(it.file) }
         append("    {\n")
         append("      \"created\": ${card.created},\n")
+        append("      \"cardType\": ${jsonString(card.cardType.key)},\n")
         append("      \"title\": ${jsonString(card.title)},\n")
         append("      \"name\": ${jsonString(card.name)},\n")
         append("      \"role\": ${jsonString(card.role)},\n")
@@ -196,6 +197,18 @@ internal fun buildBackupJson(
         card.methods.forEachIndexed { mIdx, method ->
             if (mIdx > 0) append(", ")
             append("{\"type\": ${jsonString(method.type.name)}, \"value\": ${jsonString(method.value)}, \"label\": ${jsonString(method.label)}}")
+        }
+        append("],\n")
+        append("      \"fields\": [")
+        card.fields.forEachIndexed { fIdx, field ->
+            if (fIdx > 0) append(", ")
+            append("{\"key\": ${jsonString(field.key)}, \"value\": ${jsonString(field.value)}, \"label\": ${jsonString(field.label)}}")
+        }
+        append("],\n")
+        append("      \"barcodes\": [")
+        card.barcodes.forEachIndexed { bIdx, barcode ->
+            if (bIdx > 0) append(", ")
+            append("{\"format\": ${jsonString(barcode.normalizedFormat)}, \"value\": ${jsonString(barcode.value)}, \"back\": ${barcode.back}}")
         }
         append("],\n")
         append("      \"front\": ")
@@ -337,6 +350,8 @@ internal fun hasStructuredShareText(card: Card): Boolean =
         card.role.isNotBlank() ||
         card.department.isNotBlank() ||
         card.company.isNotBlank() ||
+        card.fields.isNotEmpty() ||
+        card.barcodes.isNotEmpty() ||
         card.methods.isNotEmpty() ||
         card.tags.isNotEmpty() ||
         card.notes.isNotBlank()
@@ -352,6 +367,10 @@ internal fun formatCardShareText(card: Card): String {
         if (who.isNotEmpty()) add(who)
     }
     if (headerLines.isNotEmpty()) blocks += headerLines.joinToString("\n")
+
+    if (card.fields.isNotEmpty()) {
+        blocks += card.fields.joinToString("\n") { "${it.displayLabel}: ${it.value}" }
+    }
 
     val contactLines = buildList {
         card.methods.filter { it.type != ContactType.ADDRESS }.forEach { method ->
@@ -866,6 +885,7 @@ suspend fun importZipFromStream(
                 ?.let { extracted[it]?.takeIf(File::isFile) }
 
             val created = obj.optLong("created", 0L)
+            val cardType = CardType.fromKey(obj.optString("cardType", CardType.POSTCARD.key))
             val title = obj.optString("title", "")
             val name = obj.optString("name", "")
             val role = obj.optString("role", "")
@@ -910,6 +930,30 @@ suspend fun importZipFromStream(
                     }
                 }
             }
+            val fields = buildList {
+                val arr = obj.optJSONArray("fields")
+                if (arr != null) {
+                    for (i in 0 until arr.length()) {
+                        val f = arr.optJSONObject(i) ?: continue
+                        val key = f.optString("key", "")
+                        val value = f.optString("value", "")
+                        val label = f.optString("label", "")
+                        if (key.isNotBlank() && value.isNotBlank()) add(CardField(key, value, label))
+                    }
+                }
+            }
+            val barcodes = buildList {
+                val arr = obj.optJSONArray("barcodes")
+                if (arr != null) {
+                    for (i in 0 until arr.length()) {
+                        val b = arr.optJSONObject(i) ?: continue
+                        val format = b.optString("format", "QR_CODE")
+                        val value = b.optString("value", "")
+                        val back = b.optBoolean("back", false)
+                        if (value.isNotBlank()) add(CardBarcode(format, value, back))
+                    }
+                }
+            }
 
             // Import only key structured details and images; never import or auto-run raw OCR text.
             val frontSide = RestoredSide(
@@ -944,7 +988,10 @@ suspend fun importZipFromStream(
                         front = frontSide,
                         back = backSide,
                         role = role,
-                        department = department
+                        department = department,
+                        cardType = cardType,
+                        fields = fields,
+                        barcodes = barcodes
                     )
                 )
             }.onSuccess { restored++ }.onFailure { failed++ }

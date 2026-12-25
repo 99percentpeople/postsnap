@@ -32,10 +32,11 @@ import kotlin.math.roundToInt
 data class Transcript(
     val text: String,
     val json: String,
-    val qrPayloads: List<String> = emptyList()
+    val qrPayloads: List<String> = emptyList(),
+    val barcodes: List<CardBarcode> = emptyList()
 )
 
-internal data class TextBox(
+data class TextBox(
     val text: String,
     val left: Int,
     val top: Int,
@@ -88,6 +89,7 @@ private fun isHanzi(c: Char) = c in '\u3400'..'\u9fff'
 private fun isHiragana(c: Char) = c in '\u3040'..'\u309f'
 private fun isKatakana(c: Char) = c in '\u30a0'..'\u30ff'
 private fun isHangul(c: Char) = c in '\uac00'..'\ud7af' || c in '\u3130'..'\u318f'
+private fun isIndicScript(c: Char) = c in '\u0900'..'\u0dff'
 private fun isDevanagari(c: Char) = c in '\u0900'..'\u097f'
 private fun isLatinWordChar(c: Char) = c in 'A'..'Z' || c in 'a'..'z' || c in '0'..'9' || c in '\u00c0'..'\u024f'
 
@@ -154,12 +156,25 @@ internal fun scriptNativeBonus(scriptIndex: Int, text: String): Float {
                 if (hangul == 1 && nonSpace >= 4) 0.04f else 0.16f + 0.24f * frac
             }
         }
-        else -> {
+        4 -> {
             val deva = text.count(::isDevanagari)
             if (deva == 0) 0f
             else {
                 val frac = deva.toFloat() / nonSpace
                 if (deva <= 1 && nonSpace >= 4) 0.04f else 0.16f + 0.24f * frac
+            }
+        }
+        // Script 5: PP-OCRv5 Mobile (unified Simplified/Traditional Chinese, Japanese, English & handwriting).
+        else -> {
+            val hanzi = text.count(::isHanzi)
+            val hira = text.count(::isHiragana)
+            val kata = text.count(::isKatakana)
+            val latin = text.count(::isLatinWordChar)
+            val cjk = hanzi + hira + kata
+            when {
+                cjk > 0 -> 0.20f + 0.18f * (cjk.toFloat() / nonSpace).coerceIn(0f, 1f)
+                latin > 0 -> 0.14f * (latin.toFloat() / nonSpace).coerceIn(0.35f, 1f)
+                else -> 0f
             }
         }
     }
@@ -237,7 +252,7 @@ internal fun fuseMultiScriptLines(
 ): List<TextBox> {
     if (candidates.isEmpty()) return emptyList()
 
-    // 1. Page-level native script evidence (high-confidence character counts per script).
+    // 1. Page-level native script distribution (universal statistical prior across all scripts).
     val pageScriptChars = IntArray(5)
     for (c in candidates) {
         if (c.confidence < 0.58f) continue
@@ -246,19 +261,51 @@ internal fun fuseMultiScriptLines(
             1 -> pageScriptChars[1] += c.text.count(::isHanzi)
             2 -> pageScriptChars[2] += c.text.count { isHiragana(it) || (isKatakana(it) && it !in kanjiLikeKatakana) }
             3 -> pageScriptChars[3] += c.text.count(::isHangul)
-            4 -> pageScriptChars[4] += c.text.count(::isDevanagari)
+            4 -> pageScriptChars[4] += c.text.count(::isIndicScript)
+            5 -> {
+                pageScriptChars[0] += c.text.count(::isLatinWordChar)
+                pageScriptChars[1] += c.text.count(::isHanzi)
+                pageScriptChars[2] += c.text.count { isHiragana(it) || (isKatakana(it) && it !in kanjiLikeKatakana) }
+                pageScriptChars[3] += c.text.count(::isHangul)
+                pageScriptChars[4] += c.text.count(::isIndicScript)
+            }
         }
     }
+    val dominantChars = pageScriptChars[0] + pageScriptChars[1] + pageScriptChars[2]
     val dominantNonRare = (pageScriptChars[0] + pageScriptChars[1]) >= 8
+    val totalPageScriptChars = (pageScriptChars[0] + pageScriptChars[1] + pageScriptChars[2] + pageScriptChars[3] + pageScriptChars[4]).coerceAtLeast(1)
+    // A script with <= 4 characters AND < 4% of page text on a well-populated page is statistically
+    // absent and almost always originates from a graphic/logo/QR hallucination.
+    val absentHangul = dominantChars >= 12 && pageScriptChars[3] <= 4 &&
+        (pageScriptChars[3].toFloat() / totalPageScriptChars) < 0.04f
+    val absentIndic = dominantChars >= 12 && pageScriptChars[4] <= 4 &&
+        (pageScriptChars[4].toFloat() / totalPageScriptChars) < 0.04f
+
+    fun isIsolatedMinorityNoise(c: OcrLineCandidate): Boolean {
+        val text = c.text.trim()
+        if (text.isEmpty()) return true
+        val indic = text.count(::isIndicScript)
+        val hangul = text.count(::isHangul)
+        val main = text.count { isLatinWordChar(it) || isHanzi(it) || isHiragana(it) || isKatakana(it) }
+        if (absentIndic && indic > 0 && indic <= 4 && main <= 2) return true
+        if (absentHangul && hangul > 0 && hangul <= 3 && main <= 2) return true
+        if (dominantChars >= 12 && c.scriptIndex in 3..4 && main == 0 && (indic + hangul) <= 2 && c.confidence < 0.90f) return true
+        return false
+    }
+
+    val filteredCandidates = candidates.filterNot(::isIsolatedMinorityNoise)
+    if (filteredCandidates.isEmpty()) return emptyList()
 
     fun pagePriorPenalty(scriptIndex: Int, text: String, confidence: Float): Float {
-        if (!dominantNonRare || scriptIndex <= 1) return 0f
+        // Only rare single-script ML Kit recognizers (2=Japanese, 3=Korean, 4=Devanagari) are penalized;
+        // script 0 (Latin), 1 (Chinese), and 5 (PP-OCRv5 unified CJK+Latin) never suffer rare-script penalties.
+        if (!dominantNonRare || scriptIndex !in 2..4) return 0f
         if (pageScriptChars[scriptIndex] >= 2) return 0f
         // Suppress lone low/medium-confidence hallucinations in a script absent elsewhere on the card.
         val nativeCount = when (scriptIndex) {
             2 -> text.count { isHiragana(it) || (isKatakana(it) && it !in kanjiLikeKatakana) }
             3 -> text.count(::isHangul)
-            else -> text.count(::isDevanagari)
+            else -> text.count(::isIndicScript)
         }
         return if (nativeCount <= 2 && confidence < 0.88f) 0.22f else 0f
     }
@@ -280,7 +327,7 @@ internal fun fuseMultiScriptLines(
     }
 
     // 2. Group overlapping line candidates across scripts into visual-line clusters.
-    val sorted = candidates.sortedByDescending(::scoreLine)
+    val sorted = filteredCandidates.sortedByDescending(::scoreLine)
     val clusters = mutableListOf<MutableList<OcrLineCandidate>>()
     for (cand in sorted) {
         val cluster = clusters.firstOrNull { group ->
@@ -320,7 +367,9 @@ internal fun fuseMultiScriptLines(
             if (hasComplementaryMix) {
                 val joined = joinFusedTokens(orderedTokens)
                 val avgTokScore = orderedTokens.map(::scoreToken).average().toFloat()
-                if (joined.isNotBlank() && avgTokScore >= bestWholeScore - 0.12f) {
+                // Do not let lower-scoring ML Kit token fragments downgrade a stronger PP-OCRv5 whole line.
+                val minFusionScore = if (bestWhole.scriptIndex !in usedScripts) bestWholeScore + 0.04f else bestWholeScore - 0.12f
+                if (joined.isNotBlank() && avgTokScore >= minFusionScore) {
                     TextBox(
                         text = joined,
                         left = orderedTokens.minOf { it.left },
@@ -780,16 +829,40 @@ class OfflineReader {
         }
     }
 
-    suspend fun read(bitmap: Bitmap): Transcript {
-        val qrPayloads = decodeQrCodes(bitmap)
+    private fun rotateBitmap(source: Bitmap, degrees: Int): Bitmap {
+        val norm = ((degrees % 360) + 360) % 360
+        if (norm == 0) return source
+        val m = android.graphics.Matrix().apply { postRotate(norm.toFloat()) }
+        return Bitmap.createBitmap(source, 0, 0, source.width, source.height, m, true)
+    }
+
+    suspend fun read(bitmap: Bitmap, isBack: Boolean = false): Transcript {
+        val barcodes = OfflineBarcodeScanner.scan(bitmap, isBack = isBack)
+        val qrPayloads = barcodes
+            .filter { is2DBarcodeFormat(it.format) }
+            .map { it.value }
+            .distinct()
         val prepared = prepareOcrBitmap(bitmap)
         try {
             val ocrBmp = prepared.bitmap
             val rotation = detectBestRotation(ocrBmp)
-            val input = InputImage.fromBitmap(ocrBmp, rotation)
             val candidates = mutableListOf<OcrLineCandidate>()
+
+            // 1. Primary offline engine: PP-OCRv5 Mobile on ONNX Runtime (strong Chinese/Traditional/
+            // Japanese/mixed/vertical/handwritten recognition).
+            val uprightForPp = rotateBitmap(ocrBmp, rotation)
+            val ppLines = try {
+                PpOcrEngine.recognize(uprightForPp, scriptIndex = 5)
+            } finally {
+                if (uprightForPp !== ocrBmp && !uprightForPp.isRecycled) uprightForPp.recycle()
+            }
+            candidates += ppLines
+
+            // 2. Complementary ML Kit multi-script recognizers (covers Korean, Devanagari, accented
+            // Latin, and serves as automatic fallback when PP-OCRv5 is unavailable).
+            val input = InputImage.fromBitmap(ocrBmp, rotation)
             val readers = listOf(latin, chinese, japanese, korean, devanagari)
-            var completed = 0
+            var completed = if (ppLines.isNotEmpty()) 1 else 0
             for ((index, reader) in readers.withIndex()) {
                 yieldForPreview()
                 val result = try {
@@ -811,6 +884,12 @@ class OfflineReader {
             if (prepared.isDarkBackground && confidentChars < 12) {
                 invertLuminance(ocrBmp)?.let { inverted ->
                     try {
+                        val invUpright = rotateBitmap(inverted, rotation)
+                        try {
+                            candidates += PpOcrEngine.recognize(invUpright, scriptIndex = 5)
+                        } finally {
+                            if (invUpright !== inverted && !invUpright.isRecycled) invUpright.recycle()
+                        }
                         val invInput = InputImage.fromBitmap(inverted, rotation)
                         for ((index, reader) in listOf(latin, chinese).withIndex()) {
                             val invRes = try {
@@ -841,7 +920,7 @@ class OfflineReader {
                         .put(line.bottom)
                 )
             }
-            return Transcript(ordered.joinToString("\n") { it.text }, json.toString(), qrPayloads)
+            return Transcript(ordered.joinToString("\n") { it.text }, json.toString(), qrPayloads, barcodes)
         } finally {
             if (prepared.ownsBitmap && !prepared.bitmap.isRecycled) {
                 prepared.bitmap.recycle()

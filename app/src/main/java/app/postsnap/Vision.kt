@@ -116,6 +116,7 @@ private class FrameFeatures(
             var dLSum = 0f
             var dASum = 0f
             var dBSum = 0f
+            var absDeltaSum = 0f
             var contrastCount = 0
 
             for (s in 0 until samples) {
@@ -130,38 +131,46 @@ private class FrameFeatures(
                     val weighted = mag * align
                     if (weighted > bestResp) bestResp = weighted
                 }
-                if (bestResp >= 8.5f) supported++
+                if (bestResp >= 6.5f) supported++
                 gradSum += bestResp
 
-                // Sample thin strip just inside (-4.5px) vs just outside (+6px) to reject floating halos
+                // Sample thin strip just inside (-4.5px) vs just outside (+6px) to reject floating halos.
+                // Combine signed mean delta with mean absolute delta so full-bleed colorful postcards
+                // keep strong contrast credit even when artwork hue changes along an edge.
                 val ix = (sx - nx * 4.5f).roundToInt().coerceIn(0, w - 1)
                 val iy = (sy - ny * 4.5f).roundToInt().coerceIn(0, h - 1)
                 val ox = (sx + nx * 6.0f).roundToInt().coerceIn(0, w - 1)
                 val oy = (sy + ny * 6.0f).roundToInt().coerceIn(0, h - 1)
-                dLSum += (ch(l, ix, iy) - ch(l, ox, oy)).toFloat()
-                dASum += (ch(a, ix, iy) - ch(a, ox, oy)).toFloat() * 1.65f
-                dBSum += (ch(b, ix, iy) - ch(b, ox, oy)).toFloat() * 1.65f
+                val dl = (ch(l, ix, iy) - ch(l, ox, oy)).toFloat()
+                val da = (ch(a, ix, iy) - ch(a, ox, oy)).toFloat() * 1.65f
+                val db = (ch(b, ix, iy) - ch(b, ox, oy)).toFloat() * 1.65f
+                dLSum += dl
+                dASum += da
+                dBSum += db
+                absDeltaSum += sqrt(dl * dl + da * da + db * db)
                 contrastCount++
             }
 
             val sup = supported.toFloat() / samples
             supportRatios[i] = sup
             val meanGrad = gradSum / samples
-            val strengthTerm = meanGrad / (meanGrad + 42f)
+            val strengthTerm = meanGrad / (meanGrad + 38f)
             val invC = 1f / contrastCount.coerceAtLeast(1)
             val mL = dLSum * invC
             val mA = dASum * invC
             val mB = dBSum * invC
             val consistentDelta = sqrt(mL * mL + mA * mA + mB * mB)
-            val contrastTerm = consistentDelta / (consistentDelta + 16f)
+            val meanAbsDelta = absDeltaSum * invC
+            val effectiveDelta = consistentDelta * 0.55f + meanAbsDelta * 0.45f
+            val contrastTerm = effectiveDelta / (effectiveDelta + 15f)
             contrastSum += contrastTerm
             sideScores[i] = sup * 0.50f + strengthTerm * 0.25f + contrastTerm * 0.25f
         }
 
-        val strongSides = supportRatios.count { it >= 0.38f }
+        val strongSides = supportRatios.count { it >= 0.30f }
         val meanSup = supportRatios.sum() * 0.25f
         val minSup = supportRatios.min()
-        if (strongSides < 3 || meanSup < 0.34f || minSup < 0.11f) return 0f
+        if (strongSides < 3 || meanSup < 0.26f || minSup < 0.08f) return 0f
 
         val meanSide = sideScores.sum() * 0.25f
         val minSide = sideScores.min()
@@ -197,7 +206,7 @@ private class FrameFeatures(
         val maxIntercept = if (radiusOverride != null) (radiusOverride * 0.92f).coerceAtLeast(4.5f) else if (isNeural) 10.5f else 6.5f
         val minInlierFloor = if (isNeural) 9 else 7
         val minInlierFrac = if (isNeural) 0.52f else 0.45f
-        val maxCornerShift = if (radiusOverride != null) 0.022f else if (isNeural) 0.032f else 0.045f
+        val maxCornerShift = if (radiusOverride != null) 0.024f else if (isNeural) 0.048f else 0.048f
         val proxSigma = (radius * 0.78f).coerceAtLeast(3.0f)
 
         val lines = Array(4) { i ->
@@ -217,6 +226,7 @@ private class FrameFeatures(
             var dLSum = 0f
             var dASum = 0f
             var dBSum = 0f
+            var absStepSum = 0f
             val stepProbe = (radius * 0.55f).coerceIn(4.5f, 7.5f)
             val refSamples = 14
             for (s in 0 until refSamples) {
@@ -227,15 +237,23 @@ private class FrameFeatures(
                 val iy = (sy - ny * stepProbe).roundToInt().coerceIn(0, h - 1)
                 val ox = (sx + nx * (stepProbe + 1.5f)).roundToInt().coerceIn(0, w - 1)
                 val oy = (sy + ny * (stepProbe + 1.5f)).roundToInt().coerceIn(0, h - 1)
-                dLSum += (ch(l, ox, oy) - ch(l, ix, iy)).toFloat()
-                dASum += (ch(a, ox, oy) - ch(a, ix, iy)).toFloat() * 1.85f
-                dBSum += (ch(b, ox, oy) - ch(b, ix, iy)).toFloat() * 1.85f
+                val dl = (ch(l, ox, oy) - ch(l, ix, iy)).toFloat()
+                val da = (ch(a, ox, oy) - ch(a, ix, iy)).toFloat() * 1.85f
+                val db = (ch(b, ox, oy) - ch(b, ix, iy)).toFloat() * 1.85f
+                dLSum += dl
+                dASum += da
+                dBSum += db
+                absStepSum += sqrt(dl * dl + da * da + db * db)
             }
             val invRef = 1f / refSamples
             val refL = dLSum * invRef
             val refA = dASum * invRef
             val refB = dBSum * invRef
-            val refMag = sqrt(refL * refL + refA * refA + refB * refB)
+            val rawRefMag = sqrt(refL * refL + refA * refA + refB * refB)
+            val meanAbsStep = absStepSum * invRef
+            // Only enforce directional polarity suppression when the inside->outside step is genuinely
+            // consistent along the edge; full-bleed colorful artwork flips polarity along a single border.
+            val refMag = if (meanAbsStep > 1e-3f && rawRefMag / meanAbsStep >= 0.58f) rawRefMag else 0f
 
             val respBuf = FloatArray(radius * 2 + 1)
             val peaksT = FloatArray(numSamples)
@@ -378,9 +396,9 @@ private class FrameFeatures(
         val refined = Quad(refinedNorm)
         val newScore = scoreQuad(refined)
         return if (isNeural) {
-            if (baseScore < 0.05f || newScore >= baseScore * 0.90f) refined else quad
+            if (baseScore < 0.05f || newScore >= baseScore * 0.82f) refined else quad
         } else {
-            if (newScore >= baseScore * 0.88f) refined else quad
+            if (newScore >= baseScore * 0.85f) refined else quad
         }
     }
 }
@@ -440,8 +458,8 @@ object Vision {
             length
         }
         val ratio = (lengths[0] + lengths[2]) / (lengths[1] + lengths[3])
-        if (max(ratio, 1 / ratio) > 2.35) return null
-        for (i in 0..1) if (lengths[i] / lengths[i + 2] !in 0.48..2.08) return null
+        if (max(ratio, 1 / ratio) > 3.25) return null
+        for (i in 0..1) if (lengths[i] / lengths[i + 2] !in 0.42..2.38) return null
         return Quad(p.map { PointF((it.x / width).toFloat(), (it.y / height).toFloat()) })
     }
 
@@ -513,13 +531,21 @@ object Vision {
                     Imgproc.threshold(cleanL, mask, 0.0, 255.0, Imgproc.THRESH_BINARY + Imgproc.THRESH_OTSU)
                     collectFromMask(mask, 5.0, w, h, found)
 
+                    Imgproc.threshold(cleanL, mask, 0.0, 255.0, Imgproc.THRESH_BINARY_INV + Imgproc.THRESH_OTSU)
+                    collectFromMask(mask, 5.0, w, h, found)
+
                     Imgproc.adaptiveThreshold(
                         cleanL, mask, 255.0, Imgproc.ADAPTIVE_THRESH_MEAN_C,
                         Imgproc.THRESH_BINARY_INV, 41, 4.5
                     )
                     collectFromMask(mask, 5.0, w, h, found)
 
-                    // 2. Soft-focus & low-contrast luminance edges (preserves blurry pale-paper-on-light-desk)
+                    // 2. Soft-focus & finer-scale luminance edges (preserves rounded-corner PVC/membership cards & pale paper)
+                    Mat().using { fineL ->
+                        Imgproc.medianBlur(labL, fineL, 5)
+                        Imgproc.Canny(fineL, mask, 14.0, 44.0)
+                        collectFromMask(mask, 5.0, w, h, found)
+                    }
                     Imgproc.Canny(softL, mask, 30.0, 90.0)
                     collectFromMask(mask, 5.0, w, h, found)
 
@@ -755,31 +781,28 @@ object Vision {
             // Build CIE Lab features once on the 1024px upright frame and reuse across all fallback paths.
             val features = buildFrameFeatures(upright, maxDim = 1024)
 
-            // Fast path 1 (~25ms, zero DocAligner lock contention):
-            // Direct sub-pixel Lab edge lock around the already-tracked quad when steady.
+            // Re-localize on the actual captured HD frame FIRST via padded ROI DocAligner (~45ms on ORT)
+            // + sub-pixel Lab edge lock so tap/flash shutter lag never crops a shifted stale box.
             val directRefined = features.refineQuad(original, isNeural = true)
             val directSig = quadSignature(directRefined)
-            val directOverlap = directRefined.overlaps(original)
-            val matchedQuad = if (directOverlap >= .80f && matchesTarget(directRefined, directSig, maxDist = 22)) {
-                directRefined
-            } else {
-                // Fallback when phone moved during shutter lag: ROI DocAligner -> full DocAligner -> direct -> classical.
-                val roiRefined = DocAligner.detectInRoi(upright, original)
-                    ?.takeIf { it.minConfidence >= 0.32f }
-                    ?.let { n ->
-                        val r = features.refineQuad(n.quad, isNeural = true)
-                        r.takeIf { matchesTarget(it, quadSignature(it)) }
-                    }
-                roiRefined ?: DocAligner.detect(upright)?.let { n ->
+            val roiRefined = DocAligner.detectInRoi(upright, original)
+                ?.takeIf { it.minConfidence >= 0.22f && it.meanConfidence >= 0.34f }
+                ?.let { n ->
                     val r = features.refineQuad(n.quad, isNeural = true)
-                    r.takeIf { matchesTarget(it, quadSignature(it)) }
-                } ?: directRefined.takeIf { matchesTarget(it, directSig, maxDist = 26) }
+                    r.takeIf { matchesTarget(it, quadSignature(it), maxDist = 28) }
+                }
+            val matchedQuad = roiRefined
+                ?: directRefined.takeIf { directRefined.overlaps(original) >= .75f && matchesTarget(directRefined, directSig, maxDist = 24) }
+                ?: DocAligner.detect(upright)?.let { n ->
+                    val r = features.refineQuad(n.quad, isNeural = true)
+                    r.takeIf { matchesTarget(it, quadSignature(it), maxDist = 28) }
+                }
+                ?: directRefined.takeIf { matchesTarget(it, directSig, maxDist = 28) }
                 ?: detect(upright)
                     .filter { matchesTarget(it.quad, it.signature) }
                     .maxByOrNull { it.quad.overlaps(original) }
                     ?.quad
                 ?: return null
-            }
 
             val tLocate = SystemClock.elapsedRealtime() - tStart
             val points = matchedQuad.points.map { p ->
@@ -793,7 +816,9 @@ object Vision {
             val rawOptics = optics?.let { o ->
                 o.gravity?.let { g -> o.copy(gravity = g.rotatedForRawBuffer(rotation)) } ?: o
             }
-            val cropped = crop(raw, Quad(points), 4096, rawOptics)
+            val rawQuad = Quad(points)
+            val geoDebug = CardGeometry.resolve(rawQuad, raw.cols(), raw.rows(), rawOptics).debugSummary
+            val cropped = crop(raw, rawQuad, 4096, rawOptics)
             // Keep HD upright source (capped at 2400px, matching CropEditor output) to avoid 33MB copies & GC stalls.
             val source = Mat().using { srcScaled ->
                 val srcFactor = min(1.0, 2400.0 / max(raw.cols(), raw.rows()))
@@ -808,9 +833,10 @@ object Vision {
                     }
                 }
             }
+            val qStr = matchedQuad.points.joinToString(";") { pt -> "${"%.3f".format(pt.x)},${"%.3f".format(pt.y)}" }
             android.util.Log.i(
                 "PostSnapCamera",
-                "HD capture raw=${raw.cols()}x${raw.rows()} -> crop=${cropped.width}x${cropped.height} locate=${tLocate}ms total=${SystemClock.elapsedRealtime() - tStart}ms"
+                "HD capture raw=${raw.cols()}x${raw.rows()} -> crop=${cropped.width}x${cropped.height} locate=${tLocate}ms total=${SystemClock.elapsedRealtime() - tStart}ms | $geoDebug | q=[$qStr]"
             )
             CapturedCard(cropped, source, matchedQuad, optics)
         }
@@ -831,7 +857,12 @@ object Vision {
         }
     }
 
-    fun detect(rgba: Mat, tracking: Motion? = null, onLight: (Int) -> Unit = {}): List<Detection> = Mat().using { small ->
+    fun detect(
+        rgba: Mat,
+        tracking: Motion? = null,
+        runClassical: Boolean = true,
+        onLight: (Int) -> Unit = {}
+    ): List<Detection> = Mat().using { small ->
         val scale = min(1.0, 768.0 / max(rgba.rows(), rgba.cols()))
         Imgproc.resize(rgba, small, Size(), scale, scale, Imgproc.INTER_AREA)
         Mat().using { rgb ->
@@ -874,13 +905,7 @@ object Vision {
                     // 1. Primary neural corner localization (DocAligner LCNet100) + narrow-band Lab sub-pixel lock.
                     val neural = DocAligner.detect(small)
 
-                    // 2. Diverse multi-channel + perspective line-intersection candidates (multi-card + fallback).
-                    val rawCandidates = findCandidates(labL, labA, labB)
-
-                    // 3. Fuse neural primary detection with classical proposals:
-                    //    - Strong DocAligner quad leads immediately and snaps edges onto crisp Lab paper borders.
-                    //    - Classical proposals that don't overlap the neural card still survive for multi-card scenes.
-                    //    - Same-scale classical duplicates compete strictly by edge/color quality score.
+                    // 2. Fuse neural primary detection with optional classical multi-card / fallback proposals.
                     data class ScoredQuad(
                         val score: Float,
                         val quad: Quad,
@@ -898,13 +923,17 @@ object Vision {
                         return abs(sum) * 0.5f
                     }
 
+                    val existingTargets = tracking?.targets.orEmpty()
                     val winners = mutableListOf<ScoredQuad>()
                     if (neural != null) {
                         val refinedNeural = features.refineQuad(neural.quad, isNeural = true)
                         val physicalScore = features.scoreQuad(refinedNeural)
-                        val strongNeural = neural.minConfidence >= 0.34f && neural.meanConfidence >= 0.44f
-                        val corroboratedNeural = neural.minConfidence >= DocAligner.MIN_THRESHOLD && physicalScore >= 0.20f
-                        if (strongNeural || corroboratedNeural) {
+                        val overlapsLocked = existingTargets.any { it.hits >= 2 && it.quad.overlaps(refinedNeural) >= 0.65f }
+                        val strongNeural = neural.minConfidence >= 0.26f && neural.meanConfidence >= 0.38f
+                        val corroboratedNeural = neural.minConfidence >= DocAligner.MIN_THRESHOLD && physicalScore >= 0.16f
+                        // Hysteresis: a card already locked on screen stays tracked across brief confidence dips.
+                        val heldNeural = overlapsLocked && neural.minConfidence >= 0.14f && neural.meanConfidence >= 0.24f
+                        if (strongNeural || corroboratedNeural || heldNeural) {
                             val fusedScore = max(physicalScore, 0.72f + neural.meanConfidence * 0.25f)
                             winners += ScoredQuad(
                                 score = fusedScore,
@@ -916,9 +945,14 @@ object Vision {
                         }
                     }
 
+                    // Skip heavy 14-pass classical contour/LSD discovery on steady single-card neural frames (~4x faster!),
+                    // while running classical immediately whenever neural misses, multi-card is active, or periodically.
+                    val shouldRunClassical = runClassical || winners.isEmpty() || existingTargets.size >= 2
+                    val rawCandidates = if (shouldRunClassical) findCandidates(labL, labA, labB) else emptyList()
+
                     val scored = rawCandidates
                         .map { q -> ScoredQuad(features.scoreQuad(q), q, quadArea(q)) }
-                        .filter { it.score >= 0.24f }
+                        .filter { it.score >= 0.20f }
                         .sortedByDescending { it.score }
                     for (cand in scored) {
                         val overlapping = winners.filter { wq ->
@@ -930,7 +964,7 @@ object Vision {
                         } else {
                             // If every overlapping winner is an inner graphic nested inside this valid outer card, replace them!
                             val enclosesAll = overlapping.all { inner ->
-                                if (inner.neuralMinConf >= 0.55f) false
+                                if (inner.neuralMinConf >= 0.35f) false
                                 else cand.area > inner.area * 1.40f &&
                                     inner.quad.overlaps(cand.quad) >= 0.80f &&
                                     cand.score >= (if (inner.neuralMinConf > 0f) 0.56f else 0.38f) &&
@@ -1012,7 +1046,9 @@ object Vision {
                         Detection(quad, signature(patch))
                     }
                     tracking.trackOnly(labL) { shifted ->
-                        describe(features.refineQuad(shifted, isNeural = false, radiusOverride = 5))
+                        val refined = features.refineQuad(shifted, isNeural = false, radiusOverride = 5)
+                        val chosen = if (features.scoreQuad(refined) >= features.scoreQuad(shifted) * 0.95f) refined else shifted
+                        describe(chosen)
                     }
                 } finally {
                     channels.forEach { it.release() }
@@ -1046,8 +1082,7 @@ class FrameAnalyzer(
     private var active = true
     private var pixels = Mat()
     private var last = 0L
-    private var lastDiscovery = 0L
-    private var trackStreak = 0
+    private var lastClassical = 0L
 
     override fun analyze(image: ImageProxy) {
         try {
@@ -1069,18 +1104,14 @@ class FrameAnalyzer(
                     }
                 }
                 var paperLevel = 0
-                val runFastTrack = motion.targets.isNotEmpty() &&
-                    now - lastDiscovery < 240L &&
-                    trackStreak < 6
-                if (runFastTrack) {
-                    val needsDiscovery = Vision.trackStep(upright, motion) { paperLevel = it }
-                    trackStreak++
-                    if (needsDiscovery) lastDiscovery = 0L
-                } else {
-                    Vision.detect(upright, motion) { paperLevel = it }
-                    lastDiscovery = now
-                    trackStreak = 0
-                }
+                // Run consistent neural detection + polarity-aware Lab edge lock every frame (eliminates
+                // optical-flow vs neural oscillation & white-card blink), running multi-card classical passes
+                // when empty, multi-card, or periodically every ~450ms.
+                val runClassical = motion.targets.isEmpty() ||
+                    motion.targets.size >= 2 ||
+                    (now - lastClassical >= 450L)
+                Vision.detect(upright, motion, runClassical = runClassical) { paperLevel = it }
+                if (runClassical) lastClassical = now
                 val frame = Frame(motion.targets, now, paperLevel)
                 synchronized(lock) {
                     if (!active) return
@@ -1103,7 +1134,7 @@ class FrameAnalyzer(
     }
 
     fun latest(target: Target): Target? = synchronized(lock) {
-        if (!active || SystemClock.elapsedRealtime() - current.time > 550) return null
+        if (!active || SystemClock.elapsedRealtime() - current.time > 1200) return null
         val fresh = current.targets.firstOrNull { it.id == target.id } ?: return null
         if (!fresh.signature.sameTrack(target.signature)) return null
         fresh
@@ -1147,7 +1178,9 @@ class Motion {
         fun step(current: Mat) {
             targets = tracker.update(detections) recover@{ old ->
                 if (previous.size() != current.size()) return@recover null
-                val shifted = follow(current, old.quad) ?: return@recover null
+                // Fall back to stationary quad if LK flow has sparse texture (e.g., white business card);
+                // Tracker still verifies appearance via sameTrack(..., 14), so removed cards drop immediately.
+                val shifted = follow(current, old.quad) ?: old.quad
                 describe(shifted)
             }
             current.copyTo(previous)
@@ -1189,9 +1222,11 @@ class Motion {
         val w = current.cols().toDouble()
         val h = current.rows().toDouble()
         val seeds = buildList {
+            // Extend slightly past card edges (-0.04..1.04) so high-contrast paper borders anchor LK flow
+            // even on plain white cards with minimal interior texture.
             for (y in 0..5) for (x in 0..7) {
-                val u = x / 7.0
-                val v = y / 5.0
+                val u = -0.04 + (x / 7.0) * 1.08
+                val v = -0.04 + (y / 5.0) * 1.08
                 val top = Point(
                     q.points[0].x + (q.points[1].x - q.points[0].x) * u,
                     q.points[0].y + (q.points[1].y - q.points[0].y) * u
@@ -1200,7 +1235,9 @@ class Motion {
                     q.points[3].x + (q.points[2].x - q.points[3].x) * u,
                     q.points[3].y + (q.points[2].y - q.points[3].y) * u
                 )
-                add(Point((top.x + (bottom.x - top.x) * v) * w, (top.y + (bottom.y - top.y) * v) * h))
+                val px = ((top.x + (bottom.x - top.x) * v) * w).coerceIn(2.0, w - 3.0)
+                val py = ((top.y + (bottom.y - top.y) * v) * h).coerceIn(2.0, h - 3.0)
+                add(Point(px, py))
             }
         }
         val before = MatOfPoint2f(*seeds.toTypedArray())
