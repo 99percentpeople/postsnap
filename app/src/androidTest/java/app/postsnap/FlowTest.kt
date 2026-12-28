@@ -379,7 +379,7 @@ class FlowTest {
             rule.waitUntil(5000) { shelf.cards.value.single().methods.size == 2 }
             // Add a WeChat social account by picking an unrecognised line from card text.
             rule.onNodeWithText("Add").performScrollTo().performClick()
-            rule.onNodeWithText("Social / Website").performClick()
+            rule.onNodeWithText("Social").performClick()
             rule.onNodeWithText("WeChat").performClick()
             rule.onNodeWithText("Pick from card text").performScrollTo().performClick()
             rule.onNodeWithText("riverclub").performScrollTo().performClick()
@@ -387,7 +387,7 @@ class FlowTest {
             rule.waitUntil(5000) { shelf.cards.value.single().methods.size == 3 }
             // Add an Instagram social account using the social sheet.
             rule.onNodeWithText("Add").performScrollTo().performClick()
-            rule.onNodeWithText("Social / Website").performClick()
+            rule.onNodeWithText("Social").performClick()
             rule.onNodeWithText("Instagram").performScrollTo().performClick()
             rule.onNodeWithContentDescription("Social account value").performScrollTo().performTextReplacement("@nori.art")
             rule.onNodeWithText("Add").performScrollTo().performClick()

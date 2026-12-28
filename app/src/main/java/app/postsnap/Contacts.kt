@@ -43,10 +43,10 @@ private val labeledFieldSpace = Regex(
     """(?i)^(wechat(?:\s*id)?|weixin|wx|vx|v信|微信号|微信號|微信id|微信|微訊|address|addr\.?|add\.?|地址|办公地址|辦公地址|公司地址|联系地址|聯繫地址|通讯地址|通訊地址|邮寄地址|郵寄地址|住所|所在地|주소|website|网址|網址|官方网址|官方網站|网站|網站|官网|官網)\s+(.+)$"""
 )
 private val labeledSocialColon = Regex(
-    """(?i)^(instagram|ig|ins|twitter|x|youtube|yt|telegram|tg|whatsapp|wa|line|linkedin|领英|領英|github|threads|xiaohongshu|xhs|red|小红书号|小紅書號|小红书|小紅書|bilibili|b站uid|b站|哔哩哔哩|嗶哩嗶哩|douyin|抖音号|抖音號|抖音|tiktok|weibo|微博|facebook|fb|bluesky|bsky|behance|dribbble|qq)\s*[:：]\s*(.+)$"""
+    """(?i)^(instagram|ig|ins|twitter|x|youtube|yt|telegram|tg|whatsapp|wa|line|linkedin|领英|領英|github|threads|xiaohongshu|xhs|red|rednote|小红书号|小紅書號|小红书|小紅書|bilibili|b站uid|b站|哔哩哔哩|嗶哩嗶哩|douyin|抖音号|抖音號|抖音|tiktok|weibo|新浪微博|微博|facebook\s*messenger|fb\s*messenger|messenger|facebook|fb|脸书|臉書|bluesky|bsky|discord|pinterest|reddit|snapchat|snap|kakaotalk|kakao|카카오톡|카카오|signal|behance|dribbble|pixiv|qq)\s*[:：]\s*(.+)$"""
 )
 private val labeledSocialSpace = Regex(
-    """(?i)^(instagram|ig\.?|ins\.?|twitter|youtube|yt|telegram|tg|whatsapp|wa|linkedin|领英|領英|github|threads|xiaohongshu|xhs|小红书号|小紅書號|小红书|小紅書|bilibili|b站uid|b站|哔哩哔哩|嗶哩嗶哩|douyin|抖音号|抖音號|抖音|tiktok|weibo|微博|behance|dribbble|qq)\s+(.+)$"""
+    """(?i)^(instagram|ig\.?|ins\.?|twitter|youtube|yt|telegram|tg|whatsapp|wa|linkedin|领英|領英|github|threads|xiaohongshu|xhs|rednote|小红书号|小紅書號|小红书|小紅書|bilibili|b站uid|b站|哔哩哔哩|嗶哩嗶哩|douyin|抖音号|抖音號|抖音|tiktok|weibo|新浪微博|微博|facebook|fb\.?|脸书|臉書|bluesky|bsky|discord|pinterest|reddit|snapchat|kakaotalk|카카오톡|behance|dribbble|pixiv|qq)\s+(.+)$"""
 )
 private val labeledPhonePrefix = Regex(
     """(?i)^(?:(?:direct|main|office|hot)\s*line|direct\s+tel\.?|telephone|tel\.?|direct|dir\.?|office|phone|mob(?:ile)?|cell|mp|电话|電話|手机|手機|手提|手提电话|手提電話|座机|座機|总机|總機|移动电话|移動電話|行动电话|行動電話|联系电话|聯繫電話|直线|直線|直线电话|直線電話|直拨|直撥|热线|熱線|联系|聯絡|携帯)(?:\s*[:：]\s*|\s*(?=[+(（])|\s+(?=\d))(.+)$|^(?:[tmpdo]\.?)(?:\s*[:：]\s*|\s*(?=[+(（]\d)|\s+(?=\d))(.+)$""",
@@ -214,7 +214,7 @@ private val ignoredNumberPrefix = Regex(
 private val segmentSplit = Regex("""(?:\s*[/|·•、;；,，]\s*|\s{2,})""")
 private val compoundSplit = Regex("""(?:\s+/\s+|\s*[|·•;；—]\s*|\s{2,})""")
 private val inlineNextContactLabel = Regex(
-    """(?i)(?:\s+|(?<=[\d)）]))(?=(?:(?:传真|傳真|傅真)(?:\s*(?:fax\.?|f\.?))?|fax\.?(?:\s*(?:传真|傳真|傅真))?)(?:\s*[:：]|\s*[+(（\d])|(?:电话|電話|手机|手機|手提|座机|座機|总机|總機|直线|直線|直拨|直撥|行动电话|行動電話)(?:\s*[:：]|\s*[+(（\d]))|\s+(?=(?:[tmdfo]\.?\s*[:：]|[tmdfo]\.\s|[tmdf]\s*(?=[+(（]?\d[\d\s().-]{5,})|(?:(?:direct|main|office|hot)\s*line|direct\s+tel\.?|tel\.?|direct|dir\.?|phone|mob(?:ile)?|cell|facsimile|telefax|图文传真|圖文傳真|ファックス|ファクス|팩스)(?:\s*[:：]|\s*[+(（\d])|(?:e\.|w\.|a\.|e-?mail|web(?:site)?|url|wechat(?:\s*id)?|weixin|wx|vx|whatsapp|wa|instagram|ig|ins|telegram|tg|youtube|yt|(?<!direct\s)(?<!main\s)(?<!office\s)(?<!hot\s)line|linkedin|github|threads|xiaohongshu|xhs|bilibili|b站|douyin|qq|邮箱|郵箱|电邮|電郵|网址|網址|微信|微信号|微信號|小红书号|小红书|小紅書|抖音号|抖音|地址)\s*(?:[:：]|\s)))"""
+    """(?i)(?:\s+|(?<=[\d)）]))(?=(?:(?:传真|傳真|傅真)(?:\s*(?:fax\.?|f\.?))?|fax\.?(?:\s*(?:传真|傳真|傅真))?)(?:\s*[:：]|\s*[+(（\d])|(?:电话|電話|手机|手機|手提|座机|座機|总机|總機|直线|直線|直拨|直撥|行动电话|行動電話)(?:\s*[:：]|\s*[+(（\d]))|\s+(?=(?:[tmdfo]\.?\s*[:：]|[tmdfo]\.\s|[tmdf]\s*(?=[+(（]?\d[\d\s().-]{5,})|(?:(?:direct|main|office|hot)\s*line|direct\s+tel\.?|tel\.?|direct|dir\.?|phone|mob(?:ile)?|cell|facsimile|telefax|图文传真|圖文傳真|ファックス|ファクス|팩스)(?:\s*[:：]|\s*[+(（\d])|(?:e\.|w\.|a\.|e-?mail|web(?:site)?|url|wechat(?:\s*id)?|weixin|wx|vx|whatsapp|wa|instagram|ig|ins|facebook(?:\s*messenger)?|fb(?:\s*messenger)?|messenger|telegram|tg|youtube|yt|tiktok|(?<!direct\s)(?<!main\s)(?<!office\s)(?<!hot\s)line|linkedin|github|threads|xiaohongshu|xhs|rednote|bilibili|b站|douyin|weibo|bluesky|bsky|discord|pinterest|reddit|snapchat|kakaotalk|카카오톡|signal|behance|dribbble|pixiv|qq|邮箱|郵箱|电邮|電郵|网址|網址|微信|微信号|微信號|小红书号|小红书|小紅書|抖音号|抖音|脸书|臉書|微博|新浪微博|地址)\s*(?:[:：]|\s)))"""
 )
 private val proseSentenceHints = Regex(
     """(?i)(?:\b(?:visit|welcome|please|thank(?:s|\s+you)?|dear|enjoy|written\s+by|meet\s+our|open\s+daily|free\s+admission|every\s+(?:day|week|weekend|month)|today|tomorrow|we\s+are|you\s+can|follow\s+us|scan\s+to)\b|欢迎光临|歡迎光臨|欢迎参观|歡迎參觀|感谢|感謝|谢谢|謝謝|祝您|请扫码|請掃碼|扫码关注|掃碼關注|长按识别|長按識別|关注我们|關注我們|开放时间|開放時間|免费参观|免費參觀|活动时间|活動時間|敬上|此致)"""
@@ -287,7 +287,7 @@ private fun fixOcrTokens(line: String): String = line
     .replace(fixScheme, "$1://")
     .replace(fixWwwComma, "www.")
 
-private fun isBareDomain(value: String): Boolean {
+internal fun isBareDomain(value: String): Boolean {
     val clean = value.trim().replace(trailingUrlPunct, "")
     val match = domain.matchEntire(clean) ?: return false
     val firstLabel = clean.substringBefore('.').lowercase(Locale.ROOT)
@@ -297,8 +297,10 @@ private fun isBareDomain(value: String): Boolean {
     return hasPath || tld in commonTlds
 }
 
-private fun canonicalSocialPlatform(rawLabel: String): String = when (rawLabel.trim().lowercase(Locale.ROOT).trimEnd('.')) {
+internal fun canonicalSocialPlatform(rawLabel: String): String = when (rawLabel.trim().lowercase(Locale.ROOT).trimEnd('.').replace(Regex("\\s+"), " ")) {
     "instagram", "ig", "ins" -> "Instagram"
+    "facebook", "fb", "脸书", "臉書" -> "Facebook"
+    "messenger", "fb messenger", "facebook messenger" -> "Messenger"
     "twitter", "x" -> "X"
     "youtube", "yt" -> "YouTube"
     "telegram", "tg" -> "Telegram"
@@ -307,15 +309,21 @@ private fun canonicalSocialPlatform(rawLabel: String): String = when (rawLabel.t
     "linkedin", "领英", "領英" -> "LinkedIn"
     "github" -> "GitHub"
     "threads" -> "Threads"
-    "xiaohongshu", "xhs", "red", "小红书", "小紅書", "小红书号", "小紅書號" -> "Xiaohongshu"
+    "xiaohongshu", "xhs", "red", "rednote", "小红书", "小紅書", "小红书号", "小紅書號" -> "Xiaohongshu"
     "bilibili", "b站", "b站uid", "哔哩哔哩", "嗶哩嗶哩" -> "Bilibili"
     "douyin", "抖音", "抖音号", "抖音號" -> "Douyin"
     "tiktok" -> "TikTok"
-    "weibo", "微博" -> "Weibo"
-    "facebook", "fb" -> "Facebook"
+    "weibo", "微博", "新浪微博" -> "Weibo"
+    "discord" -> "Discord"
     "bluesky", "bsky" -> "Bluesky"
+    "pinterest" -> "Pinterest"
+    "reddit" -> "Reddit"
+    "snapchat", "snap" -> "Snapchat"
+    "kakaotalk", "kakao", "카카오톡", "카카오" -> "KakaoTalk"
+    "signal" -> "Signal"
     "behance" -> "Behance"
     "dribbble" -> "Dribbble"
+    "pixiv" -> "Pixiv"
     "qq" -> "QQ"
     else -> rawLabel.trim()
 }
@@ -325,46 +333,120 @@ private fun classifyUrlOrWebsite(rawUrl: String): ContactMethod {
     val stripped = clean
         .removePrefix("https://").removePrefix("http://")
         .removePrefix("HTTPS://").removePrefix("HTTP://")
-    val host = stripped.substringBefore('/').lowercase(Locale.ROOT)
-        .removePrefix("www.").removePrefix("m.")
-    val path = stripped.substringAfter('/', "").substringBefore('?').substringBefore('#').trim('/')
+    var host = stripped.substringBefore('/').lowercase(Locale.ROOT)
+    for (prefix in listOf("www.", "m.", "mobile.", "web.")) {
+        if (host.startsWith(prefix) && host.removePrefix(prefix).contains('.')) {
+            host = host.removePrefix(prefix)
+        }
+    }
+    val rawPathWithQuery = stripped.substringAfter('/', "")
+    if (host == "signal.me" && rawPathWithQuery.isNotEmpty()) {
+        return ContactMethod(ContactType.OTHER, clean, label = "Signal")
+    }
+    val path = rawPathWithQuery.substringBefore('?').substringBefore('#').trim('/')
     if (path.isNotEmpty()) {
         val segs = path.split('/').filter(String::isNotEmpty)
         val first = segs.firstOrNull().orEmpty()
+        val firstLower = first.lowercase(Locale.ROOT)
         when (host) {
-            "instagram.com" -> if (first.lowercase(Locale.ROOT) !in setOf("p", "reel", "reels", "stories", "explore", "accounts")) {
+            "instagram.com" -> if (firstLower !in setOf("p", "reel", "reels", "stories", "explore", "accounts")) {
                 return ContactMethod(ContactType.OTHER, "@${first.trimStart('@')}", label = "Instagram")
             }
-            "x.com", "twitter.com" -> if (first.lowercase(Locale.ROOT) !in setOf("home", "search", "explore", "i", "intent", "hashtag", "share")) {
+            "facebook.com", "fb.com", "fb.me" -> when {
+                firstLower == "profile.php" && "id=" in rawPathWithQuery.lowercase(Locale.ROOT) ->
+                    return ContactMethod(ContactType.OTHER, clean, label = "Facebook")
+                segs.size >= 2 && firstLower in setOf("pages", "people", "pg", "p") ->
+                    return ContactMethod(ContactType.OTHER, clean, label = "Facebook")
+                segs.size == 1 && firstLower !in setOf(
+                    "share", "sharer", "sharer.php", "watch", "reel", "reels", "events",
+                    "groups", "marketplace", "login", "help", "policies", "privacy",
+                    "photo", "photo.php", "story.php", "permalink.php", "profile.php",
+                    "pg", "pages", "people", "p", "dialog", "plugins", "gaming", "hashtag"
+                ) -> return ContactMethod(ContactType.OTHER, first.trimStart('@'), label = "Facebook")
+            }
+            "m.me" -> if (segs.size == 1) {
+                return ContactMethod(ContactType.OTHER, first.trimStart('@'), label = "Messenger")
+            }
+            "x.com", "twitter.com" -> if (firstLower !in setOf("home", "search", "explore", "i", "intent", "hashtag", "share")) {
                 return ContactMethod(ContactType.OTHER, "@${first.trimStart('@')}", label = "X")
             }
-            "t.me", "telegram.me" -> if (first.lowercase(Locale.ROOT) !in setOf("s", "joinchat", "addstickers", "share")) {
+            "t.me", "telegram.me" -> if (firstLower !in setOf("s", "joinchat", "addstickers", "share")) {
                 return ContactMethod(ContactType.OTHER, "@${first.trimStart('@')}", label = "Telegram")
             }
             "wa.me" -> {
                 val digits = first.filter(Char::isDigit)
                 if (digits.length >= 7) return ContactMethod(ContactType.OTHER, "+$digits", label = "WhatsApp")
             }
-            "github.com" -> if (segs.size == 1 && first.lowercase(Locale.ROOT) !in setOf("features", "pricing", "enterprise", "about", "orgs", "topics", "explore")) {
+            "github.com" -> if (segs.size == 1 && firstLower !in setOf("features", "pricing", "enterprise", "about", "orgs", "topics", "explore")) {
                 return ContactMethod(ContactType.OTHER, first, label = "GitHub")
             }
-            "linkedin.com" -> if (segs.size >= 2 && segs[0].equals("in", ignoreCase = true)) {
-                return ContactMethod(ContactType.OTHER, segs[1], label = "LinkedIn")
+            "linkedin.com" -> when {
+                segs.size >= 2 && firstLower == "in" ->
+                    return ContactMethod(ContactType.OTHER, segs[1], label = "LinkedIn")
+                segs.size >= 2 && firstLower == "company" ->
+                    return ContactMethod(ContactType.OTHER, "company/${segs[1]}", label = "LinkedIn")
             }
-            "youtube.com" -> if (first.startsWith("@")) {
-                return ContactMethod(ContactType.OTHER, first, label = "YouTube")
+            "youtube.com" -> when {
+                first.startsWith("@") ->
+                    return ContactMethod(ContactType.OTHER, first, label = "YouTube")
+                segs.size >= 2 && firstLower in setOf("c", "channel", "user") ->
+                    return ContactMethod(ContactType.OTHER, "${segs[0]}/${segs[1]}", label = "YouTube")
             }
-            "threads.net" -> if (first.startsWith("@")) {
+            "tiktok.com" -> if (first.startsWith("@")) {
+                return ContactMethod(ContactType.OTHER, first, label = "TikTok")
+            } else if (firstLower !in setOf("explore", "discover", "tag", "music", "foryou", "following", "live", "login", "about")) {
+                return ContactMethod(ContactType.OTHER, clean, label = "TikTok")
+            }
+            "vm.tiktok.com", "vt.tiktok.com" -> return ContactMethod(ContactType.OTHER, clean, label = "TikTok")
+            "threads.net", "threads.com" -> if (first.startsWith("@")) {
                 return ContactMethod(ContactType.OTHER, first, label = "Threads")
             }
-            "bsky.app" -> if (segs.size >= 2 && segs[0].equals("profile", ignoreCase = true)) {
+            "bsky.app" -> if (segs.size >= 2 && firstLower == "profile") {
                 return ContactMethod(ContactType.OTHER, segs[1], label = "Bluesky")
             }
+            "line.me" -> if (segs.size >= 3 && firstLower == "ti" && segs[1].equals("p", ignoreCase = true) && segs[2].startsWith("~")) {
+                return ContactMethod(ContactType.OTHER, segs[2].removePrefix("~"), label = "LINE")
+            } else {
+                return ContactMethod(ContactType.OTHER, clean, label = "LINE")
+            }
+            "lin.ee" -> return ContactMethod(ContactType.OTHER, clean, label = "LINE")
             "space.bilibili.com" -> if (first.all(Char::isDigit) && first.length >= 4) {
                 return ContactMethod(ContactType.OTHER, first, label = "Bilibili")
             }
+            "b23.tv" -> return ContactMethod(ContactType.OTHER, clean, label = "Bilibili")
             "xiaohongshu.com", "xhslink.com" -> return ContactMethod(ContactType.OTHER, clean, label = "Xiaohongshu")
+            "douyin.com", "v.douyin.com" -> return ContactMethod(ContactType.OTHER, clean, label = "Douyin")
             "weibo.com", "weibo.cn" -> return ContactMethod(ContactType.OTHER, clean, label = "Weibo")
+            "discord.gg" -> return ContactMethod(ContactType.OTHER, clean, label = "Discord")
+            "discord.com", "discordapp.com" -> if (segs.size >= 2 && firstLower in setOf("invite", "users")) {
+                return ContactMethod(ContactType.OTHER, clean, label = "Discord")
+            }
+            "pinterest.com" -> if (segs.size == 1 && firstLower !in setOf("pin", "search", "ideas", "today", "explore", "login", "settings", "about")) {
+                return ContactMethod(ContactType.OTHER, first.trimStart('@'), label = "Pinterest")
+            }
+            "reddit.com" -> when {
+                segs.size >= 2 && firstLower in setOf("u", "user") ->
+                    return ContactMethod(ContactType.OTHER, "u/${segs[1]}", label = "Reddit")
+                segs.size >= 2 && firstLower == "r" ->
+                    return ContactMethod(ContactType.OTHER, "r/${segs[1]}", label = "Reddit")
+            }
+            "snapchat.com" -> if (segs.size >= 2 && firstLower == "add") {
+                return ContactMethod(ContactType.OTHER, segs[1], label = "Snapchat")
+            }
+            "open.kakao.com", "pf.kakao.com" -> return ContactMethod(ContactType.OTHER, clean, label = "KakaoTalk")
+            "signal.me" -> return ContactMethod(ContactType.OTHER, clean, label = "Signal")
+            "behance.net" -> if (segs.size == 1 && firstLower !in setOf("gallery", "search", "for_you", "joblist", "hire", "about", "assets")) {
+                return ContactMethod(ContactType.OTHER, first, label = "Behance")
+            }
+            "dribbble.com" -> if (segs.size == 1 && firstLower !in setOf("shots", "tags", "jobs", "designers", "hire", "about", "pro", "following")) {
+                return ContactMethod(ContactType.OTHER, first, label = "Dribbble")
+            }
+            "pixiv.net" -> when {
+                segs.size >= 2 && firstLower == "users" && segs[1].all(Char::isDigit) ->
+                    return ContactMethod(ContactType.OTHER, segs[1], label = "Pixiv")
+                segs.size >= 3 && firstLower == "en" && segs[1].equals("users", ignoreCase = true) && segs[2].all(Char::isDigit) ->
+                    return ContactMethod(ContactType.OTHER, segs[2], label = "Pixiv")
+            }
         }
     }
     return ContactMethod(ContactType.WEBSITE, clean)
@@ -723,7 +805,7 @@ private val shortLabelPrefix = Regex("""^(?:[A-Za-z]{2,12}|[\u3400-\u9fff]{2,5})
 private val inlineDelimiter = Regex("""(?:\s+/\s+|\s*[|·•、;；,，]\s*|\s{2,})""")
 private val inlineLeadingLabel = Regex("""^((?:[A-Za-z]{2,12}|[\u3400-\u9fff]{2,5})\s*[:：])\s*(.+)$""")
 private val pickKeywordPrefix = Regex(
-    """^(?i)(tel|phone|mob(?:ile)?|cell|fax|email|e-mail|mail|web(?:site)?|url|wechat|weixin|wx|vx|whatsapp|wa|telegram|tg|instagram|ig|ins|twitter|youtube|yt|line|linkedin|github|threads|xiaohongshu|xhs|red|bilibili|douyin|tiktok|weibo|qq|name|from|sender|contact|role|position|title|dept\.?|department|address|addr\.?|add\.?|company|studio|微信号|微信號|微信|微訊|电话|電話|手机|手機|邮箱|郵箱|网址|網址|官网|官網|地址|姓名|联系人|聯絡人|职位|職位|职务|職務|部门|部門|公司|工作室|小红书|小紅書|抖音|微博|b站)(?:(?:\s*[:：]\s*)|\s+)(.+)$"""
+    """^(?i)(tel|phone|mob(?:ile)?|cell|fax|email|e-mail|mail|web(?:site)?|url|wechat|weixin|wx|vx|whatsapp|wa|telegram|tg|instagram|ig|ins|facebook(?:\s*messenger)?|fb(?:\s*messenger)?|messenger|twitter|youtube|yt|line|linkedin|github|threads|xiaohongshu|xhs|red|rednote|bilibili|douyin|tiktok|weibo|bluesky|bsky|discord|pinterest|reddit|snapchat|snap|kakaotalk|kakao|signal|behance|dribbble|pixiv|qq|name|from|sender|contact|role|position|title|dept\.?|department|address|addr\.?|add\.?|company|studio|微信号|微信號|微信|微訊|电话|電話|手机|手機|邮箱|郵箱|网址|網址|官网|官網|地址|姓名|联系人|聯絡人|职位|職位|职务|職務|部门|部門|公司|工作室|小红书|小紅書|抖音|微博|新浪微博|脸书|臉書|카카오톡|b站)(?:(?:\s*[:：]\s*)|\s+)(.+)$"""
 )
 private val atHandle = Regex("""(?<![A-Za-z0-9._%+-])@[A-Za-z0-9._-]{2,32}\b""")
 private val pickSplit = Regex("""(?:\s*[/|·•、;；,，]\s*|\s+)""")

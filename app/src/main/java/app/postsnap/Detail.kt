@@ -66,7 +66,7 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import kotlin.math.roundToInt
 
-private val coreContactSlots = listOf(ContactType.PHONE, ContactType.EMAIL)
+private val coreContactSlots = listOf(ContactType.PHONE, ContactType.EMAIL, ContactType.WEBSITE)
 
 private data class PickRequest(
     val target: PickTarget,
@@ -270,12 +270,15 @@ fun Detail(album: Album, card: Card, cards: List<Card>) {
             }
             else -> {
                 val type = target.contactType ?: return
-                val resolved = if (platformLabel.isNotBlank()) socialMethodFor(platformLabel, clean)
-                else ContactMethod(type, clean)
+                val resolved = when {
+                    target == PickTarget.FAX -> ContactMethod(ContactType.OTHER, clean, label = "Fax")
+                    platformLabel.isNotBlank() -> socialMethodFor(platformLabel, clean)
+                    else -> ContactMethod(type, clean)
+                }
                 if (editingIndex != null && editingIndex in card.methods.indices) {
                     val existing = card.methods[editingIndex]
                     val updated = if (clean.isEmpty()) null else {
-                        if (platformLabel.isNotBlank()) resolved
+                        if (target == PickTarget.FAX || platformLabel.isNotBlank()) resolved
                         else existing.copy(type = type, value = clean)
                     }
                     replaceMethod(editingIndex, updated)
@@ -706,13 +709,16 @@ fun Detail(album: Album, card: Card, cards: List<Card>) {
                 val phoneIndices = card.methods.indices.filter { card.methods[it].type == ContactType.PHONE }
                 val faxIndices = card.methods.indices.filter { card.methods[it].isFax }
                 val emailIndices = card.methods.indices.filter { card.methods[it].type == ContactType.EMAIL }
+                val websiteIndices = card.methods.indices.filter { card.methods[it].type == ContactType.WEBSITE }
                 val socialIndices = card.methods.indices.filter {
                     val m = card.methods[it]
-                    m.type != ContactType.PHONE && m.type != ContactType.EMAIL && m.type != ContactType.ADDRESS && !m.isFax
+                    m.type != ContactType.PHONE && m.type != ContactType.EMAIL && m.type != ContactType.WEBSITE && m.type != ContactType.ADDRESS && !m.isFax
                 }
                 val addressIndices = card.methods.indices.filter { card.methods[it].type == ContactType.ADDRESS }
                 val addingPhone = editingTarget == PickTarget.PHONE && editingMethodIndex == -1
+                val addingFax = editingTarget == PickTarget.FAX && editingMethodIndex == -1
                 val addingEmail = editingTarget == PickTarget.EMAIL && editingMethodIndex == -1
+                val addingWebsite = editingTarget == PickTarget.WEBSITE && editingMethodIndex == -1
                 val addingAddress = editingTarget == PickTarget.ADDRESS && editingMethodIndex == -1
 
                 val hasUnifiedInfo = showPrimaryName || extraNames.isNotEmpty() || addingExtraName ||
@@ -721,8 +727,9 @@ fun Detail(album: Album, card: Card, cards: List<Card>) {
                     showPrimaryCompany || extraCompanies.isNotEmpty() || addingExtraCompany ||
                     otherFields.isNotEmpty() ||
                     phoneIndices.isNotEmpty() || addingPhone ||
-                    faxIndices.isNotEmpty() ||
+                    faxIndices.isNotEmpty() || addingFax ||
                     emailIndices.isNotEmpty() || addingEmail ||
+                    websiteIndices.isNotEmpty() || addingWebsite ||
                     socialIndices.isNotEmpty() ||
                     addressIndices.isNotEmpty() || addingAddress
 
@@ -973,7 +980,11 @@ fun Detail(album: Album, card: Card, cards: List<Card>) {
 
                             for (type in coreContactSlots) {
                                 val target = PickTarget.entries.first { it.contactType == type }
-                                val indices = if (type == ContactType.PHONE) phoneIndices else emailIndices
+                                val indices = when (type) {
+                                    ContactType.PHONE -> phoneIndices
+                                    ContactType.EMAIL -> emailIndices
+                                    else -> websiteIndices
+                                }
                                 val addingHere = editingTarget == target && editingMethodIndex == -1
                                 indices.forEachIndexed { ordinal, index ->
                                     rowDivider()
@@ -1046,15 +1057,15 @@ fun Detail(album: Album, card: Card, cards: List<Card>) {
                                         }
                                     )
                                 }
-                                if (type == ContactType.PHONE && faxIndices.isNotEmpty()) {
+                                if (type == ContactType.PHONE && (faxIndices.isNotEmpty() || addingFax)) {
                                     faxIndices.forEachIndexed { ordinal, index ->
                                         rowDivider()
                                         val method = card.methods[index]
                                         val desc = "Fax ${ordinal + 1}"
-                                        val isEditingThis = editingTarget == PickTarget.OTHER && editingMethodIndex == index
+                                        val isEditingThis = editingTarget == PickTarget.FAX && editingMethodIndex == index
                                         if (isEditingThis) {
                                             InlineMethodEditor(
-                                                target = PickTarget.PHONE,
+                                                target = PickTarget.FAX,
                                                 label = "Fax",
                                                 description = desc,
                                                 draft = inlineDraft,
@@ -1062,15 +1073,14 @@ fun Detail(album: Album, card: Card, cards: List<Card>) {
                                                 hasCardText = hasCardText,
                                                 onDraftChange = { inlineDraft = it },
                                                 onSave = {
-                                                    applyValue(PickTarget.OTHER, inlineDraft, editingIndex = index, platformLabel = "Fax")
+                                                    applyValue(PickTarget.FAX, inlineDraft, editingIndex = index)
                                                 },
                                                 onCancel = ::cancelInline,
                                                 onPick = {
                                                     pickRequest = PickRequest(
-                                                        target = PickTarget.OTHER,
+                                                        target = PickTarget.FAX,
                                                         initialValue = inlineDraft,
-                                                        editingIndex = index,
-                                                        platformLabel = "Fax"
+                                                        editingIndex = index
                                                     )
                                                 }
                                             )
@@ -1079,20 +1089,13 @@ fun Detail(album: Album, card: Card, cards: List<Card>) {
                                                 method = method,
                                                 description = desc,
                                                 hasCardText = hasCardText,
-                                                onEdit = { startInline(PickTarget.OTHER, method.value, index = index) },
-                                                onChangePlatform = {
-                                                    socialRequest = SocialEditorRequest(
-                                                        initialPlatform = "Fax",
-                                                        initialValue = method.value,
-                                                        editingIndex = index
-                                                    )
-                                                },
+                                                onEdit = { startInline(PickTarget.FAX, method.value, index = index) },
+                                                onChangePlatform = null,
                                                 onPick = {
                                                     pickRequest = PickRequest(
-                                                        target = PickTarget.OTHER,
+                                                        target = PickTarget.FAX,
                                                         initialValue = method.value,
-                                                        editingIndex = index,
-                                                        platformLabel = "Fax"
+                                                        editingIndex = index
                                                     )
                                                 },
                                                 onCopy = { copyText(method.value, "Copied fax") },
@@ -1107,13 +1110,38 @@ fun Detail(album: Album, card: Card, cards: List<Card>) {
                                             )
                                         }
                                     }
+                                    if (addingFax) {
+                                        rowDivider()
+                                        InlineMethodEditor(
+                                            target = PickTarget.FAX,
+                                            label = "Fax",
+                                            description = "Fax ${faxIndices.size + 1}",
+                                            draft = inlineDraft,
+                                            saving = savingInline,
+                                            hasCardText = hasCardText,
+                                            onDraftChange = { inlineDraft = it },
+                                            onSave = { applyValue(PickTarget.FAX, inlineDraft) },
+                                            onCancel = ::cancelInline,
+                                            onPick = {
+                                                pickRequest = PickRequest(
+                                                    target = PickTarget.FAX,
+                                                    initialValue = inlineDraft,
+                                                    multiSelect = true
+                                                )
+                                            }
+                                        )
+                                    }
                                 }
                             }
 
                             socialIndices.forEachIndexed { ordinal, index ->
                                 rowDivider()
                                 val method = card.methods[index]
-                                val target = PickTarget.entries.firstOrNull { it.contactType == method.type } ?: PickTarget.OTHER
+                                val target = when (method.type) {
+                                    ContactType.WECHAT -> PickTarget.WECHAT
+                                    ContactType.WEBSITE -> PickTarget.WEBSITE
+                                    else -> PickTarget.OTHER
+                                }
                                 val desc = "${method.platform} ${ordinal + 1}"
                                 val isEditingThis = editingTarget == target && editingMethodIndex == index
                                 if (isEditingThis) {
@@ -1464,14 +1492,13 @@ fun Detail(album: Album, card: Card, cards: List<Card>) {
                                                 onAssignSocial = { span ->
                                                     val parsed = parseMethod(span)
                                                     val guessedPlatform = when {
-                                                        parsed.label.isNotBlank() -> parsed.platform
+                                                        parsed.label.isNotBlank() && !parsed.isFax -> parsed.platform
                                                         parsed.type == ContactType.WECHAT -> "WeChat"
-                                                        parsed.type == ContactType.WEBSITE -> "Website"
                                                         else -> "WhatsApp"
                                                     }
                                                     socialRequest = SocialEditorRequest(
                                                         initialPlatform = guessedPlatform,
-                                                        initialValue = if (parsed.label.isNotBlank() || parsed.type == ContactType.WECHAT) parsed.value else span
+                                                        initialValue = if ((parsed.label.isNotBlank() && !parsed.isFax) || parsed.type == ContactType.WECHAT) parsed.value else span
                                                     )
                                                 },
                                                 onAssignDetail = { span ->
@@ -1539,7 +1566,6 @@ fun Detail(album: Album, card: Card, cards: List<Card>) {
             onAddTitle = { addFieldSheet = false; editor = "Edit title" },
             onAddIdentityTarget = { target -> addFieldSheet = false; startAddFlexibleIdentity(target) },
             onAddContactTarget = { target -> addFieldSheet = false; startInline(target, "", index = -1) },
-            onAddFax = { addFieldSheet = false; socialRequest = SocialEditorRequest(initialPlatform = "Fax") },
             onAddSocial = { addFieldSheet = false; socialRequest = SocialEditorRequest() },
             onAddCardDetail = { spec ->
                 addFieldSheet = false
@@ -1837,7 +1863,7 @@ private fun InlineMethodEditor(
     onPick: () -> Unit
 ) {
     val formattedPhonePreview = remember(target, draft) {
-        if (target != PickTarget.PHONE || draft.isBlank()) null
+        if ((target != PickTarget.PHONE && target != PickTarget.FAX) || draft.isBlank()) null
         else formatPhoneNumber(draft).takeIf { it.isNotBlank() && it != draft.trim() }
     }
     Column(
@@ -1963,6 +1989,7 @@ private fun MethodDisplayRow(
                                 when (method.type) {
                                     ContactType.PHONE -> "Call"
                                     ContactType.EMAIL -> "Send email"
+                                    ContactType.WEBSITE -> "Open website"
                                     else -> "Contact via ${method.platform}"
                                 }
                             )
@@ -2189,8 +2216,8 @@ private fun QuickSelectTextAssigner(
                     ) {
                         val targets = listOf(
                             PickTarget.NAME, PickTarget.ROLE, PickTarget.DEPARTMENT, PickTarget.COMPANY,
-                            PickTarget.ADDRESS, PickTarget.PHONE, PickTarget.EMAIL, PickTarget.TITLE,
-                            PickTarget.NOTES
+                            PickTarget.PHONE, PickTarget.FAX, PickTarget.EMAIL, PickTarget.WEBSITE,
+                            PickTarget.ADDRESS, PickTarget.TITLE, PickTarget.NOTES
                         )
                         for (target in targets) {
                             Surface(
@@ -2655,7 +2682,6 @@ private fun AddFieldSheet(
     onAddTitle: () -> Unit,
     onAddIdentityTarget: (PickTarget) -> Unit,
     onAddContactTarget: (PickTarget) -> Unit,
-    onAddFax: () -> Unit,
     onAddSocial: () -> Unit,
     onAddCardDetail: (CardFieldSpec?) -> Unit,
     onAddTags: () -> Unit,
@@ -2692,9 +2718,10 @@ private fun AddFieldSheet(
                     AssistChip(onClick = { onAddIdentityTarget(PickTarget.DEPARTMENT) }, label = { Text("Department") })
                     AssistChip(onClick = { onAddIdentityTarget(PickTarget.COMPANY) }, label = { Text("Organization") })
                     AssistChip(onClick = { onAddContactTarget(PickTarget.PHONE) }, label = { Text("Phone") })
-                    AssistChip(onClick = onAddFax, label = { Text("Fax") })
+                    AssistChip(onClick = { onAddContactTarget(PickTarget.FAX) }, label = { Text("Fax") })
                     AssistChip(onClick = { onAddContactTarget(PickTarget.EMAIL) }, label = { Text("Email") })
-                    AssistChip(onClick = onAddSocial, label = { Text("Social / Website") })
+                    AssistChip(onClick = { onAddContactTarget(PickTarget.WEBSITE) }, label = { Text("Website") })
+                    AssistChip(onClick = onAddSocial, label = { Text("Social") })
                     AssistChip(onClick = { onAddContactTarget(PickTarget.ADDRESS) }, label = { Text("Address") })
                     AssistChip(onClick = onAddTags, label = { Text("Tags") })
                     if (card.notes.isBlank()) {

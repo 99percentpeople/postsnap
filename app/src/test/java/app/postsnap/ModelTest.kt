@@ -267,6 +267,136 @@ class ModelTest {
         val card = Card(1L, 0, Side("f.jpg"), null, sig, methods = listOf(ig, wx))
         assertTrue(card.matches("instagram", emptyList()))
         assertTrue(card.matches("nori.art", emptyList()))
+
+        // Fax and Website are split out of socialPresets; Facebook and other major platforms are present.
+        val presetLabels = socialPresets.map { it.label }
+        assertEquals(presetLabels.distinct().size, presetLabels.size)
+        assertFalse("Fax" in presetLabels)
+        assertFalse("Website" in presetLabels)
+        assertTrue("Facebook" in presetLabels)
+        assertTrue("TikTok" in presetLabels)
+        assertTrue("Threads" in presetLabels)
+        assertTrue("Douyin" in presetLabels)
+        assertTrue("Weibo" in presetLabels)
+        assertTrue("Discord" in presetLabels)
+        assertTrue("Bluesky" in presetLabels)
+        assertTrue("Pinterest" in presetLabels)
+        assertTrue("Reddit" in presetLabels)
+        assertTrue("Snapchat" in presetLabels)
+        assertTrue("Messenger" in presetLabels)
+        assertTrue("KakaoTalk" in presetLabels)
+        assertTrue("Signal" in presetLabels)
+        assertTrue("Behance" in presetLabels)
+        assertTrue("Dribbble" in presetLabels)
+        assertTrue("Pixiv" in presetLabels)
+
+        // Facebook aliases, URLs, bare domains, and profile.php links
+        val fbColon = parseMethod("FB: noristudio")
+        assertEquals("Facebook", fbColon.platform)
+        assertEquals("noristudio", fbColon.value)
+        assertEquals("https://facebook.com/noristudio", socialProfileUrl(fbColon))
+
+        val fbZh = parseMethod("脸书：@nori.art")
+        assertEquals("Facebook", fbZh.platform)
+        assertEquals("https://facebook.com/nori.art", socialProfileUrl(fbZh))
+
+        val fbSpace = parseMethod("Facebook noripress")
+        assertEquals("Facebook", fbSpace.platform)
+        assertEquals("noripress", fbSpace.value)
+
+        val fbUrl = parseMethod("https://www.facebook.com/nori.studio")
+        assertEquals("Facebook", fbUrl.platform)
+        assertEquals("nori.studio", fbUrl.value)
+        assertEquals("https://facebook.com/nori.studio", socialProfileUrl(fbUrl))
+
+        val fbShort = parseMethod("https://fb.me/noristudio")
+        assertEquals("Facebook", fbShort.platform)
+        assertEquals("noristudio", fbShort.value)
+
+        val fbProfileId = parseMethod("https://m.facebook.com/profile.php?id=1000123456")
+        assertEquals("Facebook", fbProfileId.platform)
+        assertEquals("https://m.facebook.com/profile.php?id=1000123456", socialProfileUrl(fbProfileId))
+
+        val fbBare = socialMethodFor("fb", "facebook.com/nori.studio")
+        assertEquals("Facebook", fbBare.platform)
+        assertEquals("https://facebook.com/nori.studio", socialProfileUrl(fbBare))
+
+        // Messenger, TikTok, Threads, Weibo, Bilibili, Discord, Bluesky, Pinterest, Reddit, Snapchat, KakaoTalk, Signal, Behance, Dribbble, Pixiv
+        val messenger = parseMethod("https://m.me/noristudio")
+        assertEquals("Messenger", messenger.platform)
+        assertEquals("noristudio", messenger.value)
+        assertEquals("https://m.me/noristudio", socialProfileUrl(messenger))
+
+        val tiktok = parseMethod("https://www.tiktok.com/@nori.art")
+        assertEquals("TikTok", tiktok.platform)
+        assertEquals("@nori.art", tiktok.value)
+        assertEquals("https://tiktok.com/@nori.art", socialProfileUrl(tiktok))
+
+        val threads = parseMethod("https://threads.com/@nori.art")
+        assertEquals("Threads", threads.platform)
+        assertEquals("@nori.art", threads.value)
+        assertEquals("https://threads.net/@nori.art", socialProfileUrl(threads))
+
+        val weiboUid = socialMethodFor("微博", "1234567890")
+        assertEquals("Weibo", weiboUid.platform)
+        assertEquals("https://weibo.com/u/1234567890", socialProfileUrl(weiboUid))
+
+        val biliUid = socialMethodFor("Bilibili", "4321098")
+        assertEquals("https://space.bilibili.com/4321098", socialProfileUrl(biliUid))
+
+        val discord = parseMethod("https://discord.gg/postsnap")
+        assertEquals("Discord", discord.platform)
+        assertEquals("https://discord.gg/postsnap", socialProfileUrl(discord))
+        val discordBare = socialMethodFor("Discord", "discord.gg/postsnap")
+        assertEquals("https://discord.gg/postsnap", socialProfileUrl(discordBare))
+
+        val pinterest = parseMethod("https://pinterest.com/noristudio")
+        assertEquals("Pinterest", pinterest.platform)
+        assertEquals("noristudio", pinterest.value)
+        assertEquals("https://pinterest.com/noristudio", socialProfileUrl(pinterest))
+
+        val reddit = parseMethod("https://reddit.com/u/nori_art")
+        assertEquals("Reddit", reddit.platform)
+        assertEquals("u/nori_art", reddit.value)
+        assertEquals("https://reddit.com/u/nori_art", socialProfileUrl(reddit))
+
+        val snap = parseMethod("https://snapchat.com/add/nori_snap")
+        assertEquals("Snapchat", snap.platform)
+        assertEquals("nori_snap", snap.value)
+        assertEquals("https://snapchat.com/add/nori_snap", socialProfileUrl(snap))
+
+        val kakao = parseMethod("https://open.kakao.com/o/sAbCdEf")
+        assertEquals("KakaoTalk", kakao.platform)
+        assertEquals("https://open.kakao.com/o/sAbCdEf", socialProfileUrl(kakao))
+
+        val signal = parseMethod("https://signal.me/#eu/abc123XYZ")
+        assertEquals("Signal", signal.platform)
+        assertEquals("https://signal.me/#eu/abc123XYZ", socialProfileUrl(signal))
+
+        val behance = parseMethod("https://www.behance.net/noristudio")
+        assertEquals("Behance", behance.platform)
+        assertEquals("https://behance.net/noristudio", socialProfileUrl(behance))
+
+        val dribbble = parseMethod("https://dribbble.com/noristudio")
+        assertEquals("Dribbble", dribbble.platform)
+        assertEquals("https://dribbble.com/noristudio", socialProfileUrl(dribbble))
+
+        val pixiv = parseMethod("https://www.pixiv.net/en/users/987654")
+        assertEquals("Pixiv", pixiv.platform)
+        assertEquals("987654", pixiv.value)
+        assertEquals("https://pixiv.net/users/987654", socialProfileUrl(pixiv))
+
+        val liCompany = parseMethod("https://www.linkedin.com/company/nori-studio")
+        assertEquals("LinkedIn", liCompany.platform)
+        assertEquals("company/nori-studio", liCompany.value)
+        assertEquals("https://linkedin.com/company/nori-studio", socialProfileUrl(liCompany))
+
+        // Compound OCR line with Instagram + Facebook splits cleanly into two social suggestions
+        val multiSocial = ContactOptions("IG: @nori.art  FB: noristudio\nWeb: nori.art  TikTok: @nori", "")
+        assertTrue(multiSocial.suggestions.any { it.method.platform == "Instagram" && it.method.value == "@nori.art" })
+        assertTrue(multiSocial.suggestions.any { it.method.platform == "Facebook" && it.method.value == "noristudio" })
+        assertTrue(multiSocial.suggestions.any { it.method.type == ContactType.WEBSITE && it.method.value == "nori.art" })
+        assertTrue(multiSocial.suggestions.any { it.method.platform == "TikTok" && it.method.value == "@nori" })
     }
 
     @Test fun tokenizeLineKeepsUrlsIntactAndSeparatesInlineLabels() {

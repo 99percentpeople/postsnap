@@ -64,19 +64,33 @@ internal data class SocialPreset(
 
 internal val socialPresets = listOf(
     SocialPreset("WhatsApp", ContactType.OTHER, "+852 1234 5678"),
-    SocialPreset("Fax", ContactType.OTHER, "+852 2345 6790"),
     SocialPreset("WeChat", ContactType.WECHAT, "WeChat ID"),
     SocialPreset("Instagram", ContactType.OTHER, "@username"),
-    SocialPreset("Telegram", ContactType.OTHER, "@username"),
+    SocialPreset("Facebook", ContactType.OTHER, "username or page URL"),
     SocialPreset("X", ContactType.OTHER, "@handle"),
+    SocialPreset("Telegram", ContactType.OTHER, "@username"),
     SocialPreset("YouTube", ContactType.OTHER, "@channel or URL"),
-    SocialPreset("Xiaohongshu", ContactType.OTHER, "ID or profile link"),
-    SocialPreset("Website", ContactType.WEBSITE, "example.com"),
-    SocialPreset("LINE", ContactType.OTHER, "LINE ID"),
+    SocialPreset("TikTok", ContactType.OTHER, "@username"),
+    SocialPreset("Threads", ContactType.OTHER, "@username"),
     SocialPreset("LinkedIn", ContactType.OTHER, "username or URL"),
-    SocialPreset("GitHub", ContactType.OTHER, "username"),
+    SocialPreset("Xiaohongshu", ContactType.OTHER, "ID or profile link"),
+    SocialPreset("LINE", ContactType.OTHER, "LINE ID"),
+    SocialPreset("Douyin", ContactType.OTHER, "Douyin ID or link"),
+    SocialPreset("Weibo", ContactType.OTHER, "username or profile URL"),
+    SocialPreset("Bilibili", ContactType.OTHER, "UID or username"),
     SocialPreset("QQ", ContactType.OTHER, "QQ number"),
-    SocialPreset("Bilibili", ContactType.OTHER, "UID or username")
+    SocialPreset("GitHub", ContactType.OTHER, "username"),
+    SocialPreset("Messenger", ContactType.OTHER, "username or m.me link"),
+    SocialPreset("Discord", ContactType.OTHER, "username or invite link"),
+    SocialPreset("Bluesky", ContactType.OTHER, "handle.bsky.social"),
+    SocialPreset("Pinterest", ContactType.OTHER, "username or URL"),
+    SocialPreset("Reddit", ContactType.OTHER, "u/username"),
+    SocialPreset("Snapchat", ContactType.OTHER, "username"),
+    SocialPreset("KakaoTalk", ContactType.OTHER, "KakaoTalk ID or link"),
+    SocialPreset("Signal", ContactType.OTHER, "username or phone"),
+    SocialPreset("Behance", ContactType.OTHER, "username"),
+    SocialPreset("Dribbble", ContactType.OTHER, "username"),
+    SocialPreset("Pixiv", ContactType.OTHER, "user ID or URL")
 )
 
 internal fun socialMethodFor(platform: String, value: String): ContactMethod {
@@ -88,7 +102,8 @@ internal fun socialMethodFor(platform: String, value: String): ContactMethod {
         "phone" -> ContactMethod(ContactType.PHONE, cleanValue)
         "email" -> ContactMethod(ContactType.EMAIL, cleanValue)
         "address" -> ContactMethod(ContactType.ADDRESS, cleanValue)
-        else -> ContactMethod(ContactType.OTHER, cleanValue, label = cleanPlatform)
+        "fax" -> ContactMethod(ContactType.OTHER, cleanValue, label = "Fax")
+        else -> ContactMethod(ContactType.OTHER, cleanValue, label = canonicalSocialPlatform(cleanPlatform))
     }
 }
 
@@ -97,38 +112,85 @@ internal fun socialProfileUrl(method: ContactMethod): String? {
     if (raw.isEmpty()) return null
     if (raw.startsWith("http://", ignoreCase = true) || raw.startsWith("https://", ignoreCase = true)) return raw
     if (method.type == ContactType.WEBSITE || raw.startsWith("www.", ignoreCase = true)) return "https://$raw"
+    if (' ' !in raw && '/' in raw && '.' in raw.substringBefore('/') && isBareDomain(raw)) return "https://$raw"
     val handle = raw.trimStart('@').trim()
+    val validHandle = handle.isNotEmpty() && ' ' !in handle
     return when (method.platform.lowercase(Locale.ROOT)) {
-        "instagram", "ig", "ins" -> if (handle.isNotEmpty() && ' ' !in handle) "https://instagram.com/$handle" else null
-        "x", "twitter" -> if (handle.isNotEmpty() && ' ' !in handle) "https://x.com/$handle" else null
-        "youtube", "yt" -> if (handle.isNotEmpty() && ' ' !in handle) "https://youtube.com/@$handle" else null
-        "telegram", "tg" -> if (handle.isNotEmpty() && ' ' !in handle) "https://t.me/$handle" else null
-        "whatsapp" -> raw.filter(Char::isDigit).takeIf { it.length >= 7 }?.let { "https://wa.me/$it" }
-        "line" -> if (handle.isNotEmpty() && ' ' !in handle) "https://line.me/ti/p/~$handle" else null
-        "linkedin" -> if (handle.isNotEmpty() && ' ' !in handle) "https://linkedin.com/in/$handle" else null
-        "github" -> if (handle.isNotEmpty() && ' ' !in handle) "https://github.com/$handle" else null
-        "threads" -> if (handle.isNotEmpty() && ' ' !in handle) "https://threads.net/@$handle" else null
-        "bluesky", "bsky" -> if (handle.isNotEmpty() && ' ' !in handle) "https://bsky.app/profile/$handle" else null
+        "instagram", "ig", "ins" -> if (validHandle) "https://instagram.com/$handle" else null
+        "facebook", "fb", "脸书", "臉書" -> if (validHandle) "https://facebook.com/$handle" else null
+        "messenger", "fb messenger", "facebook messenger" -> if (validHandle) "https://m.me/$handle" else null
+        "x", "twitter" -> if (validHandle) "https://x.com/$handle" else null
+        "youtube", "yt" -> if (validHandle) {
+            if (handle.startsWith("channel/", ignoreCase = true) ||
+                handle.startsWith("c/", ignoreCase = true) ||
+                handle.startsWith("user/", ignoreCase = true)
+            ) "https://youtube.com/$handle" else "https://youtube.com/@$handle"
+        } else null
+        "tiktok" -> if (validHandle) "https://tiktok.com/@$handle" else null
+        "telegram", "tg" -> if (validHandle) "https://t.me/$handle" else null
+        "whatsapp", "wa" -> raw.filter(Char::isDigit).takeIf { it.length >= 7 }?.let { "https://wa.me/$it" }
+        "line" -> if (validHandle) "https://line.me/ti/p/~$handle" else null
+        "linkedin", "领英", "領英" -> if (validHandle) {
+            if (handle.startsWith("in/", ignoreCase = true) || handle.startsWith("company/", ignoreCase = true)) {
+                "https://linkedin.com/$handle"
+            } else "https://linkedin.com/in/$handle"
+        } else null
+        "github" -> if (validHandle) "https://github.com/$handle" else null
+        "threads" -> if (validHandle) "https://threads.net/@$handle" else null
+        "bluesky", "bsky" -> if (validHandle) "https://bsky.app/profile/$handle" else null
+        "pinterest" -> if (validHandle) "https://pinterest.com/$handle" else null
+        "reddit" -> if (validHandle) {
+            val clean = handle.trimStart('/')
+            when {
+                clean.startsWith("u/", ignoreCase = true) ||
+                    clean.startsWith("user/", ignoreCase = true) ||
+                    clean.startsWith("r/", ignoreCase = true) -> "https://reddit.com/$clean"
+                else -> "https://reddit.com/u/$clean"
+            }
+        } else null
+        "snapchat", "snap" -> if (validHandle) "https://snapchat.com/add/$handle" else null
+        "behance" -> if (validHandle) "https://behance.net/$handle" else null
+        "dribbble" -> if (validHandle) "https://dribbble.com/$handle" else null
+        "pixiv" -> if (validHandle && handle.all(Char::isDigit)) "https://pixiv.net/users/$handle" else null
+        "bilibili", "b站", "哔哩哔哩", "嗶哩嗶哩" ->
+            if (validHandle && handle.all(Char::isDigit) && handle.length >= 4) "https://space.bilibili.com/$handle" else null
+        "weibo", "微博", "新浪微博" -> if (validHandle) {
+            if (handle.all(Char::isDigit) && handle.length >= 6) "https://weibo.com/u/$handle"
+            else "https://weibo.com/n/$handle"
+        } else null
         else -> if (parseMethod(raw).type == ContactType.WEBSITE) "https://$raw" else null
     }
 }
 
-private fun socialAppPackage(platform: String): String? = when (platform.lowercase(Locale.ROOT)) {
-    "whatsapp" -> "com.whatsapp"
-    "wechat", "weixin", "微信" -> "com.tencent.mm"
-    "telegram", "tg" -> "org.telegram.messenger"
-    "instagram", "ig", "ins" -> "com.instagram.android"
-    "x", "twitter" -> "com.twitter.android"
-    "youtube", "yt" -> "com.google.android.youtube"
-    "line" -> "jp.naver.line.android"
-    "linkedin" -> "com.linkedin.android"
-    "github" -> "com.github.android"
-    "threads" -> "com.instagram.barcelona"
-    "xiaohongshu", "red", "小红书", "小紅書" -> "com.xingin.xhs"
-    "qq" -> "com.tencent.mobileqq"
-    "bilibili", "b站" -> "tv.danmaku.bili"
-    "douyin", "抖音" -> "com.ss.android.ugc.aweme"
-    else -> null
+private fun socialAppPackages(platform: String): List<String> = when (platform.trim().lowercase(Locale.ROOT)) {
+    "whatsapp", "wa" -> listOf("com.whatsapp", "com.whatsapp.w4b")
+    "wechat", "weixin", "微信" -> listOf("com.tencent.mm")
+    "telegram", "tg" -> listOf("org.telegram.messenger", "org.telegram.messenger.web")
+    "instagram", "ig", "ins" -> listOf("com.instagram.android")
+    "facebook", "fb", "脸书", "臉書" -> listOf("com.facebook.katana", "com.facebook.lite")
+    "messenger", "fb messenger", "facebook messenger" -> listOf("com.facebook.orca", "com.facebook.mlite")
+    "x", "twitter" -> listOf("com.twitter.android")
+    "youtube", "yt" -> listOf("com.google.android.youtube")
+    "tiktok" -> listOf("com.zhiliaoapp.musically", "com.ss.android.ugc.trill")
+    "line" -> listOf("jp.naver.line.android")
+    "linkedin", "领英", "領英" -> listOf("com.linkedin.android")
+    "github" -> listOf("com.github.android")
+    "threads" -> listOf("com.instagram.barcelona")
+    "xiaohongshu", "xhs", "red", "rednote", "小红书", "小紅書" -> listOf("com.xingin.xhs")
+    "qq" -> listOf("com.tencent.mobileqq")
+    "bilibili", "b站", "哔哩哔哩", "嗶哩嗶哩" -> listOf("tv.danmaku.bili")
+    "douyin", "抖音" -> listOf("com.ss.android.ugc.aweme")
+    "weibo", "微博", "新浪微博" -> listOf("com.sina.weibo")
+    "discord" -> listOf("com.discord")
+    "bluesky", "bsky" -> listOf("xyz.blueskyweb.app")
+    "pinterest" -> listOf("com.pinterest")
+    "reddit" -> listOf("com.reddit.frontpage")
+    "snapchat", "snap" -> listOf("com.snapchat.android")
+    "kakaotalk", "kakao", "카카오톡", "카카오" -> listOf("com.kakao.talk")
+    "signal" -> listOf("org.thoughtcrime.securesms")
+    "behance" -> listOf("com.behance.behance")
+    "pixiv" -> listOf("jp.pxv.android")
+    else -> emptyList()
 }
 
 internal fun copyToClipboard(context: Context, value: String, label: String = "PostSnap") {
@@ -170,8 +232,9 @@ internal fun openContactMethod(context: Context, method: ContactMethod, onMessag
                 return
             }
             copyToClipboard(context, method.value, method.platform)
-            val pkg = socialAppPackage(method.platform)
-            val launch = pkg?.let { runCatching { context.packageManager.getLaunchIntentForPackage(it) }.getOrNull() }
+            val launch = socialAppPackages(method.platform).firstNotNullOfOrNull { pkg ->
+                runCatching { context.packageManager.getLaunchIntentForPackage(pkg) }.getOrNull()
+            }
             if (launch != null) {
                 runCatching { context.startActivity(launch) }
                 onMessage("Copied ${method.platform} · Opening app")
@@ -189,17 +252,30 @@ internal fun platformAccentColor(platform: String, type: ContactType): Color {
     if (type == ContactType.PHONE || type == ContactType.EMAIL || type == ContactType.ADDRESS) return fallback
     return when (platform.trim().lowercase(Locale.ROOT)) {
         "fax" -> MaterialTheme.colorScheme.onSurfaceVariant
-        "whatsapp" -> if (dark) Color(0xff4ce081) else Color(0xff169c47)
+        "whatsapp", "wa" -> if (dark) Color(0xff4ce081) else Color(0xff169c47)
         "wechat", "weixin", "微信" -> if (dark) Color(0xff42dc7e) else Color(0xff07a853)
         "instagram", "ig", "ins" -> if (dark) Color(0xfff574aa) else Color(0xffd62976)
+        "facebook", "fb", "脸书", "臉書" -> if (dark) Color(0xff5ea2ff) else Color(0xff1877f2)
+        "messenger", "fb messenger", "facebook messenger" -> if (dark) Color(0xff52aeff) else Color(0xff0084ff)
         "telegram", "tg" -> if (dark) Color(0xff5cc3fa) else Color(0xff1a88c2)
         "line" -> if (dark) Color(0xff4ce084) else Color(0xff06a947)
-        "xiaohongshu", "red", "小红书", "小紅書" -> if (dark) Color(0xffff6e82) else Color(0xffdf223b)
+        "xiaohongshu", "xhs", "red", "rednote", "小红书", "小紅書" -> if (dark) Color(0xffff6e82) else Color(0xffdf223b)
         "youtube", "yt" -> if (dark) Color(0xffff5c5c) else Color(0xffe52d27)
-        "linkedin" -> if (dark) Color(0xff64b0f6) else Color(0xff0a66c2)
-        "bilibili", "b站" -> if (dark) Color(0xffff8ab0) else Color(0xffe15480)
+        "linkedin", "领英", "領英" -> if (dark) Color(0xff64b0f6) else Color(0xff0a66c2)
+        "bilibili", "b站", "哔哩哔哩", "嗶哩嗶哩" -> if (dark) Color(0xffff8ab0) else Color(0xffe15480)
         "qq" -> if (dark) Color(0xff62c4f6) else Color(0xff1290d4)
-        "x", "twitter", "github", "threads", "douyin", "抖音" -> MaterialTheme.colorScheme.onSurface
+        "weibo", "微博", "新浪微博" -> if (dark) Color(0xffff6b73) else Color(0xffd9232e)
+        "discord" -> if (dark) Color(0xff8a94ff) else Color(0xff5865f2)
+        "bluesky", "bsky" -> if (dark) Color(0xff52b2ff) else Color(0xff0085ff)
+        "pinterest" -> if (dark) Color(0xffff6372) else Color(0xffbd081c)
+        "reddit" -> if (dark) Color(0xffff7847) else Color(0xffff4500)
+        "snapchat", "snap" -> if (dark) Color(0xffffe64d) else Color(0xffc99700)
+        "kakaotalk", "kakao", "카카오톡", "카카오" -> if (dark) Color(0xfffee500) else Color(0xffb88600)
+        "signal" -> if (dark) Color(0xff72a1ff) else Color(0xff3a76f0)
+        "behance" -> if (dark) Color(0xff6aa0ff) else Color(0xff1769ff)
+        "dribbble" -> if (dark) Color(0xffff7eb0) else Color(0xffea4c89)
+        "pixiv" -> if (dark) Color(0xff52b8ff) else Color(0xff0096fa)
+        "x", "twitter", "github", "threads", "douyin", "抖音", "tiktok" -> MaterialTheme.colorScheme.onSurface
         else -> fallback
     }
 }
@@ -221,21 +297,34 @@ internal fun PlatformIcon(
                 type == ContactType.WECHAT -> R.drawable.ic_social_wechat
                 else -> when (platform.trim().lowercase(Locale.ROOT)) {
                     "fax" -> R.drawable.ic_contact_fax
-                    "whatsapp" -> R.drawable.ic_social_whatsapp
+                    "whatsapp", "wa" -> R.drawable.ic_social_whatsapp
                     "wechat", "weixin", "微信" -> R.drawable.ic_social_wechat
                     "instagram", "ig", "ins" -> R.drawable.ic_social_instagram
+                    "facebook", "fb", "脸书", "臉書" -> R.drawable.ic_social_facebook
+                    "messenger", "fb messenger", "facebook messenger" -> R.drawable.ic_social_messenger
                     "telegram", "tg" -> R.drawable.ic_social_telegram
                     "x", "twitter" -> R.drawable.ic_social_x
                     "youtube", "yt" -> R.drawable.ic_social_youtube
                     "line" -> R.drawable.ic_social_line
-                    "xiaohongshu", "red", "小红书", "小紅書" -> R.drawable.ic_social_xiaohongshu
-                    "linkedin" -> R.drawable.ic_social_linkedin
+                    "xiaohongshu", "xhs", "red", "rednote", "小红书", "小紅書" -> R.drawable.ic_social_xiaohongshu
+                    "linkedin", "领英", "領英" -> R.drawable.ic_social_linkedin
                     "github" -> R.drawable.ic_social_github
                     "website", "web", "url" -> R.drawable.ic_social_website
-                    "bilibili", "b站" -> R.drawable.ic_social_bilibili
+                    "bilibili", "b站", "哔哩哔哩", "嗶哩嗶哩" -> R.drawable.ic_social_bilibili
                     "qq" -> R.drawable.ic_social_qq
                     "douyin", "抖音", "tiktok" -> R.drawable.ic_social_douyin
                     "threads" -> R.drawable.ic_social_threads
+                    "weibo", "微博", "新浪微博" -> R.drawable.ic_social_weibo
+                    "discord" -> R.drawable.ic_social_discord
+                    "bluesky", "bsky" -> R.drawable.ic_social_bluesky
+                    "pinterest" -> R.drawable.ic_social_pinterest
+                    "reddit" -> R.drawable.ic_social_reddit
+                    "snapchat", "snap" -> R.drawable.ic_social_snapchat
+                    "kakaotalk", "kakao", "카카오톡", "카카오" -> R.drawable.ic_social_kakaotalk
+                    "signal" -> R.drawable.ic_social_signal
+                    "behance" -> R.drawable.ic_social_behance
+                    "dribbble" -> R.drawable.ic_social_dribbble
+                    "pixiv" -> R.drawable.ic_social_pixiv
                     else -> null
                 }
             }
@@ -332,10 +421,16 @@ internal fun AddSocialAccountSheet(
 ) {
     var platform by remember(initialPlatform) { mutableStateOf(initialPlatform) }
     var value by remember(initialValue) { mutableStateOf(initialValue) }
-    val activePreset = socialPresets.firstOrNull { it.label.equals(platform.trim(), ignoreCase = true) }
+    val activePreset = socialPresets.firstOrNull {
+        it.label.equals(platform.trim(), ignoreCase = true) ||
+            it.label.equals(canonicalSocialPlatform(platform), ignoreCase = true)
+    }
     val presetListState = rememberLazyListState()
     LaunchedEffect(initialPlatform) {
-        val idx = socialPresets.indexOfFirst { it.label.equals(initialPlatform.trim(), ignoreCase = true) }
+        val idx = socialPresets.indexOfFirst {
+            it.label.equals(initialPlatform.trim(), ignoreCase = true) ||
+                it.label.equals(canonicalSocialPlatform(initialPlatform), ignoreCase = true)
+        }
         if (idx > 0) presetListState.scrollToItem(idx)
     }
 
@@ -384,7 +479,7 @@ internal fun AddSocialAccountSheet(
                 horizontalArrangement = Arrangement.spacedBy(8.dp)
             ) {
                 itemsIndexed(socialPresets, key = { _, p -> p.label }) { _, preset ->
-                    val selected = platform.trim().equals(preset.label, ignoreCase = true)
+                    val selected = activePreset?.label == preset.label
                     FilterChip(
                         selected = selected,
                         onClick = { platform = preset.label },
@@ -404,7 +499,7 @@ internal fun AddSocialAccountSheet(
                 onValueChange = { platform = it.take(32) },
                 modifier = Modifier.fillMaxWidth().padding(horizontal = 20.dp).semantics { contentDescription = "Social platform" },
                 label = { Text("Platform") },
-                placeholder = { Text("e.g. WhatsApp, WeChat, Instagram") },
+                placeholder = { Text("e.g. WhatsApp, Instagram, Facebook") },
                 leadingIcon = {
                     val clean = platform.trim()
                     if (clean.isNotEmpty()) {
@@ -415,7 +510,7 @@ internal fun AddSocialAccountSheet(
                 singleLine = true
             )
             val phoneLikePreview = remember(platform, value) {
-                val p = platform.trim()
+                val p = canonicalSocialPlatform(platform)
                 val isPhoneLike = p.equals("WhatsApp", ignoreCase = true) || p.equals("Fax", ignoreCase = true)
                 if (!isPhoneLike || value.isBlank()) null
                 else formatPhoneNumber(value).takeIf { it.isNotBlank() && it != value.trim() }
@@ -432,8 +527,9 @@ internal fun AddSocialAccountSheet(
                 singleLine = true,
                 keyboardOptions = KeyboardOptions(
                     keyboardType = when {
-                        activePreset?.type == ContactType.WEBSITE -> KeyboardType.Uri
-                        platform.trim().equals("WhatsApp", ignoreCase = true) ||
+                        activePreset?.type == ContactType.WEBSITE ||
+                            platform.trim().equals("Website", ignoreCase = true) -> KeyboardType.Uri
+                        canonicalSocialPlatform(platform).equals("WhatsApp", ignoreCase = true) ||
                             platform.trim().equals("Fax", ignoreCase = true) -> KeyboardType.Phone
                         else -> KeyboardType.Text
                     },
@@ -486,11 +582,12 @@ internal enum class PickTarget(val title: String, val contactType: ContactType? 
     WECHAT("WeChat", ContactType.WECHAT),
     WEBSITE("Website", ContactType.WEBSITE),
     OTHER("Other", ContactType.OTHER),
+    FAX("Fax", ContactType.OTHER),
     NOTES("Notes");
 
     val multiLine get() = this == ADDRESS || this == NOTES
     val keyboardType get() = when (this) {
-        PHONE -> KeyboardType.Phone
+        PHONE, FAX -> KeyboardType.Phone
         EMAIL -> KeyboardType.Email
         WEBSITE -> KeyboardType.Uri
         else -> KeyboardType.Text
@@ -649,23 +746,36 @@ internal fun QuickTextPickerSheet(
             PickTarget.ROLE -> options.roles.map { Suggestion(ContactMethod(ContactType.OTHER, it), "Detected") }
             PickTarget.DEPARTMENT -> options.departments.map { Suggestion(ContactMethod(ContactType.OTHER, it), "Detected") }
             PickTarget.COMPANY -> options.companies.map { Suggestion(ContactMethod(ContactType.OTHER, it), "Detected") }
+            PickTarget.FAX -> buildList {
+                addAll(options.suggestions.filter { it.method.isFax })
+                addAll(options.suggested(ContactType.PHONE).map {
+                    it.copy(method = ContactMethod(ContactType.OTHER, it.method.value, label = "Fax"))
+                })
+            }.distinctBy { it.method.value.lowercase(Locale.ROOT) }
             PickTarget.OTHER -> buildList {
+                val canonical = canonicalSocialPlatform(titleOverride.orEmpty())
                 val exactPlatform = options.suggestions.filter {
                     it.method.type == ContactType.OTHER &&
-                        (platformLower.isEmpty() || it.method.platform.equals(titleOverride?.trim(), ignoreCase = true))
+                        (platformLower.isEmpty() || it.method.platform.equals(canonical, ignoreCase = true) ||
+                            it.method.platform.equals(titleOverride?.trim(), ignoreCase = true))
                 }
                 addAll(exactPlatform)
-                if (platformLower == "whatsapp") {
+                if (canonical.equals("WhatsApp", ignoreCase = true) || canonical.equals("Signal", ignoreCase = true)) {
                     addAll(options.suggested(ContactType.PHONE).map {
-                        it.copy(method = ContactMethod(ContactType.OTHER, it.method.value, label = "WhatsApp"))
+                        it.copy(method = ContactMethod(ContactType.OTHER, it.method.value, label = canonical))
                     })
                 } else if (platformLower == "fax") {
                     addAll(options.suggested(ContactType.PHONE).map {
                         it.copy(method = ContactMethod(ContactType.OTHER, it.method.value, label = "Fax"))
                     })
-                } else if (platformLower in setOf("instagram", "ig", "x", "twitter", "youtube", "yt", "telegram", "tg", "threads", "github")) {
+                } else if (canonical.lowercase(Locale.ROOT) in setOf(
+                        "instagram", "facebook", "messenger", "x", "youtube", "tiktok",
+                        "telegram", "threads", "github", "bluesky", "discord", "pinterest",
+                        "reddit", "snapchat", "behance", "dribbble", "weibo"
+                    )
+                ) {
                     extractedHandles.forEach { handle ->
-                        add(Suggestion(ContactMethod(ContactType.OTHER, handle, label = titleOverride.orEmpty()), "Handle"))
+                        add(Suggestion(ContactMethod(ContactType.OTHER, handle, label = canonical.ifBlank { titleOverride.orEmpty() }), "Handle"))
                     }
                 }
             }.distinctBy { it.method.value.lowercase(Locale.ROOT) }
